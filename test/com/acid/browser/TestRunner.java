@@ -5376,6 +5376,60 @@ public final class TestRunner {
             }
             assertTrue(!new File(root, "evil.txt").exists(), "Zip-Slip file never written outside staging/workspace");
 
+            // 7b. UI-safe WebDAV save validation (no DNS) vs SSRF SecurityException surfacing
+            WebDavClient.validateConfigForSave(
+                new WebDavClient.WebDavConfig("https://dav.jianguoyun.com/dav", "AcidBrowser", "acid20140307@gmail.com", "pass")
+            );
+            WebDavClient.validateConfigForSave(
+                new WebDavClient.WebDavConfig("https://nonexistent-offline-save.invalid/dav", "AcidBrowser", "u", "p")
+            );
+            WebDavClient.validateConfigForSave(
+                new WebDavClient.WebDavConfig("http://100.78.28.76:5244/dav/GoogleDrive", "AcidBrowser", "admin", "p")
+            );
+
+            String[] blockedTargets = new String[] {
+                "http://169.254.169.254/dav",
+                "http://100.100.100.200/dav",
+                "http://127.0.0.1:" + HttpControlServer.DEFAULT_PORT + "/dav"
+            };
+            for (int i = 0; i < blockedTargets.length; i++) {
+                WebDavClient.WebDavConfig blockedCfg = new WebDavClient.WebDavConfig(blockedTargets[i], "AcidBrowser", "", "");
+                for (int mode = 0; mode < 2; mode++) {
+                    String errMsg = null;
+                    try {
+                        if (mode == 0) {
+                            WebDavClient.validateConfigForSave(blockedCfg);
+                        } else {
+                            WebDavClient.validateConfigOrThrow(blockedCfg);
+                        }
+                    } catch (WebDavClient.WebDavException wde) {
+                        errMsg = wde.getMessage();
+                    }
+                    assertTrue(
+                        errMsg != null && errMsg.startsWith("WebDAV 地址被安全策略拦截："),
+                        "Blocked target (" + blockedTargets[i] + ", mode=" + mode + ") surfaces SSRF policy message, got: " + errMsg
+                    );
+                }
+            }
+
+            String badSyntaxMsg = null;
+            try {
+                WebDavClient.validateConfigForSave(
+                    new WebDavClient.WebDavConfig("http://100.78.28.76:5244/dav/My Drive", "AcidBrowser", "", "")
+                );
+            } catch (WebDavClient.WebDavException wde) {
+                badSyntaxMsg = wde.getMessage();
+            }
+            assertEquals("WebDAV 服务器地址格式无效", badSyntaxMsg, "Unencoded space in path still reports invalid URL format");
+
+            String emptyUrlMsg = null;
+            try {
+                WebDavClient.validateConfigForSave(new WebDavClient.WebDavConfig("", "AcidBrowser", "", ""));
+            } catch (WebDavClient.WebDavException wde) {
+                emptyUrlMsg = wde.getMessage();
+            }
+            assertEquals("请输入有效的 http:// 或 https:// URL", emptyUrlMsg, "Empty WebDAV URL reports missing http(s) URL");
+
             // 8. Bilingual localization verification
             AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_EN);
             try {

@@ -370,17 +370,35 @@ public final class WebDavClient {
         }
     }
 
+    /**
+     * Offline UI-thread-safe validation used when saving WebDAV configuration: verifies URL syntax
+     * and static SSRF rules without performing blocking DNS lookups.
+     */
+    public static void validateConfigForSave(WebDavConfig cfg) throws WebDavException {
+        validateConfigInternal(cfg, false);
+    }
+
+    /**
+     * Full validation (including DNS-based SSRF resolution) for background network operations.
+     */
     public static void validateConfigOrThrow(WebDavConfig cfg) throws WebDavException {
+        validateConfigInternal(cfg, true);
+    }
+
+    private static void validateConfigInternal(WebDavConfig cfg, boolean resolveDns) throws WebDavException {
         if (cfg == null || !cfg.isConfigured()) {
             throw new WebDavException(0, "请输入有效的 http:// 或 https:// URL");
         }
+        URL parsed;
         try {
-            AcidHttp.UrlValidator validator = AcidHttp.createDownloadValidator(cfg.serverUrl);
-            validator.validate(URI.create(cfg.serverUrl).toURL());
-        } catch (SecurityException se) {
-            throw new WebDavException(0, "WebDAV 地址被安全策略拦截：" + se.getMessage(), se);
+            parsed = URI.create(cfg.serverUrl).toURL();
         } catch (Exception e) {
             throw new WebDavException(0, "WebDAV 服务器地址格式无效", e);
+        }
+        try {
+            AcidHttp.validateDownloadTarget(cfg.serverUrl, parsed, resolveDns);
+        } catch (SecurityException se) {
+            throw new WebDavException(0, "WebDAV 地址被安全策略拦截：" + se.getMessage(), se);
         }
     }
 

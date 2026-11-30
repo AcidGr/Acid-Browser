@@ -61,33 +61,61 @@ public final class AcidHttp {
         }
     };
 
+    private static final class EndpointPin {
+        final boolean isPrivateOrLocal;
+        final String host;
+        final int port;
+
+        EndpointPin(String urlStr) {
+            this.isPrivateOrLocal = isPrivateOrLocalEndpoint(urlStr);
+            URL parsed = null;
+            try {
+                parsed = urlStr != null ? new URL(urlStr.trim()) : null;
+            } catch (Exception ignored) {}
+            this.host = parsed != null ? normalizeHost(parsed.getHost()) : "";
+            this.port = parsed != null ? effectivePort(parsed) : -1;
+        }
+    }
+
     public static UrlValidator createDownloadValidator(final String initialUrlStr) {
-        final boolean initialIsPrivateOrLocal = isPrivateOrLocalEndpoint(initialUrlStr);
-        URL parsedInitial = null;
-        try {
-            parsedInitial = initialUrlStr != null ? new URL(initialUrlStr.trim()) : null;
-        } catch (Exception ignored) {}
-        final String initialHost = parsedInitial != null ? normalizeHost(parsedInitial.getHost()) : "";
-        final int initialPort = parsedInitial != null ? effectivePort(parsedInitial) : -1;
+        final EndpointPin pin = new EndpointPin(initialUrlStr);
 
         return new UrlValidator() {
             @Override
             public void validate(URL url) throws IOException {
                 try {
-                    String targetHost = url != null ? normalizeHost(url.getHost()) : "";
-                    int targetPort = url != null ? effectivePort(url) : -1;
-                    boolean sameEndpointLocal = initialIsPrivateOrLocal
-                        && !initialHost.isEmpty()
-                        && initialHost.equals(targetHost)
-                        && initialPort != -1
-                        && initialPort == targetPort;
-                    boolean blockLocal = !sameEndpointLocal;
-                    validateHttpTargetForSsrf(url, blockLocal, "AcidDownload");
+                    validateDownloadTargetResolved(pin, url, true);
                 } catch (SecurityException se) {
                     throw new IOException(se.getMessage(), se);
                 }
             }
         };
+    }
+
+    /**
+     * Validates a download/WebDAV target URL against the same endpoint-pinning SSRF policy used by
+     * {@link #createDownloadValidator(String)}. Set {@code resolveDns} to {@code false} on the UI
+     * thread to perform offline syntax/literal checks without triggering blocking DNS I/O.
+     */
+    public static void validateDownloadTarget(String initialUrlStr, URL url, boolean resolveDns)
+            throws SecurityException {
+        validateDownloadTargetResolved(new EndpointPin(initialUrlStr), url, resolveDns);
+    }
+
+    private static void validateDownloadTargetResolved(
+        EndpointPin pin,
+        URL url,
+        boolean resolveDns
+    ) throws SecurityException {
+        String targetHost = url != null ? normalizeHost(url.getHost()) : "";
+        int targetPort = url != null ? effectivePort(url) : -1;
+        boolean sameEndpointLocal = pin.isPrivateOrLocal
+            && !pin.host.isEmpty()
+            && pin.host.equals(targetHost)
+            && pin.port != -1
+            && pin.port == targetPort;
+        boolean blockLocal = !sameEndpointLocal;
+        validateHttpTargetForSsrf(url, blockLocal, resolveDns, "AcidDownload");
     }
 
     private static int effectivePort(URL url) {
@@ -330,6 +358,19 @@ public final class AcidHttp {
      */
     public static void validateHttpTargetForSsrf(URL url, boolean blockAllLoopbackAndLocal, String callerTag)
             throws SecurityException {
+        validateHttpTargetForSsrf(url, blockAllLoopbackAndLocal, true, callerTag);
+    }
+
+    /**
+     * Validates an HTTP(S) target URL against SSRF rules. When {@code resolveDns} is {@code false},
+     * only syntax, static host/port blocklists, and strict IP literals are checked (safe for UI threads).
+     */
+    public static void validateHttpTargetForSsrf(
+        URL url,
+        boolean blockAllLoopbackAndLocal,
+        boolean resolveDns,
+        String callerTag
+    ) throws SecurityException {
         if (url == null) {
             throw new SecurityException("Null request URL");
         }
@@ -362,30 +403,54 @@ public final class AcidHttp {
             throw new SecurityException("Blocked SSRF access to mDNS/local host " + rawHost);
         }
 
+        if (!resolveDns) {
+            InetAddress literalAddr = parseStrictIpLiteral(rawHost);
+            if (literalAddr != null) {
+                validateResolvedAddressForSsrf(
+                    literalAddr, rawHost, port, HttpControlServer.getLocalIpAddress(),
+                    blockAllLoopbackAndLocal, isMcpPort
+                );
+            }
+            return;
+        }
+
         try {
             InetAddress[] addrs = InetAddress.getAllByName(rawHost);
             String lanIp = HttpControlServer.getLocalIpAddress();
             for (InetAddress addr : addrs) {
-                if (addr.isLinkLocalAddress() || addr.isAnyLocalAddress() || addr.isMulticastAddress()
-                    || isAlibabaCloudMetadataAddress(addr) || isAwsIpv6MetadataAddress(addr)) {
-                    throw new SecurityException("Blocked SSRF access to link-local/any/multicast/metadata target " + rawHost);
-                }
-                if (addr.isLoopbackAddress() && (blockAllLoopbackAndLocal || isMcpPort)) {
-                    throw new SecurityException("Blocked SSRF access to loopback address " + rawHost + ":" + port);
-                }
-                String hostIp = addr.getHostAddress();
-                if (lanIp != null && lanIp.equals(hostIp) && (blockAllLoopbackAndLocal || isMcpPort)) {
-                    throw new SecurityException("Blocked SSRF access to local device address " + rawHost + ":" + port);
-                }
-                if ((blockAllLoopbackAndLocal || isMcpPort)
-                    && (addr.isSiteLocalAddress() || isIpv4CgnatAddress(addr) || isBlockedIpv6UlaAddress(addr, rawHost))) {
-                    throw new SecurityException("Blocked SSRF access to private/internal network address " + rawHost + ":" + port);
-                }
+                validateResolvedAddressForSsrf(
+                    addr, rawHost, port, lanIp, blockAllLoopbackAndLocal, isMcpPort
+                );
             }
         } catch (SecurityException se) {
             throw se;
         } catch (UnknownHostException ignored) {
             // Defer DNS resolution failure cleanly (matches offline unit tests such as https://example.com/api).
+        }
+    }
+
+    private static void validateResolvedAddressForSsrf(
+        InetAddress addr,
+        String rawHost,
+        int port,
+        String lanIp,
+        boolean blockAllLoopbackAndLocal,
+        boolean isMcpPort
+    ) throws SecurityException {
+        if (addr.isLinkLocalAddress() || addr.isAnyLocalAddress() || addr.isMulticastAddress()
+            || isAlibabaCloudMetadataAddress(addr) || isAwsIpv6MetadataAddress(addr)) {
+            throw new SecurityException("Blocked SSRF access to link-local/any/multicast/metadata target " + rawHost);
+        }
+        if (addr.isLoopbackAddress() && (blockAllLoopbackAndLocal || isMcpPort)) {
+            throw new SecurityException("Blocked SSRF access to loopback address " + rawHost + ":" + port);
+        }
+        String hostIp = addr.getHostAddress();
+        if (lanIp != null && lanIp.equals(hostIp) && (blockAllLoopbackAndLocal || isMcpPort)) {
+            throw new SecurityException("Blocked SSRF access to local device address " + rawHost + ":" + port);
+        }
+        if ((blockAllLoopbackAndLocal || isMcpPort)
+            && (addr.isSiteLocalAddress() || isIpv4CgnatAddress(addr) || isBlockedIpv6UlaAddress(addr, rawHost))) {
+            throw new SecurityException("Blocked SSRF access to private/internal network address " + rawHost + ":" + port);
         }
     }
 

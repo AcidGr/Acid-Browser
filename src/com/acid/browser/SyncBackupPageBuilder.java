@@ -522,7 +522,7 @@ public final class SyncBackupPageBuilder {
                                     return;
                                 }
                                 try {
-                                    WebDavClient.validateConfigOrThrow(next);
+                                    WebDavClient.validateConfigForSave(next);
                                 } catch (WebDavClient.WebDavException wde) {
                                     AcidFeedback.warn(ctx, wde.getMessage());
                                     return;
