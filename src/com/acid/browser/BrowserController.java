@@ -549,6 +549,75 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         return true;
     }
 
+    public enum BackNavigationResult {
+        HANDLED,
+        SWITCHED_AWAY_FROM_AGENT_TAB,
+        EXIT_APP
+    }
+
+    static enum TabBackDecision {
+        WEBVIEW_GO_BACK,
+        CLOSE_TAB,
+        SWITCH_FROM_AGENT_TAB,
+        EXIT_APP
+    }
+
+    static TabBackDecision resolveTabBackDecision(
+        boolean hasActiveTab,
+        boolean canWebViewGoBack,
+        int tabCount,
+        boolean isHomePage,
+        boolean isTabDrivenByAgent
+    ) {
+        if (!hasActiveTab) {
+            return TabBackDecision.EXIT_APP;
+        }
+        if (canWebViewGoBack) {
+            return TabBackDecision.WEBVIEW_GO_BACK;
+        }
+        if (isTabDrivenByAgent) {
+            return tabCount > 1
+                ? TabBackDecision.SWITCH_FROM_AGENT_TAB
+                : TabBackDecision.EXIT_APP;
+        }
+        if (tabCount <= 1 && isHomePage) {
+            return TabBackDecision.EXIT_APP;
+        }
+        return TabBackDecision.CLOSE_TAB;
+    }
+
+    /**
+     * Resolves and executes system Back navigation for the active tab: WebView history first,
+     * otherwise switching away from an agent-driven tab when siblings exist, exiting on the last
+     * home/agent-driven tab, or closing the tab (which recreates a fresh home tab on the last tab).
+     */
+    public BackNavigationResult handleActiveTabBackNavigation() {
+        TabSession tab = mActiveTab;
+        boolean canWebViewGoBack = tab != null && tab.webView != null && tab.webView.canGoBack();
+        TabBackDecision decision = resolveTabBackDecision(
+            tab != null,
+            canWebViewGoBack,
+            mTabs.size(),
+            tab != null && isHomeUrl(tab.url),
+            tab != null && isTabDrivenByAgent(tab.id)
+        );
+        switch (decision) {
+            case WEBVIEW_GO_BACK:
+                tab.webView.goBack();
+                return BackNavigationResult.HANDLED;
+            case SWITCH_FROM_AGENT_TAB:
+                return switchToPreviousTab(tab.id)
+                    ? BackNavigationResult.SWITCHED_AWAY_FROM_AGENT_TAB
+                    : BackNavigationResult.EXIT_APP;
+            case CLOSE_TAB:
+                closeTab(tab.id);
+                return BackNavigationResult.HANDLED;
+            case EXIT_APP:
+            default:
+                return BackNavigationResult.EXIT_APP;
+        }
+    }
+
     /**
      * Switches away from {@code currentTabId} to the most recently visited remaining tab
      * without closing {@code currentTabId}.

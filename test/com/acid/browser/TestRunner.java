@@ -223,6 +223,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testStartupTabRestorePersistenceAndPolicy(); }
         });
 
+        // 34. Tab Back Navigation Policy
+        run("34. Tab Back Navigation Policy: Last-Tab Non-Home Close-to-Home, Home Exit Guard & Agent Takeover Protection", new TestCase() {
+            @Override public void execute() throws Exception { testTabBackNavigationPolicy(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -5811,5 +5816,102 @@ public final class TestRunner {
             }
             SkillStorageVault.deleteRecursiveSafe(tmpDir);
         }
+    }
+
+    // 34. Tab Back Navigation Policy
+    private static void testTabBackNavigationPolicy() {
+        assertEquals(
+            BrowserController.TabBackDecision.EXIT_APP,
+            BrowserController.resolveTabBackDecision(false, false, 0, false, false),
+            "Missing active tab falls back to EXIT_APP"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.EXIT_APP,
+            BrowserController.resolveTabBackDecision(false, true, 1, false, false),
+            "Missing active tab never uses WebView history"
+        );
+
+        // WebView history takes precedence across single/multi-tab, home/non-home, and agent takeover
+        assertEquals(
+            BrowserController.TabBackDecision.WEBVIEW_GO_BACK,
+            BrowserController.resolveTabBackDecision(true, true, 1, false, false),
+            "Single non-home tab with history goes back in WebView"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.WEBVIEW_GO_BACK,
+            BrowserController.resolveTabBackDecision(true, true, 1, true, false),
+            "Single home tab with history goes back in WebView"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.WEBVIEW_GO_BACK,
+            BrowserController.resolveTabBackDecision(true, true, 1, false, true),
+            "Single agent takeover tab with history goes back in WebView"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.WEBVIEW_GO_BACK,
+            BrowserController.resolveTabBackDecision(true, true, 2, false, false),
+            "Multi-tab non-agent with history goes back in WebView"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.WEBVIEW_GO_BACK,
+            BrowserController.resolveTabBackDecision(true, true, 2, true, true),
+            "Multi-tab agent takeover with history goes back in WebView"
+        );
+
+        // Last tab with no WebView history
+        assertEquals(
+            BrowserController.TabBackDecision.CLOSE_TAB,
+            BrowserController.resolveTabBackDecision(true, false, 1, false, false),
+            "Last non-home tab without history closes itself (recreating fresh home tab)"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.EXIT_APP,
+            BrowserController.resolveTabBackDecision(true, false, 1, true, false),
+            "Last home tab without history exits app to prevent recreate loop"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.EXIT_APP,
+            BrowserController.resolveTabBackDecision(true, false, 1, false, true),
+            "Last agent-driven non-home tab without history exits instead of killing agent tab"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.EXIT_APP,
+            BrowserController.resolveTabBackDecision(true, false, 1, true, true),
+            "Last agent-driven home tab without history exits cleanly"
+        );
+
+        // Multi-tab with no WebView history
+        assertEquals(
+            BrowserController.TabBackDecision.CLOSE_TAB,
+            BrowserController.resolveTabBackDecision(true, false, 2, false, false),
+            "Multi-tab non-home without history closes active tab"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.CLOSE_TAB,
+            BrowserController.resolveTabBackDecision(true, false, 2, true, false),
+            "Multi-tab home without history closes active tab"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.SWITCH_FROM_AGENT_TAB,
+            BrowserController.resolveTabBackDecision(true, false, 2, false, true),
+            "Multi-tab agent-driven non-home switches away without closing"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.SWITCH_FROM_AGENT_TAB,
+            BrowserController.resolveTabBackDecision(true, false, 2, true, true),
+            "Multi-tab agent-driven home switches away without closing"
+        );
+
+        // Degenerate tabCount=0 with active tab guard
+        assertEquals(
+            BrowserController.TabBackDecision.EXIT_APP,
+            BrowserController.resolveTabBackDecision(true, false, 0, true, false),
+            "Degenerate tabCount=0 on home exits cleanly"
+        );
+        assertEquals(
+            BrowserController.TabBackDecision.CLOSE_TAB,
+            BrowserController.resolveTabBackDecision(true, false, 0, false, false),
+            "Degenerate tabCount=0 non-home delegates to CLOSE_TAB"
+        );
     }
 }

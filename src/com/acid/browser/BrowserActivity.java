@@ -2461,22 +2461,15 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         if (blockIfChromeLocked()) {
             return;
         }
-        BrowserController.TabSession tab = mController != null ? mController.getActiveTab() : null;
-        if (tab != null && tab.webView.canGoBack()) {
-            tab.webView.goBack();
-            return;
-        }
-        if (mController != null && mController.getTabs().size() > 1 && tab != null) {
-            if (mController.isTabDrivenByAgent(tab.id)) {
-                if (mController.switchToPreviousTab(tab.id)) {
-                    AcidFeedback.info(this, "Agent 仍在后台继续操作原标签页");
-                    return;
-                }
-                super.onBackPressed();
+        if (mController != null) {
+            BrowserController.BackNavigationResult result = mController.handleActiveTabBackNavigation();
+            if (result == BrowserController.BackNavigationResult.HANDLED) {
                 return;
             }
-            mController.closeTab(tab.id);
-            return;
+            if (result == BrowserController.BackNavigationResult.SWITCHED_AWAY_FROM_AGENT_TAB) {
+                AcidFeedback.info(this, "Agent 仍在后台继续操作原标签页");
+                return;
+            }
         }
         super.onBackPressed();
     }
