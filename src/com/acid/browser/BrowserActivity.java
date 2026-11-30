@@ -1545,8 +1545,8 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                     return;
                 }
                 if (blockIfChromeLocked()) return;
-                BrowserController.TabSession tab = mController.getActiveTab();
-                if (tab != null && tab.webView.canGoBack()) {
+                BrowserController.TabSession tab = mController != null ? mController.getActiveTab() : null;
+                if (mController != null && mController.canTabGoBack(tab)) {
                     tab.webView.goBack();
                 }
             }
@@ -2087,7 +2087,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
     private void updateNavButtons() {
         BrowserController.TabSession tab = mController != null ? mController.getActiveTab() : null;
-        boolean canBack = tab != null && tab.webView.canGoBack();
+        boolean canBack = mController != null && mController.canTabGoBack(tab);
         boolean canForward = tab != null && tab.webView.canGoForward();
         boolean locked = isChromeLockedByAgent();
         int activeIcon = AcidTheme.icon(mIsDarkMode);

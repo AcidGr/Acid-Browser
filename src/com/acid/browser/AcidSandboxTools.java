@@ -950,7 +950,7 @@ public class AcidSandboxTools {
                     try {
                         BrowserController.TabSession tab = mController.getTargetTab();
                         if (tab != null && tab.webView != null) {
-                            if (isBack && tab.webView.canGoBack()) {
+                            if (isBack && mController.canTabGoBack(tab)) {
                                 tab.webView.goBack();
                             } else if (!isBack) {
                                 tab.webView.reload();

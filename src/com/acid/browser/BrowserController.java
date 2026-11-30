@@ -22,7 +22,9 @@ import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.MimeTypeMap;
 import android.webkit.ValueCallback;
+import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
+import android.webkit.WebHistoryItem;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -555,35 +557,32 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         EXIT_APP
     }
 
-    static enum TabBackDecision {
-        WEBVIEW_GO_BACK,
-        CLOSE_TAB,
-        SWITCH_FROM_AGENT_TAB,
-        EXIT_APP
-    }
-
-    static TabBackDecision resolveTabBackDecision(
-        boolean hasActiveTab,
-        boolean canWebViewGoBack,
-        int tabCount,
-        boolean isHomePage,
-        boolean isTabDrivenByAgent
-    ) {
-        if (!hasActiveTab) {
-            return TabBackDecision.EXIT_APP;
+    /**
+     * Returns true only when {@code tab} has at least one real non-home page before the current
+     * history entry. Leading homepage/blank stack entries never count as navigable Back history.
+     */
+    public boolean canTabGoBack(TabSession tab) {
+        if (tab == null || tab.webView == null || !tab.webView.canGoBack()) {
+            return false;
         }
-        if (canWebViewGoBack) {
-            return TabBackDecision.WEBVIEW_GO_BACK;
+        try {
+            WebBackForwardList list = tab.webView.copyBackForwardList();
+            if (list == null) {
+                return true;
+            }
+            int limit = Math.min(list.getCurrentIndex(), list.getSize());
+            if (limit <= 0) {
+                return false;
+            }
+            List<String> backUrls = new ArrayList<String>(limit);
+            for (int i = 0; i < limit; i++) {
+                WebHistoryItem item = list.getItemAtIndex(i);
+                backUrls.add(item != null ? item.getUrl() : null);
+            }
+            return TabBackNavigationPolicy.hasRealBackHistory(backUrls, getHomeUrl());
+        } catch (Throwable ignored) {
+            return true;
         }
-        if (isTabDrivenByAgent) {
-            return tabCount > 1
-                ? TabBackDecision.SWITCH_FROM_AGENT_TAB
-                : TabBackDecision.EXIT_APP;
-        }
-        if (tabCount <= 1 && isHomePage) {
-            return TabBackDecision.EXIT_APP;
-        }
-        return TabBackDecision.CLOSE_TAB;
     }
 
     /**
@@ -593,8 +592,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
      */
     public BackNavigationResult handleActiveTabBackNavigation() {
         TabSession tab = mActiveTab;
-        boolean canWebViewGoBack = tab != null && tab.webView != null && tab.webView.canGoBack();
-        TabBackDecision decision = resolveTabBackDecision(
+        boolean canWebViewGoBack = canTabGoBack(tab);
+        TabBackNavigationPolicy.Decision decision = TabBackNavigationPolicy.resolve(
             tab != null,
             canWebViewGoBack,
             mTabs.size(),
@@ -2051,15 +2050,39 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         return false;
     }
 
-    public boolean isHomeUrl(String url) {
+    private static String stripSingleTrailingSlash(String url) {
+        if (url == null) return "";
+        int len = url.length();
+        if (len > 1 && url.charAt(len - 1) == '/' && !url.endsWith("://")) {
+            return url.substring(0, len - 1);
+        }
+        return url;
+    }
+
+    static boolean isHomeUrl(String url, String effectiveHomeUrl) {
         if (isLocalHomeUrl(url)) {
             return true;
         }
-        String effectiveHome = getHomeUrl();
-        if (effectiveHome != null && effectiveHome.equals(url != null ? url.trim() : null)) {
+        if (effectiveHomeUrl == null || url == null) {
+            return false;
+        }
+        String trimmedUrl = url.trim();
+        String trimmedHome = effectiveHomeUrl.trim();
+        if (trimmedHome.isEmpty()) {
+            return false;
+        }
+        if (trimmedHome.equals(trimmedUrl)) {
+            return true;
+        }
+        if ((trimmedHome.startsWith("http://") || trimmedHome.startsWith("https://"))
+                && stripSingleTrailingSlash(trimmedHome).equals(stripSingleTrailingSlash(trimmedUrl))) {
             return true;
         }
         return false;
+    }
+
+    public boolean isHomeUrl(String url) {
+        return isHomeUrl(url, getHomeUrl());
     }
 
     public boolean isCustomViewShowing() {
