@@ -243,6 +243,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testUnlimitedHistorySqliteMigrationAndPagination(); }
         });
 
+        // 38. 3-State Theme Mode (Follow System / Light / Dark), Legacy Migration & Live OS Config Resolution
+        run("38. 3-State Theme Mode: Default/Cycle, OS Night Config Resolution, Legacy Prefs/JSON Migration & Locale", new TestCase() {
+            @Override public void execute() throws Exception { testThreeStateThemeModeAndLegacyMigration(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -6743,6 +6748,116 @@ public final class TestRunner {
                 "Chunked batch delete removes all 620 matching URLs");
             assertEquals(Integer.valueOf(2), Integer.valueOf(pageRepo.getHistoryCount(null)),
                 "Exactly 2 non-deleted items remain");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(dir);
+        }
+    }
+
+    static void testThreeStateThemeModeAndLegacyMigration() throws Exception {
+        File dir = new File("build/test_s38_theme");
+        SkillStorageVault.deleteRecursiveSafe(dir);
+        dir.mkdirs();
+        try {
+            // 1. Default mode is THEME_SYSTEM and cycling follows SYSTEM -> LIGHT -> DARK -> SYSTEM
+            InMemoryPrefs freshPrefs = new InMemoryPrefs();
+            InMemoryPrefs freshLegacy = new InMemoryPrefs();
+            File settingsFile = new File(dir, "settings.json");
+            BrowserDataStore store = new BrowserDataStore(freshPrefs, freshLegacy, settingsFile);
+            assertEquals(Integer.valueOf(AcidSettings.THEME_SYSTEM), Integer.valueOf(store.getThemeMode()),
+                "Fresh install defaults to Follow System");
+            assertEquals(Integer.valueOf(AcidSettings.THEME_LIGHT),
+                Integer.valueOf(AcidTheme.nextThemeMode(AcidSettings.THEME_SYSTEM)), "Cycle: System -> Light");
+            assertEquals(Integer.valueOf(AcidSettings.THEME_DARK),
+                Integer.valueOf(AcidTheme.nextThemeMode(AcidSettings.THEME_LIGHT)), "Cycle: Light -> Dark");
+            assertEquals(Integer.valueOf(AcidSettings.THEME_SYSTEM),
+                Integer.valueOf(AcidTheme.nextThemeMode(AcidSettings.THEME_DARK)), "Cycle: Dark -> System");
+
+            // 2. OS uiMode night-mode resolution for all 3 modes (with combined screen/type flags)
+            int dayUiMode = android.content.res.Configuration.UI_MODE_TYPE_NORMAL
+                | android.content.res.Configuration.UI_MODE_NIGHT_NO;
+            int nightUiMode = android.content.res.Configuration.UI_MODE_TYPE_NORMAL
+                | android.content.res.Configuration.UI_MODE_NIGHT_YES;
+
+            assertTrue(!AcidTheme.isSystemNightUiMode(dayUiMode), "UI_MODE_NIGHT_NO is not night");
+            assertTrue(AcidTheme.isSystemNightUiMode(nightUiMode), "UI_MODE_NIGHT_YES is night");
+
+            assertTrue(!AcidTheme.resolveDarkModeFromUiMode(dayUiMode, AcidSettings.THEME_SYSTEM),
+                "THEME_SYSTEM resolves light under day OS uiMode");
+            assertTrue(AcidTheme.resolveDarkModeFromUiMode(nightUiMode, AcidSettings.THEME_SYSTEM),
+                "THEME_SYSTEM resolves dark under night OS uiMode");
+
+            assertTrue(!AcidTheme.resolveDarkModeFromUiMode(dayUiMode, AcidSettings.THEME_LIGHT),
+                "THEME_LIGHT stays light under day OS uiMode");
+            assertTrue(!AcidTheme.resolveDarkModeFromUiMode(nightUiMode, AcidSettings.THEME_LIGHT),
+                "THEME_LIGHT stays light under night OS uiMode");
+
+            assertTrue(AcidTheme.resolveDarkModeFromUiMode(dayUiMode, AcidSettings.THEME_DARK),
+                "THEME_DARK stays dark under day OS uiMode");
+            assertTrue(AcidTheme.resolveDarkModeFromUiMode(nightUiMode, AcidSettings.THEME_DARK),
+                "THEME_DARK stays dark under night OS uiMode");
+
+            store.setThemeMode(AcidSettings.THEME_DARK);
+            assertTrue(store.isDarkMode(), "store.isDarkMode() is true when THEME_DARK");
+            store.setThemeMode(AcidSettings.THEME_LIGHT);
+            assertTrue(!store.isDarkMode(), "store.isDarkMode() is false when THEME_LIGHT");
+
+            // 3. Seamless SharedPreferences migration from legacy boolean "dark_mode" without ClassCastException
+            InMemoryPrefs legacyDarkPrefs = new InMemoryPrefs();
+            legacyDarkPrefs.edit().putBoolean("dark_mode", true).apply();
+            BrowserDataStore migratedDarkStore = new BrowserDataStore(legacyDarkPrefs, new InMemoryPrefs(), null);
+            assertEquals(Integer.valueOf(AcidSettings.THEME_DARK), Integer.valueOf(migratedDarkStore.getThemeMode()),
+                "Legacy SharedPreferences dark_mode=true migrates to THEME_DARK");
+            assertTrue(!legacyDarkPrefs.contains("dark_mode"), "Legacy boolean dark_mode pref removed after migration");
+
+            InMemoryPrefs legacyFalsePrefs = new InMemoryPrefs();
+            legacyFalsePrefs.edit().putBoolean("dark_mode", false).apply();
+            BrowserDataStore migratedSysStore = new BrowserDataStore(legacyFalsePrefs, new InMemoryPrefs(), null);
+            assertEquals(Integer.valueOf(AcidSettings.THEME_SYSTEM), Integer.valueOf(migratedSysStore.getThemeMode()),
+                "Legacy SharedPreferences dark_mode=false upgrades to THEME_SYSTEM");
+            assertTrue(!legacyFalsePrefs.contains("dark_mode"), "Legacy boolean dark_mode=false pref cleaned up");
+
+            // 4. Legacy settings.json migration (dark_mode -> theme_mode) & canonical upgrade on sync
+            File legacyJsonFile = new File(dir, "legacy_settings.json");
+            AcidIo.writeFileUtf8(legacyJsonFile, "{\n  \"dark_mode\": true\n}\n");
+            InMemoryPrefs jsonMigPrefs = new InMemoryPrefs();
+            BrowserDataStore jsonMigStore = new BrowserDataStore(jsonMigPrefs, new InMemoryPrefs(), legacyJsonFile);
+            jsonMigStore.syncSettingsJsonFile();
+            assertEquals(Integer.valueOf(AcidSettings.THEME_DARK), Integer.valueOf(jsonMigStore.getThemeMode()),
+                "Legacy settings.json dark_mode=true imports as THEME_DARK");
+            String upgradedJson = AcidIo.readFileUtf8(legacyJsonFile);
+            assertTrue(upgradedJson.contains("\"theme_mode\": \"dark\""),
+                "syncSettingsJsonFile upgrades legacy JSON to canonical theme_mode field");
+
+            // Legacy backup restore with only dark_mode=true
+            JSONObject oldBackup = new JSONObject();
+            oldBackup.put("dark_mode", true);
+            BrowserDataStore restoreStore = new BrowserDataStore(new InMemoryPrefs(), new InMemoryPrefs(), null);
+            restoreStore.applyRestoredSettingsJson(oldBackup, true);
+            assertEquals(Integer.valueOf(AcidSettings.THEME_DARK), Integer.valueOf(restoreStore.getThemeMode()),
+                "Legacy backup JSON with dark_mode=true restores as THEME_DARK");
+
+            // 5. JSON hot-reload aliases (auto / white / night)
+            AcidIo.writeFileUtf8(settingsFile, "{\n  \"theme_mode\": \"white\"\n}\n");
+            assertTrue(store.reloadFromJsonFile(true), "Reloading theme_mode=white succeeds");
+            assertEquals(Integer.valueOf(AcidSettings.THEME_LIGHT), Integer.valueOf(store.getThemeMode()),
+                "Alias 'white' maps to THEME_LIGHT");
+            AcidIo.writeFileUtf8(settingsFile, "{\n  \"theme_mode\": \"auto\"\n}\n");
+            assertTrue(store.reloadFromJsonFile(true), "Reloading theme_mode=auto succeeds");
+            assertEquals(Integer.valueOf(AcidSettings.THEME_SYSTEM), Integer.valueOf(store.getThemeMode()),
+                "Alias 'auto' maps to THEME_SYSTEM");
+
+            // 6. Locale translations
+            try {
+                AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_EN);
+                assertEquals("Theme", AcidLocale.tr("外观主题"), "EN translation for theme title");
+                assertEquals("Select Theme", AcidLocale.tr("选择外观主题"), "EN translation for dialog title");
+                assertEquals("Light Mode", AcidLocale.tr("浅色模式"), "EN translation for light mode");
+                assertEquals("Dark Mode", AcidLocale.tr("深色模式"), "EN translation for dark mode");
+                assertEquals("Theme switched to: Follow System", AcidLocale.tr("外观主题已切换为: 跟随系统"),
+                    "EN translation for theme switched toast");
+            } finally {
+                AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
+            }
         } finally {
             SkillStorageVault.deleteRecursiveSafe(dir);
         }

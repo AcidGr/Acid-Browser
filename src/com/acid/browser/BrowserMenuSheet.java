@@ -53,6 +53,16 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
     }
 
     /**
+     * Dynamic multi-state visual provider for menu tiles with more than two states
+     * (e.g. 3-state theme selector: Follow System / Light / Dark).
+     */
+    public interface TileVisualProvider {
+        int getIconId();
+        String getTitle();
+        boolean isActive();
+    }
+
+    /**
      * Declarative specification for one tile in the 4x2 menu grid.
      */
     public static final class TileSpec {
@@ -62,6 +72,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         public final String inactiveTitle;
         public final boolean dismissOnTap;
         public final StateSource.BoolState stateSource;
+        public final TileVisualProvider visualProvider;
         public final Runnable onTap;
 
         public TileSpec(
@@ -73,17 +84,44 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
             StateSource.BoolState stateSource,
             Runnable onTap
         ) {
+            this(activeIconId, inactiveIconId, activeTitle, inactiveTitle, dismissOnTap, stateSource, null, onTap);
+        }
+
+        private TileSpec(
+            int activeIconId,
+            int inactiveIconId,
+            String activeTitle,
+            String inactiveTitle,
+            boolean dismissOnTap,
+            StateSource.BoolState stateSource,
+            TileVisualProvider visualProvider,
+            Runnable onTap
+        ) {
             this.activeIconId = activeIconId;
             this.inactiveIconId = inactiveIconId;
             this.activeTitle = activeTitle;
             this.inactiveTitle = inactiveTitle;
             this.dismissOnTap = dismissOnTap;
             this.stateSource = stateSource;
+            this.visualProvider = visualProvider;
             this.onTap = onTap;
         }
 
+        public static TileSpec dynamic(boolean dismissOnTap, TileVisualProvider visualProvider, Runnable onTap) {
+            return new TileSpec(
+                visualProvider.getIconId(),
+                visualProvider.getIconId(),
+                visualProvider.getTitle(),
+                visualProvider.getTitle(),
+                dismissOnTap,
+                null,
+                visualProvider,
+                onTap
+            );
+        }
+
         public static TileSpec route(int iconId, String title, Runnable onOpen) {
-            return new TileSpec(iconId, iconId, title, title, true, null, onOpen);
+            return new TileSpec(iconId, iconId, title, title, true, null, null, onOpen);
         }
 
         public static TileSpec routeWithStatus(
@@ -92,7 +130,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
             StateSource.BoolState highlightState,
             Runnable onOpen
         ) {
-            return new TileSpec(iconId, iconId, title, title, true, highlightState, onOpen);
+            return new TileSpec(iconId, iconId, title, title, true, highlightState, null, onOpen);
         }
     }
 
@@ -337,7 +375,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
     private int mCurrentPage = 0;
 
     // Fallback states when constructed via legacy MenuActionListener
-    private final StateSource.MutableBoolState mDarkState;
+    private int mThemeMode = AcidSettings.THEME_SYSTEM;
     private final StateSource.MutableBoolState mIncognitoState;
     private final StateSource.MutableBoolState mDesktopState;
     private final StateSource.MutableBoolState mFullscreenState;
@@ -357,7 +395,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         setTitle("功能");
         getScrollView().setVisibility(View.GONE);
 
-        mDarkState = new StateSource.MutableBoolState(false);
+        mThemeMode = dataStore != null ? dataStore.getThemeMode() : AcidSettings.THEME_SYSTEM;
         mIncognitoState = new StateSource.MutableBoolState(false);
         mDesktopState = new StateSource.MutableBoolState(false);
         mFullscreenState = new StateSource.MutableBoolState(
@@ -369,6 +407,13 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         mMcpState = new StateSource.MutableBoolState(false);
 
         if (dataStore != null) {
+            dataStore.observe(AcidSettings.THEME_MODE, new AcidSettings.KeyObserver<Integer>() {
+                @Override
+                public void onSettingChanged(Integer newValue) {
+                    mThemeMode = AcidSettings.THEME_MODE.sanitize(newValue).intValue();
+                    refreshTileVisuals();
+                }
+            });
             dataStore.observe(AcidSettings.FULLSCREEN_ENABLED, new AcidSettings.KeyObserver<Boolean>() {
                 @Override
                 public void onSettingChanged(Boolean newValue) {
@@ -416,8 +461,24 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         List<TileSpec> list = new ArrayList<TileSpec>();
 
         // Page 1 (8 items)
-        list.add(new TileSpec(
-            AcidIcons.ICON_MOON, AcidIcons.ICON_SUN, "日间模式", "夜间模式", false, mDarkState,
+        list.add(TileSpec.dynamic(
+            false,
+            new TileVisualProvider() {
+                @Override
+                public int getIconId() {
+                    return AcidTheme.themeModeIcon(mThemeMode);
+                }
+
+                @Override
+                public String getTitle() {
+                    return AcidSettings.THEME_MODE.indexToLabel(mThemeMode);
+                }
+
+                @Override
+                public boolean isActive() {
+                    return mThemeMode != AcidSettings.THEME_SYSTEM;
+                }
+            },
             new Runnable() {
                 @Override public void run() { if (listener != null) listener.onToggleDarkMode(); }
             }
@@ -651,7 +712,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
     }
 
     public void updateCards(
-        boolean isDarkMode,
+        int themeMode,
         boolean isIncognito,
         boolean isDesktop,
         boolean isFullscreen,
@@ -659,7 +720,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         int providerCount,
         int modelCount
     ) {
-        mDarkState.syncExternal(isDarkMode);
+        mThemeMode = AcidSettings.THEME_MODE.sanitize(Integer.valueOf(themeMode)).intValue();
         mIncognitoState.syncExternal(isIncognito);
         mDesktopState.syncExternal(isDesktop);
         mFullscreenState.syncExternal(isFullscreen);
@@ -669,6 +730,15 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
     }
 
     private void refreshSingleTile(TileSpec spec, MenuCardItem tile) {
+        if (spec.visualProvider != null) {
+            tile.update(
+                spec.visualProvider.getIconId(),
+                spec.visualProvider.getTitle(),
+                spec.visualProvider.isActive(),
+                mIsDarkMode
+            );
+            return;
+        }
         boolean active = spec.stateSource != null && spec.stateSource.get();
         tile.update(
             active ? spec.activeIconId : spec.inactiveIconId,
@@ -679,8 +749,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
     }
 
     private void refreshTileVisuals() {
-        if (mDarkState == null) return;
-        mDarkState.syncExternal(mIsDarkMode);
+        if (mTileViews == null) return;
         for (int i = 0; i < mSpecs.size() && i < mTileViews.size(); i++) {
             refreshSingleTile(mSpecs.get(i), mTileViews.get(i));
         }

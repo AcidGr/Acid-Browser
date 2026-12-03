@@ -299,9 +299,22 @@ public class BrowserDataStore {
             }
             if (!pending && mSettingsJsonFile.exists()) {
                 reloadFromJsonFile(false);
+                // Upgrade legacy settings.json files (e.g. dark_mode -> theme_mode) to canonical schema.
+                if (needsCanonicalThemeModeUpgrade(mLastSyncedSettingsJson)) {
+                    saveToJsonFile();
+                }
             } else {
                 saveToJsonFile();
             }
+        }
+    }
+
+    private static boolean needsCanonicalThemeModeUpgrade(String rawJson) {
+        if (rawJson == null || rawJson.isEmpty()) return false;
+        try {
+            return !new JSONObject(rawJson).has(AcidSettings.THEME_MODE.jsonKey);
+        } catch (Exception ignored) {
+            return false;
         }
     }
 
@@ -535,9 +548,9 @@ public class BrowserDataStore {
         SharedPreferences.Editor ed,
         AcidSettings.SettingKey<T> key
     ) throws Exception {
-        if (!key.exportToJson || !json.has(key.jsonKey)) return null;
+        if (!key.exportToJson || !key.hasValueInJson(json)) return null;
         T oldVal = get(key);
-        T nextVal = key.sanitize(key.parseFromJson(json.get(key.jsonKey)));
+        T nextVal = key.parseFromJsonObject(json);
         key.write(ed, nextVal);
         boolean changed = (oldVal == null) ? (nextVal != null) : !oldVal.equals(nextVal);
         return changed ? new ChangedKeyEntry<T>(key, nextVal) : null;
@@ -600,8 +613,8 @@ public class BrowserDataStore {
         if (!key.exportToJson) return null;
         T oldVal = get(key);
         final T nextVal;
-        if (backupSettings != null && backupSettings.has(key.jsonKey)) {
-            nextVal = key.sanitize(key.parseFromJson(backupSettings.get(key.jsonKey)));
+        if (key.hasValueInJson(backupSettings)) {
+            nextVal = key.parseFromJsonObject(backupSettings);
         } else if (overwriteMode) {
             nextVal = key.defaultValue;
         } else {
@@ -681,8 +694,15 @@ public class BrowserDataStore {
     }
 
     // Convenience typed delegates (backed by AcidSettings registry)
-    public boolean isDarkMode() { return get(AcidSettings.DARK_MODE).booleanValue(); }
-    public void setDarkMode(boolean dark) { set(AcidSettings.DARK_MODE, Boolean.valueOf(dark)); }
+    public int getThemeMode() { return get(AcidSettings.THEME_MODE).intValue(); }
+    public void setThemeMode(int mode) { set(AcidSettings.THEME_MODE, Integer.valueOf(mode)); }
+    public boolean isDarkMode() { return AcidTheme.resolveDarkMode(mContext, getThemeMode()); }
+    public boolean isDarkMode(android.content.res.Configuration config) {
+        return AcidTheme.resolveDarkMode(config, getThemeMode());
+    }
+    public void setDarkMode(boolean dark) {
+        setThemeMode(dark ? AcidSettings.THEME_DARK : AcidSettings.THEME_LIGHT);
+    }
 
     public boolean isFullscreenEnabled() { return get(AcidSettings.FULLSCREEN_ENABLED).booleanValue(); }
     public void setFullscreenEnabled(boolean enabled) { set(AcidSettings.FULLSCREEN_ENABLED, Boolean.valueOf(enabled)); }

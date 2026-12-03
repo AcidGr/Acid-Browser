@@ -1750,8 +1750,16 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     private void applyDarkModeToSettings(WebView wv, boolean dark) {
         wv.setBackgroundColor(AcidTheme.bg(dark));
         WebSettings s = wv.getSettings();
-        if (Build.VERSION.SDK_INT >= 29) {
-            // Android 10+ 原生 Force Dark (通过反射调用，兼容 SDK 23 基础编译)
+        if (Build.VERSION.SDK_INT >= 33) {
+            // Android 13+ replaces setForceDark with setAlgorithmicDarkeningAllowed (reflected for SDK 23 compile).
+            try {
+                java.lang.reflect.Method setAlgoDark = s.getClass().getMethod("setAlgorithmicDarkeningAllowed", boolean.class);
+                setAlgoDark.invoke(s, Boolean.valueOf(dark));
+            } catch (Exception e) {
+                Log.w(TAG, "WebSettings.setAlgorithmicDarkeningAllowed unavailable; relying on injected dark CSS", e);
+            }
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            // Android 10-12 原生 Force Dark (通过反射调用，兼容 SDK 23 基础编译)
             try {
                 java.lang.reflect.Method setForceDark = s.getClass().getMethod("setForceDark", int.class);
                 // 2 = WebSettings.FORCE_DARK_ON, 0 = WebSettings.FORCE_DARK_OFF
@@ -2331,8 +2339,9 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             setBlockImages(mDataStore.isBlockImagesEnabled());
             setWebTextZoom(mDataStore.getWebTextZoom());
             AdBlockManager.getInstance(mContext).syncFromDataStore();
-            if (mDarkMode != mDataStore.isDarkMode()) {
-                setDarkMode(mDataStore.isDarkMode());
+            boolean resolvedDark = AcidTheme.resolveDarkMode(mContext, mDataStore.getThemeMode());
+            if (mDarkMode != resolvedDark) {
+                setDarkMode(resolvedDark);
             }
             if (mListener != null) {
                 mListener.onSettingsReloaded();

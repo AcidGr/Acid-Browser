@@ -3,6 +3,7 @@ package com.acid.browser;
 import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
@@ -382,6 +383,57 @@ public final class AcidTheme {
         } catch (Exception e) {
             Log.w(TAG, "Failed to hide soft keyboard", e);
         }
+    }
+
+    /** Pure helper: returns true when an Android {@code Configuration.uiMode} bitmask indicates Night Mode. */
+    public static boolean isSystemNightUiMode(int uiMode) {
+        return (uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    /** Returns true when the given Android {@link Configuration} is in OS Night Mode. */
+    public static boolean isSystemNightMode(Configuration config) {
+        return config != null && isSystemNightUiMode(config.uiMode);
+    }
+
+    /** Returns true when the host OS is currently in Night Mode. */
+    public static boolean isSystemNightMode(Context context) {
+        if (context == null || context.getResources() == null) return false;
+        return isSystemNightMode(context.getResources().getConfiguration());
+    }
+
+    /** Pure helper: resolves a 3-state {@link AcidSettings#THEME_MODE} against a raw {@code uiMode} bitmask. */
+    public static boolean resolveDarkModeFromUiMode(int uiMode, int themeMode) {
+        if (themeMode == AcidSettings.THEME_DARK) return true;
+        if (themeMode == AcidSettings.THEME_LIGHT) return false;
+        return isSystemNightUiMode(uiMode);
+    }
+
+    /** Resolves a 3-state {@link AcidSettings#THEME_MODE} setting into an effective dark boolean. */
+    public static boolean resolveDarkMode(Context context, int themeMode) {
+        if (themeMode == AcidSettings.THEME_DARK) return true;
+        if (themeMode == AcidSettings.THEME_LIGHT) return false;
+        return isSystemNightMode(context);
+    }
+
+    /** Resolves a 3-state {@link AcidSettings#THEME_MODE} setting against an explicit Configuration. */
+    public static boolean resolveDarkMode(Configuration config, int themeMode) {
+        return config != null
+            ? resolveDarkModeFromUiMode(config.uiMode, themeMode)
+            : (themeMode == AcidSettings.THEME_DARK);
+    }
+
+    /** Cycles the 3-state theme mode: Follow System -> Light -> Dark -> Follow System. */
+    public static int nextThemeMode(int currentThemeMode) {
+        if (currentThemeMode == AcidSettings.THEME_SYSTEM) return AcidSettings.THEME_LIGHT;
+        if (currentThemeMode == AcidSettings.THEME_LIGHT) return AcidSettings.THEME_DARK;
+        return AcidSettings.THEME_SYSTEM;
+    }
+
+    /** Single source of truth mapping {@link AcidSettings#THEME_MODE} to its vector icon ID. */
+    public static int themeModeIcon(int themeMode) {
+        if (themeMode == AcidSettings.THEME_LIGHT) return AcidIcons.ICON_SUN;
+        if (themeMode == AcidSettings.THEME_DARK) return AcidIcons.ICON_MOON;
+        return AcidIcons.ICON_THEME_AUTO;
     }
 
     public static void hideKeyboard(Activity activity) {

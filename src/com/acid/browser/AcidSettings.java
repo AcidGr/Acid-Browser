@@ -45,6 +45,14 @@ public final class AcidSettings {
         public abstract T parseFromJson(Object rawJsonVal);
         public abstract String schemaTypeDescription();
 
+        public boolean hasValueInJson(JSONObject json) {
+            return json != null && json.has(jsonKey);
+        }
+
+        public T parseFromJsonObject(JSONObject json) throws JSONException {
+            return sanitize(parseFromJson(json.get(jsonKey)));
+        }
+
         public T sanitize(T candidate) {
             return candidate != null ? candidate : defaultValue;
         }
@@ -214,7 +222,7 @@ public final class AcidSettings {
      * Integer-indexed enum setting stored as an {@code int} in {@code SharedPreferences}
      * (preserving backward compatibility) and exported as a readable code string in {@code settings.json}.
      */
-    public static final class EnumIndexKey extends SettingKey<Integer> {
+    public static class EnumIndexKey extends SettingKey<Integer> {
         public final String[] codes;
         public final String[] displayLabels;
         private final String[] mAliasPairs;
@@ -404,9 +412,83 @@ public final class AcidSettings {
         "clear_on_exit", "clear_on_exit", false, "退出时自动清理", true, false
     ));
 
-    public static final BoolKey DARK_MODE = register(new BoolKey(
-        "dark_mode", "dark_mode", false, "夜间模式", true, false
-    ));
+    public static final int THEME_SYSTEM = 0; // 跟随系统
+    public static final int THEME_LIGHT  = 1; // 浅色模式
+    public static final int THEME_DARK   = 2; // 深色模式
+
+    private static final String LEGACY_DARK_MODE_KEY = "dark_mode";
+
+    /**
+     * 3-state appearance setting ({@code system | light | dark}) with seamless, crash-safe
+     * one-time migration from legacy boolean {@code dark_mode} in SharedPreferences and JSON.
+     */
+    private static final class ThemeModeKey extends EnumIndexKey {
+        ThemeModeKey() {
+            super(
+                "theme_mode",
+                "theme_mode",
+                THEME_SYSTEM,
+                "外观主题",
+                new String[]{"system", "light", "dark"},
+                new String[]{"跟随系统", "浅色模式", "深色模式"},
+                new String[]{
+                    "auto", "system",
+                    "default", "system",
+                    "day", "light",
+                    "white", "light",
+                    "night", "dark",
+                    "black", "dark"
+                }
+            );
+        }
+
+        @Override
+        public Integer read(SharedPreferences primary, SharedPreferences legacy) {
+            if (primary.contains(prefKey)) {
+                try {
+                    return sanitize(Integer.valueOf(primary.getInt(prefKey, defaultValue.intValue())));
+                } catch (ClassCastException ignored) {
+                    return defaultValue;
+                }
+            }
+            if (primary.contains(LEGACY_DARK_MODE_KEY)) {
+                boolean legacyDark = false;
+                try {
+                    legacyDark = primary.getBoolean(LEGACY_DARK_MODE_KEY, false);
+                } catch (ClassCastException ignored) {}
+                int migrated = legacyDark ? THEME_DARK : THEME_SYSTEM;
+                primary.edit()
+                    .putInt(prefKey, migrated)
+                    .remove(LEGACY_DARK_MODE_KEY)
+                    .apply();
+                return Integer.valueOf(migrated);
+            }
+            return defaultValue;
+        }
+
+        @Override
+        public boolean hasValueInJson(JSONObject json) {
+            return json != null && (json.has(jsonKey) || json.has(LEGACY_DARK_MODE_KEY));
+        }
+
+        @Override
+        public Integer parseFromJsonObject(JSONObject json) throws JSONException {
+            if (json.has(jsonKey)) {
+                return sanitize(parseFromJson(json.get(jsonKey)));
+            }
+            Object rawLegacy = json.get(LEGACY_DARK_MODE_KEY);
+            boolean legacyDark = false;
+            if (rawLegacy instanceof Boolean) {
+                legacyDark = ((Boolean) rawLegacy).booleanValue();
+            } else if (rawLegacy != null) {
+                String s = String.valueOf(rawLegacy).trim();
+                legacyDark = "true".equalsIgnoreCase(s) || "1".equals(s);
+            }
+            return Integer.valueOf(legacyDark ? THEME_DARK : THEME_SYSTEM);
+        }
+    }
+
+    public static final EnumIndexKey THEME_MODE = register(new ThemeModeKey());
 
     public static final BoolKey FULLSCREEN_ENABLED = register(new BoolKey(
         "fullscreen_enabled", "fullscreen_enabled", false, "全屏模式", true, false

@@ -234,7 +234,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                 runOnUiThread(action);
             }
         });
-        mIsDarkMode = mDataStore.isDarkMode();
+        mIsDarkMode = mDataStore.isDarkMode(getResources().getConfiguration());
         getWindow().setBackgroundDrawable(new ColorDrawable(AcidTheme.bg(mIsDarkMode)));
 
         setContentView(buildContentView());
@@ -815,6 +815,12 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                 @Override
                 public void onLanguageChanged(int langIndex) {
                     applyLanguageHotSwitch();
+                }
+
+                @Override
+                public void onThemeModeChanged(int themeMode) {
+                    applyResolvedTheme(null);
+                    updateMenuSheetCards();
                 }
 
                 @Override
@@ -1660,11 +1666,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             if (mController != null) {
                 mController.applySettingsHotReload();
             }
-            boolean storeDark = mDataStore.isDarkMode();
-            if (mIsDarkMode != storeDark) {
-                mIsDarkMode = storeDark;
-                applyTheme(mIsDarkMode);
-            }
+            applyResolvedTheme(null);
             boolean storeFullscreen = mDataStore.isFullscreenEnabled();
             if (mIsFullscreenMode != storeFullscreen) {
                 setFullscreenMode(storeFullscreen);
@@ -1738,14 +1740,30 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         }
     }
 
-    private void toggleDarkMode() {
-        mIsDarkMode = !mIsDarkMode;
-        mDataStore.setDarkMode(mIsDarkMode);
-        if (mController != null) {
-            mController.setDarkMode(mIsDarkMode);
+    private void applyResolvedTheme(android.content.res.Configuration configOverride) {
+        if (mDataStore == null) return;
+        android.content.res.Configuration cfg = (configOverride != null)
+            ? configOverride
+            : getResources().getConfiguration();
+        boolean nextDark = mDataStore.isDarkMode(cfg);
+        if (mIsDarkMode != nextDark) {
+            mIsDarkMode = nextDark;
+            if (mController != null) {
+                mController.setDarkMode(mIsDarkMode);
+            }
+            applyTheme(mIsDarkMode);
         }
-        applyTheme(mIsDarkMode);
+    }
+
+    private void toggleDarkMode() {
+        int currentMode = mDataStore != null ? mDataStore.getThemeMode() : AcidSettings.THEME_SYSTEM;
+        int nextMode = AcidTheme.nextThemeMode(currentMode);
+        if (mDataStore != null) {
+            mDataStore.setThemeMode(nextMode);
+        }
+        applyResolvedTheme(null);
         updateMenuSheetCards();
+        AcidFeedback.info(this, "外观主题已切换为: " + AcidSettings.THEME_MODE.indexToLabel(nextMode));
     }
 
     private void toggleIncognitoMode() {
@@ -1966,8 +1984,9 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             ? mAgentLoop.getModelStore().getProviders().size() : 1;
         int modelCount = (mAgentLoop != null && mAgentLoop.getModelStore() != null)
             ? mAgentLoop.getModelStore().getTotalLoadedModelsCount() : 1;
+        int themeMode = mDataStore != null ? mDataStore.getThemeMode() : AcidSettings.THEME_SYSTEM;
         mMenuSheet.updateCards(
-            mIsDarkMode,
+            themeMode,
             mIncognitoMode,
             mController != null && mController.isDesktopMode(),
             mIsFullscreenMode,
@@ -2494,6 +2513,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
     protected void onResume() {
         super.onResume();
         AcidFeedback.registerHost(mInAppToastHost);
+        applyResolvedTheme(null);
         if (mController != null) {
             mController.onResume();
         }
@@ -2513,6 +2533,8 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         if (AcidLocale.onSystemConfigurationChanged(this, newConfig, mDataStore)) {
             applyLanguageHotSwitch();
         }
+        applyResolvedTheme(newConfig);
+        updateMenuSheetCards();
         if (mIsFullscreenMode) {
             applyFullscreenWindowFlags(true);
         }

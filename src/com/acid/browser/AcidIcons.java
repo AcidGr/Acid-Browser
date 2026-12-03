@@ -77,6 +77,7 @@ public class AcidIcons {
     public static final int ICON_FULLSCREEN = 49;     // fullscreen expand corners
     public static final int ICON_FULLSCREEN_EXIT = 50;// fullscreen collapse corners
     public static final int ICON_TEXT_SIZE = 51;      // typographic "TT" text size icon
+    public static final int ICON_THEME_AUTO = 52;     // half-shaded contrast circle (follow system theme)
 
     /**
      * Parses a subset of SVG path data ("M x y L x y H x V y C x1 y1 x2 y2 x y Z")
@@ -562,6 +563,17 @@ public class AcidIcons {
                 p.addPath(parseSvgPath(
                     "M 4 6 H 16 M 10 6 V 19 " +
                     "M 13.5 12 H 21.5 M 17.5 12 V 19"
+                ));
+                break;
+
+            case ICON_THEME_AUTO:
+                // Half-shaded contrast circle representing Follow System theme
+                p.addCircle(12f, 12f, 8.5f, Path.Direction.CW);
+                p.addPath(parseSvgPath(
+                    "M 12 3.5 V 20.5 " +
+                    "M 12 7.5 L 17.5 7.5 " +
+                    "M 12 12 L 20.3 12 " +
+                    "M 12 16.5 L 17.5 16.5"
                 ));
                 break;
 

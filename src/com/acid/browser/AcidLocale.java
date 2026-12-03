@@ -379,6 +379,9 @@ public final class AcidLocale {
         if (s.startsWith("界面语言已切换为: ")) {
             return "Language switched to: " + tr(s.substring(10).trim());
         }
+        if (s.startsWith("外观主题已切换为: ")) {
+            return "Theme switched to: " + tr(s.substring(10).trim());
+        }
         if (s.endsWith(" (标准)")) {
             return s.substring(0, s.length() - 5) + " (Default)";
         }
@@ -852,6 +855,10 @@ public final class AcidLocale {
         EN_MAP.put("界面语言", "Language");
         EN_MAP.put("选择界面语言", "Select Language");
         EN_MAP.put("跟随系统", "Follow System");
+        EN_MAP.put("外观主题", "Theme");
+        EN_MAP.put("选择外观主题", "Select Theme");
+        EN_MAP.put("浅色模式", "Light Mode");
+        EN_MAP.put("深色模式", "Dark Mode");
         EN_MAP.put("设置", "Settings");
         EN_MAP.put("功能", "Menu");
         EN_MAP.put("浏览与智能体", "Browsing & AI Agent");
@@ -935,8 +942,6 @@ public final class AcidLocale {
         EN_MAP.put("已恢复正常图片加载", "Restored image loading");
 
         // Main Menu Tiles & Browser Mode Toasts
-        EN_MAP.put("日间模式", "Light Mode");
-        EN_MAP.put("夜间模式", "Dark Mode");
         EN_MAP.put("无痕模式", "Incognito");
         EN_MAP.put("书签收藏", "Bookmarks");
         EN_MAP.put("历史浏览", "History");

@@ -37,6 +37,7 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
         void onDoNotTrackChanged(boolean enabled);
         void onBlockImagesChanged(boolean enabled);
         void onLanguageChanged(int langIndex);
+        void onThemeModeChanged(int themeMode);
         void onWebTextZoomChanged(int zoom);
         void onImportBookmarksRequested();
         void onExportBookmarksRequested();
@@ -203,6 +204,13 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
                 container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "显示与排版"));
                 container.addView(AcidWidgets.groupCard(
                     ctx, mIsDarkMode,
+                    AcidWidgets.navRow(
+                        ctx, mIsDarkMode, getThemeModeIcon(), accent,
+                        AcidSettings.THEME_MODE.title, getThemeModeLabel(),
+                        new OnClickListener() {
+                            @Override public void onClick(View v) { showThemeModeDialog(); }
+                        }
+                    ),
                     AcidWidgets.navRow(
                         ctx, mIsDarkMode, AcidIcons.ICON_TEXT_SIZE, accent,
                         AcidSettings.WEB_TEXT_ZOOM.title, getWebTextZoomLabel(),
@@ -419,6 +427,14 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
 
     private String getLanguageLabel() {
         return AcidSettings.LANGUAGE.indexToLabel(mDataStore.getLanguageIndex());
+    }
+
+    private String getThemeModeLabel() {
+        return AcidSettings.THEME_MODE.indexToLabel(mDataStore.getThemeMode());
+    }
+
+    private int getThemeModeIcon() {
+        return AcidTheme.themeModeIcon(mDataStore.getThemeMode());
     }
 
     private String getWebTextZoomLabel() {
@@ -780,6 +796,26 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
                 pinnedFooter.addView(AcidWidgets.buttonRow(ctx, btnReset, btnDone));
             }
         }).withOnPause(commitPending);
+    }
+
+    private void showThemeModeDialog() {
+        final Context ctx = getContext();
+        final String[] items = AcidSettings.THEME_MODE.displayLabels;
+        AcidDialogs.chooseSingle(
+            ctx, mIsDarkMode, "选择外观主题",
+            items, mDataStore.getThemeMode(),
+            new AcidDialogs.SingleChoiceCallback() {
+                @Override
+                public void onSelected(int which) {
+                    mDataStore.setThemeMode(which);
+                    if (mListener != null) {
+                        mListener.onThemeModeChanged(which);
+                    }
+                    refreshActivePage();
+                    AcidFeedback.ok(ctx, "外观主题已切换为: " + items[which]);
+                }
+            }
+        );
     }
 
     private void showLanguageDialog() {
