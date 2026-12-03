@@ -1294,19 +1294,56 @@ public class AcidSandboxTools {
                 + "). Inspect it with `bash` or upload it onto a webpage via `browser(action='upload')`.";
         }
         try {
-            String content = AcidIo.readFileUtf8(f);
-            String[] lines = content.split("\n", -1);
+            final int MAX_LINE_CHARS = 16384;
+            int startLine = offset; // 1-based inclusive
+            int endLine = offset + limit - 1; // 1-based inclusive
+            List<String> windowLines = new ArrayList<String>(Math.min(limit, 256));
+            int totalLines = 0;
+
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new java.io.FileInputStream(f), StandardCharsets.UTF_8),
+                16384
+            );
+            try {
+                StringBuilder cur = new StringBuilder();
+                int ch;
+                while ((ch = br.read()) != -1) {
+                    if (ch == '\n') {
+                        totalLines++;
+                        if (totalLines >= startLine && totalLines <= endLine) {
+                            windowLines.add(cur.toString());
+                        }
+                        cur.setLength(0);
+                    } else {
+                        if (totalLines + 1 >= startLine && totalLines + 1 <= endLine) {
+                            if (cur.length() < MAX_LINE_CHARS) {
+                                cur.append((char) ch);
+                            } else if (cur.length() == MAX_LINE_CHARS) {
+                                cur.append("... [line truncated]");
+                            }
+                        }
+                    }
+                }
+                // Match String.split("\n", -1): total lines is always (newlineCount + 1)
+                totalLines++;
+                if (totalLines >= startLine && totalLines <= endLine) {
+                    windowLines.add(cur.toString());
+                }
+            } finally {
+                AcidIo.closeQuietly(br);
+            }
+
             StringBuilder sb = new StringBuilder();
             sb.append("File: ").append(f.getAbsolutePath())
-              .append(" (Total lines: ").append(lines.length).append(")\n");
-            int startIdx = Math.min(offset - 1, lines.length);
-            int endIdx = Math.min(startIdx + limit, lines.length);
-            for (int i = startIdx; i < endIdx; i++) {
-                sb.append(i + 1).append(": ").append(lines[i]).append("\n");
+              .append(" (Total lines: ").append(totalLines).append(")\n");
+            int startIdx = Math.min(offset - 1, totalLines);
+            int endIdx = Math.min(startIdx + limit, totalLines);
+            for (int i = 0; i < windowLines.size() && (startIdx + i) < endIdx; i++) {
+                sb.append(startIdx + i + 1).append(": ").append(windowLines.get(i)).append("\n");
             }
-            if (endIdx < lines.length) {
+            if (endIdx < totalLines) {
                 sb.append("\n(Showing lines ").append(startIdx + 1).append("-").append(endIdx)
-                  .append(" of ").append(lines.length).append(". Use offset=").append(endIdx + 1)
+                  .append(" of ").append(totalLines).append(". Use offset=").append(endIdx + 1)
                   .append(" to continue.)\n");
             } else if (isInsideSkills(f) && mController != null && mController.getSkillManager() != null) {
                 SkillManager.SkillMeta meta = mController.getSkillManager().findSkillMetaForFile(f);
@@ -1651,6 +1688,11 @@ public class AcidSandboxTools {
         }
         if (oldStr.isEmpty()) {
             return "Error: old_string cannot be empty.";
+        }
+        final long MAX_EDIT_FILE_BYTES = 4L * 1024L * 1024L;
+        if (f.length() > MAX_EDIT_FILE_BYTES) {
+            return "Error: File too large for in-memory edit (" + AgentAttachmentHelper.formatFileSize(f.length())
+                + " > 4 MB). Use `bash` for streaming edits.";
         }
         try {
             String content = AcidIo.readFileUtf8(f);

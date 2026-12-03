@@ -11,7 +11,6 @@ import android.os.Build;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
-import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -19,7 +18,6 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -60,8 +58,6 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         }
         return BTN_MODE_SEND;
     }
-
-    private static final String TAG = "AgentFloatingView";
 
     public interface AgentHostCallback {
         void onUnreadStateChanged(boolean hasUnread, boolean running, boolean pausedForTakeover);
@@ -1355,11 +1351,19 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
                     boolean expand = (mDetailContainer.getVisibility() != View.VISIBLE);
                     mDetailContainer.setVisibility(expand ? View.VISIBLE : View.GONE);
                     mChevron.setIcon(expand ? AcidIcons.ICON_CHEVRON_UP : AcidIcons.ICON_CHEVRON_DOWN);
+                    if (expand && mLastBoundItem != null) {
+                        bindDetails(mLastBoundItem, mLastBoundDark);
+                    }
                 }
             });
         }
 
+        private AcidSessionStore.UiMessageItem mLastBoundItem;
+        private boolean mLastBoundDark;
+
         public void bind(AcidSessionStore.UiMessageItem item, boolean dark) {
+            mLastBoundItem = item;
+            mLastBoundDark = dark;
             Context ctx = getContext();
             int cardBg = AcidTheme.raised(dark);
             int borderCol = AcidTheme.raisedBorder(dark);
@@ -1416,11 +1420,25 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
             }
 
             mChevron.setColor(mutedCol);
+            if (mDetailContainer.getVisibility() == View.VISIBLE) {
+                bindDetails(item, dark);
+            }
+        }
+
+        private void bindDetails(AcidSessionStore.UiMessageItem item, boolean dark) {
+            Context ctx = getContext();
+            int mutedCol = AcidTheme.muted(dark);
             mLblArgs.setTextColor(mutedCol);
             mLblRes.setTextColor(mutedCol);
             mTvArgsCode.setBackground(AcidTheme.pillBg(ctx, AcidTheme.codeBlockBg(dark), AcidTheme.codeBlockBorder(dark), AcidTheme.RADIUS_BADGE));
             mTvResultCode.setBackground(AcidTheme.pillBg(ctx, AcidTheme.codeBlockBg(dark), AcidTheme.codeBlockBorder(dark), AcidTheme.RADIUS_BADGE));
-            mTvArgsCode.setText(item.toolArgsJson != null ? item.toolArgsJson : "{}");
+            String argsText = item.toolArgsJson != null ? item.toolArgsJson : "{}";
+            if (argsText.length() > 3500) {
+                argsText = argsText.substring(0, 3500) + (AcidLocale.isEn()
+                    ? ("\n... [Truncated, " + item.toolArgsJson.length() + " chars total]")
+                    : ("\n... [参数已截断，共 " + item.toolArgsJson.length() + " 字符]"));
+            }
+            mTvArgsCode.setText(argsText);
             String resText = item.toolResult != null ? item.toolResult : "";
             if ("正在执行...".equals(resText)
                 || "正在生成调用参数...".equals(resText)

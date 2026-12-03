@@ -80,6 +80,7 @@ public class AdBlockManager {
         final Map<String, List<String>> domainElementHiding = new HashMap<String, List<String>>();
         final List<String> globalElementHiding = new ArrayList<String>();
         final List<CssHidingRule> negatedElementHiding = new ArrayList<CssHidingRule>();
+        volatile String cachedGlobalCss;
     }
 
     private final Context mContext;
@@ -852,17 +853,60 @@ public class AdBlockManager {
         }
     }
 
+    private static final String HIDING_DECL =
+        " { display: none !important; height: 0 !important; visibility: hidden !important; pointer-events: none !important; }\n";
+    private static final int CSS_BATCH_SIZE = 200;
+
+    private static void appendBatchedSelectors(StringBuilder css, java.util.Collection<String> selectors) {
+        if (selectors == null || selectors.isEmpty()) return;
+        int count = 0;
+        for (String sel : selectors) {
+            if (!isSafeCssSelector(sel)) continue;
+            if (count > 0) {
+                css.append(", ");
+            }
+            css.append(sel);
+            count++;
+            if (count >= CSS_BATCH_SIZE) {
+                css.append(HIDING_DECL);
+                count = 0;
+            }
+        }
+        if (count > 0) {
+            css.append(HIDING_DECL);
+        }
+    }
+
+    private static String getOrBuildGlobalCss(RuleSet rules) {
+        if (rules == null || rules.globalElementHiding.isEmpty()) {
+            return "";
+        }
+        String cached = rules.cachedGlobalCss;
+        if (cached != null) {
+            return cached;
+        }
+        java.util.LinkedHashSet<String> dedup = new java.util.LinkedHashSet<String>(rules.globalElementHiding.size());
+        for (int i = 0; i < rules.globalElementHiding.size(); i++) {
+            String sel = rules.globalElementHiding.get(i);
+            if (isSafeCssSelector(sel)) {
+                dedup.add(sel);
+            }
+        }
+        StringBuilder sb = new StringBuilder(dedup.size() * 24);
+        appendBatchedSelectors(sb, dedup);
+        String built = sb.toString();
+        rules.cachedGlobalCss = built;
+        return built;
+    }
+
     static String buildIsolatedElementHidingCss(RuleSet rules, String host) {
         StringBuilder css = new StringBuilder();
-        final String decl = " { display: none !important; height: 0 !important; visibility: hidden !important; pointer-events: none !important; }\n";
         if (rules != null) {
-            List<String> globals = rules.globalElementHiding;
-            for (int i = 0; i < globals.size(); i++) {
-                String sel = globals.get(i);
-                if (isSafeCssSelector(sel)) {
-                    css.append(sel).append(decl);
-                }
+            String globalCss = getOrBuildGlobalCss(rules);
+            if (!globalCss.isEmpty()) {
+                css.append(globalCss);
             }
+            java.util.LinkedHashSet<String> scoped = new java.util.LinkedHashSet<String>();
             if (host != null) {
                 String cur = host.toLowerCase(Locale.ROOT);
                 while (cur != null && !cur.isEmpty()) {
@@ -872,7 +916,7 @@ public class AdBlockManager {
                         for (int i = 0; i < list.size(); i++) {
                             String sel = list.get(i);
                             if (isSafeCssSelector(sel)) {
-                                css.append(sel).append(decl);
+                                scoped.add(sel);
                             }
                         }
                     }
@@ -892,12 +936,13 @@ public class AdBlockManager {
                     if (host != null && matchesDomainHierarchy(host, rule.excludedDomains)) {
                         continue;
                     }
-                    css.append(rule.selector).append(decl);
+                    scoped.add(rule.selector);
                 }
             }
+            appendBatchedSelectors(css, scoped);
         }
         // General fallback mobile cleanup selectors
-        css.append(".ads, .ad-banner, .advertisement, [id^='ad_'], [id^='ad-'], [class*='app-open']").append(decl);
+        css.append(".ads, .ad-banner, .advertisement, [id^='ad_'], [id^='ad-'], [class*='app-open']").append(HIDING_DECL);
         return css.toString();
     }
 
@@ -946,6 +991,33 @@ public class AdBlockManager {
         }
         loadAllRulesSync();
         return true;
+    }
+
+    public void saveCustomRulesTextAsync(final String text, final AdBlockCallback callback) {
+        AcidAsync.run(new AcidAsync.Task<Boolean>() {
+            @Override
+            public Boolean execute() {
+                return Boolean.valueOf(saveCustomRulesText(text));
+            }
+        }, new AcidAsync.Callback<Boolean>() {
+            @Override
+            public void onSuccess(Boolean ok) {
+                if (callback != null) {
+                    if (Boolean.TRUE.equals(ok)) {
+                        callback.onSuccess(mBuiltinCount + mSubCount + mCustomCount);
+                    } else {
+                        callback.onError("保存失败");
+                    }
+                }
+            }
+
+            @Override
+            public void onError(Exception e) {
+                if (callback != null) {
+                    callback.onError(e != null && e.getMessage() != null ? e.getMessage() : "保存失败");
+                }
+            }
+        });
     }
 
     public void reloadCustomRules() {

@@ -207,7 +207,6 @@ public final class AcidTheme {
     public static int iconDisabled(boolean dark) { return dark ? DARK_ICON_DISABLED : LIGHT_ICON_DISABLED; }
     public static int accent(boolean dark) { return dark ? DARK_ACCENT : LIGHT_ACCENT; }
     public static int menuItemBg(boolean dark) { return dark ? DARK_MENU_ITEM_BG : LIGHT_MENU_ITEM_BG; }
-    public static int cardItemBg(boolean dark) { return menuItemBg(dark); }
     public static int takeoverBg(boolean dark) { return dark ? DARK_TAKEOVER_BG : TAKEOVER_BG; }
 
     /** Drag handle / inactive page dot. */
@@ -315,14 +314,6 @@ public final class AcidTheme {
         return gd;
     }
 
-    public static GradientDrawable topRoundedSheetBg(Context context, int bgColor, float radiusDp) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(bgColor);
-        float r = dp(context, radiusDp);
-        gd.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
-        return gd;
-    }
-
     public static GradientDrawable topRoundedSheetBg(Context context, boolean dark) {
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(sheetBg(dark));
@@ -350,11 +341,6 @@ public final class AcidTheme {
         sld.addState(new int[]{android.R.attr.state_pressed}, pressed);
         sld.addState(new int[]{}, normal);
         return sld;
-    }
-
-    /** Standard interactive row surface for lists and cards. */
-    public static StateListDrawable interactiveRowBg(Context context, boolean dark, float radiusDp) {
-        return interactiveBg(context, menuItemBg(dark), rowPressed(dark), 0, radiusDp);
     }
 
     /** Darkens or lightens a solid fill colour slightly for button press feedback. */

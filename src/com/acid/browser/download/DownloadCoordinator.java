@@ -837,13 +837,7 @@ public class DownloadCoordinator {
                 fileName = smartGuessFileName(url, contentDisposition, mimeType);
             }
             fileName = sanitizeDownloadFileName(fileName);
-            File publicDir = null;
-            try {
-                publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            } catch (Throwable ignored) {}
-            File destDir = (publicDir != null && publicDir.exists() && publicDir.isDirectory())
-                ? publicDir
-                : getDownloadDestinationDir();
+            File destDir = getDownloadDestinationDir();
             purgeSavedOrFailedDuplicatesForUrl(url, destDir);
             String safeFileName = generateUniqueFileName(destDir, fileName);
             String effectiveMime = resolveMimeType(safeFileName, mimeType);
@@ -917,13 +911,7 @@ public class DownloadCoordinator {
                 fileName = smartGuessFileName(url, contentDisposition, mimeType);
             }
             fileName = sanitizeDownloadFileName(fileName);
-            File publicDir = null;
-            try {
-                publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            } catch (Throwable ignored) {}
-            File destDir = (publicDir != null && publicDir.exists() && publicDir.isDirectory())
-                ? publicDir
-                : getDownloadDestinationDir();
+            File destDir = getDownloadDestinationDir();
             purgeSavedOrFailedDuplicatesForUrl(url, destDir);
             String safeFileName = generateUniqueFileName(destDir, fileName);
             String effectiveMime = resolveMimeType(safeFileName, mimeType);
@@ -1246,6 +1234,18 @@ public class DownloadCoordinator {
         });
     }
 
+    private static final class SystemDownloadSnapshot {
+        final int status;
+        final long bytes;
+        final long total;
+
+        SystemDownloadSnapshot(int status, long bytes, long total) {
+            this.status = status;
+            this.bytes = bytes;
+            this.total = total;
+        }
+    }
+
     private boolean syncDownloadStatusOffMainThread() {
         DownloadManager dm = null;
         try {
@@ -1254,7 +1254,9 @@ public class DownloadCoordinator {
 
         boolean changed = false;
         boolean anyActive = false;
+        List<Long> sysIdsToQuery = new ArrayList<Long>();
 
+        // Phase 1: Sync builtin tasks & collect system download IDs under lock (zero Binder IPC inside lock)
         synchronized (mDownloads) {
             for (DownloadItem it : mDownloads) {
                 if (it.downloadId <= 0 || it.status == DownloadItem.STATUS_SAVED) {
@@ -1291,61 +1293,91 @@ public class DownloadCoordinator {
                 if (dm == null || (!it.isSystemDownload && !activeStatus) || isPausedBuiltinTask) {
                     continue;
                 }
-                DownloadManager.Query q = new DownloadManager.Query();
-                q.setFilterById(it.downloadId);
-                Cursor c = null;
-                try {
-                    c = dm.query(q);
-                    if (c != null && c.moveToFirst()) {
-                        it.isSystemDownload = true;
-                        int statusCol = c.getColumnIndex(DownloadManager.COLUMN_STATUS);
-                        int bytesCol = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
-                        int totalCol = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+                sysIdsToQuery.add(Long.valueOf(it.downloadId));
+            }
+        }
 
-                        if (statusCol != -1) {
-                            int status = c.getInt(statusCol);
-                            if (it.status != status) {
-                                it.status = status;
-                                changed = true;
-                            }
-                        }
-                        if (bytesCol != -1) {
-                            long bytes = c.getLong(bytesCol);
-                            if (it.downloadedBytes != bytes) {
-                                it.downloadedBytes = bytes;
-                                changed = true;
-                            }
-                        }
-                        if (totalCol != -1) {
-                            long total = c.getLong(totalCol);
-                            if (total > 0 && (it.contentLength <= 0 || it.contentLength != total)) {
-                                it.contentLength = total;
-                                changed = true;
-                            }
-                        }
-                    } else if (c != null
-                        && ((it.isSystemDownload && activeStatus)
-                            || it.status == DownloadManager.STATUS_RUNNING
-                            || it.status == DownloadManager.STATUS_PENDING)) {
-                        // System download was cancelled/removed outside the app (including previously paused system tasks)
-                        it.status = DownloadManager.STATUS_FAILED;
-                        changed = true;
-                    }
-                } catch (Exception e) {
-                    Log.w(TAG, "Failed to read download status for id " + it.downloadId, e);
-                } finally {
-                    if (c != null) {
-                        try {
-                            c.close();
-                        } catch (Exception e) {
-                            Log.w(TAG, "Failed to close download-status cursor", e);
-                        }
+        // Phase 2: Single batched DownloadManager.query outside mDownloads lock
+        Map<Long, SystemDownloadSnapshot> snapshots = null;
+        boolean querySucceeded = false;
+        if (dm != null && !sysIdsToQuery.isEmpty()) {
+            long[] idArray = new long[sysIdsToQuery.size()];
+            for (int i = 0; i < sysIdsToQuery.size(); i++) {
+                idArray[i] = sysIdsToQuery.get(i).longValue();
+            }
+            DownloadManager.Query q = new DownloadManager.Query();
+            q.setFilterById(idArray);
+            Cursor c = null;
+            try {
+                c = dm.query(q);
+                if (c != null) {
+                    querySucceeded = true;
+                    snapshots = new HashMap<Long, SystemDownloadSnapshot>();
+                    int idCol = c.getColumnIndex(DownloadManager.COLUMN_ID);
+                    int statusCol = c.getColumnIndex(DownloadManager.COLUMN_STATUS);
+                    int bytesCol = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
+                    int totalCol = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+                    while (c.moveToNext()) {
+                        if (idCol == -1) continue;
+                        long id = c.getLong(idCol);
+                        int st = statusCol != -1 ? c.getInt(statusCol) : -1;
+                        long b = bytesCol != -1 ? c.getLong(bytesCol) : -1L;
+                        long tot = totalCol != -1 ? c.getLong(totalCol) : -1L;
+                        snapshots.put(Long.valueOf(id), new SystemDownloadSnapshot(st, b, tot));
                     }
                 }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to batch-query download statuses", e);
+            } finally {
+                if (c != null) {
+                    try {
+                        c.close();
+                    } catch (Exception e) {
+                        Log.w(TAG, "Failed to close download-status cursor", e);
+                    }
+                }
+            }
+        }
 
-                if (it.status == DownloadManager.STATUS_RUNNING
-                    || it.status == DownloadManager.STATUS_PENDING) {
-                    anyActive = true;
+        // Phase 3: Apply batched system download results and persist if changed
+        synchronized (mDownloads) {
+            if (querySucceeded && snapshots != null) {
+                Set<Long> queriedSet = new HashSet<Long>(sysIdsToQuery);
+                for (DownloadItem it : mDownloads) {
+                    if (!queriedSet.contains(Long.valueOf(it.downloadId))) {
+                        continue;
+                    }
+                    SystemDownloadSnapshot snap = snapshots.get(Long.valueOf(it.downloadId));
+                    if (snap != null) {
+                        it.isSystemDownload = true;
+                        if (snap.status != -1 && it.status != snap.status) {
+                            it.status = snap.status;
+                            changed = true;
+                        }
+                        if (snap.bytes >= 0 && it.downloadedBytes != snap.bytes) {
+                            it.downloadedBytes = snap.bytes;
+                            changed = true;
+                        }
+                        if (snap.total > 0 && (it.contentLength <= 0 || it.contentLength != snap.total)) {
+                            it.contentLength = snap.total;
+                            changed = true;
+                        }
+                    } else {
+                        boolean activeStatus = it.status == DownloadManager.STATUS_RUNNING
+                            || it.status == DownloadManager.STATUS_PENDING
+                            || it.status == DownloadManager.STATUS_PAUSED;
+                        if ((it.isSystemDownload && activeStatus)
+                            || it.status == DownloadManager.STATUS_RUNNING
+                            || it.status == DownloadManager.STATUS_PENDING) {
+                            it.status = DownloadManager.STATUS_FAILED;
+                            changed = true;
+                        }
+                    }
+
+                    if (it.status == DownloadManager.STATUS_RUNNING
+                        || it.status == DownloadManager.STATUS_PENDING) {
+                        anyActive = true;
+                    }
                 }
             }
 

@@ -95,6 +95,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         public volatile String lastHistoryUrl = "";
         public volatile String lastHistoryTitle = "";
         public volatile boolean isDesktopMode = false;
+        public volatile boolean desktopViewportAppliedForNav = false;
         public volatile boolean pendingLazyLoad = false;
         public Bitmap snapshot = null;
 
@@ -189,17 +190,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     public static final long COOKIE_FLUSH_THROTTLE_MS = 5000L;
     private long mLastCookieFlushMs = 0L;
 
-    public void setDataStore(BrowserDataStore dataStore) {
-        if (mDataStore != null && mDataStore != dataStore) {
-            mDataStore.unobserve(AcidSettings.RESTORE_TABS_ON_STARTUP, mRestoreTabsObserver);
-        }
-        mDataStore = dataStore;
-        if (mDownloadCoordinator != null) {
-            mDownloadCoordinator.setDataStore(dataStore);
-        }
-        bindDataStoreSideEffects(dataStore);
-    }
-
     private void bindDataStoreSideEffects(BrowserDataStore dataStore) {
         if (dataStore == null) return;
         dataStore.observe(AcidSettings.RESTORE_TABS_ON_STARTUP, mRestoreTabsObserver);
@@ -209,32 +199,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 pushBookmarksToActiveHomeTabs();
             }
         });
-        if (Build.VERSION.SDK_INT >= 19) {
-            try {
-                WebView.setWebContentsDebuggingEnabled(dataStore.isWebDebuggingEnabled());
-            } catch (Exception e) {
-                Log.w(TAG, "Failed to set web contents debugging", e);
-            }
+        try {
+            WebView.setWebContentsDebuggingEnabled(dataStore.isWebDebuggingEnabled());
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to set web contents debugging", e);
         }
-    }
-
-    public BrowserController(
-        Context context,
-        FrameLayout webViewContainer,
-        AgentOverlayView overlayView,
-        BrowserStateListener listener
-    ) {
-        this(context, webViewContainer, overlayView, listener, null, false);
-    }
-
-    public BrowserController(
-        Context context,
-        FrameLayout webViewContainer,
-        AgentOverlayView overlayView,
-        BrowserStateListener listener,
-        boolean isDarkMode
-    ) {
-        this(context, webViewContainer, overlayView, listener, null, isDarkMode);
     }
 
     public BrowserController(
@@ -275,14 +244,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     return BrowserController.this.isOverviewShowing();
                 }
             });
-        }
-
-        if (mDataStore != null && Build.VERSION.SDK_INT >= 19) {
-            try {
-                WebView.setWebContentsDebuggingEnabled(mDataStore.isWebDebuggingEnabled());
-            } catch (Exception e) {
-                Log.w(TAG, "Failed to set web contents debugging", e);
-            }
         }
 
         initInitialTabs();
@@ -739,6 +700,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         if (isCustomViewShowing() && mActiveTab != null && mActiveTab.id != keepTabId) {
             hideCustomView();
         }
+        if (mActiveTab != null && mActiveTab.id != keepTabId && !isTabDrivenByAgent(mActiveTab.id)) {
+            // The active tab is about to be destroyed below: clear mActiveTab so
+            // switchToTab(keepTabId) never attempts to snapshot/draw a destroyed WebView.
+            mActiveTab = null;
+        }
         for (int i = mTabs.size() - 1; i >= 0; i--) {
             TabSession t = mTabs.get(i);
             if (t.id != keepTabId) {
@@ -1181,51 +1147,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 return super.shouldInterceptRequest(view, request);
             }
 
-            @SuppressWarnings("deprecation")
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
-                if (url != null) {
-                    Uri u = Uri.parse(url);
-                    if ("acid-favicon.local".equalsIgnoreCase(u.getHost())) {
-                        if (!isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir())) {
-                            return FaviconManager.buildEmpty404Response();
-                        }
-                        return interceptFaviconRequest(u);
-                    }
-                    WebResourceResponse resp = AdBlockManager.getInstance(mContext).shouldIntercept(u);
-                    if (resp != null) {
-                        return resp;
-                    }
-                }
-                return super.shouldInterceptRequest(view, url);
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (isUserscriptUrl(url)) {
-                    String guessName = DownloadCoordinator.smartGuessFileName(url, null, "application/javascript");
-                    if (mListener != null) {
-                        mListener.onUserscriptInstallRequested(url, guessName);
-                    }
-                    return true;
-                }
-                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))
-                        && (isTrustedLocalHomepageFileUrl(view != null ? view.getUrl() : null, getWorkspaceDir())
-                            || isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir()))) {
-                    final String targetUrl = url;
-                    mMainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (tab != null && tab.webView != null) {
-                                loadUrlWithTab(tab, targetUrl, true);
-                            }
-                        }
-                    });
-                    return true;
-                }
-                return handleUrlIntercept(tab, url);
-            }
-
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (Build.VERSION.SDK_INT >= 24 && request != null && request.getUrl() != null) {
                     if (!request.isForMainFrame()) {
@@ -1269,6 +1190,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 }
                 tab.lastHistoryUrl = "";
                 tab.lastHistoryTitle = "";
+                tab.desktopViewportAppliedForNav = false;
                 if (mFileChooserTabId == tab.id) {
                     cancelPendingFileChooser("navigated");
                 }
@@ -1350,7 +1272,9 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             public void onProgressChanged(WebView view, int newProgress) {
                 tab.progress = newProgress;
                 tab.isLoading = (newProgress < 100);
-                if (tab.isDesktopMode && newProgress >= 15 && DesktopViewportManager.isEligibleUrl(view.getUrl())) {
+                if (tab.isDesktopMode && !tab.desktopViewportAppliedForNav && newProgress >= 15
+                        && DesktopViewportManager.isEligibleUrl(view.getUrl())) {
+                    tab.desktopViewportAppliedForNav = true;
                     DesktopViewportManager.applyDesktopViewport(view, true);
                 }
                 if (mActiveTab != null && mActiveTab.id == tab.id && mListener != null) {

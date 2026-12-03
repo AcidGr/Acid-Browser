@@ -157,6 +157,7 @@ public final class RendererSingleFlightGate {
             slot.activeProbe = null;
         }
         if (alive) {
+            slot.generation++;
             slot.inFlightCount = 0;
             slot.congestedSinceMs = 0L;
             slot.activeProbe = null;

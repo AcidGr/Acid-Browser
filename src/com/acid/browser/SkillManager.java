@@ -699,19 +699,6 @@ public class SkillManager {
         return false;
     }
 
-    static boolean deleteRecursive(File fileOrDir) {
-        if (fileOrDir == null || !fileOrDir.exists()) return false;
-        if (fileOrDir.isDirectory()) {
-            File[] children = fileOrDir.listFiles();
-            if (children != null) {
-                for (File c : children) {
-                    deleteRecursive(c);
-                }
-            }
-        }
-        return fileOrDir.delete();
-    }
-
     // =========================================================================
     // System Prompt Progressive Disclosure Catalog
     // =========================================================================
@@ -979,11 +966,11 @@ public class SkillManager {
         return new GitHubSkillCoordinates(c.owner, c.repo, c.branch, c.path, c.isTreeOrFolder);
     }
 
-    public synchronized ImportResult importSkillFromUrl(String rawUrl) {
+    public ImportResult importSkillFromUrl(String rawUrl) {
         return new SkillPackageImporter(this).importSkillFromUrl(rawUrl);
     }
 
-    public synchronized ImportResult importFromZipBytes(byte[] zipBytes, String fallbackSlug) {
+    public ImportResult importFromZipBytes(byte[] zipBytes, String fallbackSlug) {
         return new SkillPackageImporter(this).importFromZipBytes(zipBytes, fallbackSlug);
     }
 }

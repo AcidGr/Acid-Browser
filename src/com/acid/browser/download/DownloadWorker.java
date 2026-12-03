@@ -17,7 +17,7 @@ import java.util.Map;
  */
 public class DownloadWorker implements Runnable {
 
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 65536;
     private static final int CONNECT_TIMEOUT_MS = 10000;
     private static final int READ_TIMEOUT_MS = 15000;
     private static final int MAX_REDIRECTS = 5;
@@ -138,10 +138,24 @@ public class DownloadWorker implements Runnable {
             if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
                 throw new IOException("Server returned HTTP " + code);
             }
+            if (code == HttpURLConnection.HTTP_PARTIAL) {
+                String cr = conn.getHeaderField("Content-Range");
+                if (cr != null && !cr.trim().isEmpty()) {
+                    long actualStart = parseContentRangeStart(cr);
+                    if (actualStart < 0 || actualStart != seekOffset) {
+                        throw new IOException(
+                            "HTTP 206 Content-Range start mismatch (expected " + seekOffset + ", got '" + cr + "')"
+                        );
+                    }
+                } else if (seekOffset > 0) {
+                    throw new IOException(
+                        "HTTP 206 missing Content-Range header for non-zero offset " + seekOffset
+                    );
+                }
+            }
 
             if (isAborted()) return;
 
-            File dest = mTask.destinationFile;
             raf = mTask.openDestinationForWrite(mGeneration);
             if (raf == null || isAborted()) {
                 return;
@@ -207,6 +221,34 @@ public class DownloadWorker implements Runnable {
                 }
                 try { conn.disconnect(); } catch (Exception ignored) {}
             }
+        }
+    }
+
+    /**
+     * Parses the start byte offset from an HTTP 206 {@code Content-Range} header
+     * (e.g., {@code bytes 1024-2047/4096} or {@code bytes 1024-2047/*}).
+     *
+     * @return non-negative start byte offset, or {@code -1} if malformed/unsupported.
+     */
+    public static long parseContentRangeStart(String contentRange) {
+        if (contentRange == null) return -1L;
+        String trimmed = contentRange.trim();
+        if (trimmed.length() < 8) return -1L;
+        if (!trimmed.regionMatches(true, 0, "bytes", 0, 5)) return -1L;
+        int pos = 5;
+        while (pos < trimmed.length() && Character.isWhitespace(trimmed.charAt(pos))) {
+            pos++;
+        }
+        if (pos <= 5 || pos >= trimmed.length()) return -1L;
+        int dash = trimmed.indexOf('-', pos);
+        if (dash <= pos) return -1L;
+        String startStr = trimmed.substring(pos, dash).trim();
+        if (startStr.isEmpty()) return -1L;
+        try {
+            long val = Long.parseLong(startStr);
+            return val >= 0L ? val : -1L;
+        } catch (NumberFormatException e) {
+            return -1L;
         }
     }
 }

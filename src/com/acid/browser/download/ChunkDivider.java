@@ -10,7 +10,6 @@ import java.util.List;
 public final class ChunkDivider {
 
     public static final int DEFAULT_MAX_CHUNKS = 8;
-    public static final long MIN_CHUNK_SIZE = 1024 * 1024; // 1 MB per chunk minimum
 
     private ChunkDivider() {}
 

@@ -27,22 +27,17 @@ import java.util.List;
  */
 public class AcidIcons {
 
-    private static final String TAG = "AcidIcons";
-
     public static final int ICON_BACK = 1;
     public static final int ICON_HOME = 2;
     public static final int ICON_RELOAD = 3;
     public static final int ICON_MOBILE = 4;
     public static final int ICON_DESKTOP = 5;
-    public static final int ICON_SOM = 6;
     public static final int ICON_TABS = 7;
     public static final int ICON_AGENT = 8;
     public static final int ICON_HUMAN = 9;
     public static final int ICON_SHIELD = 10;
     public static final int ICON_TERMINAL = 11;
-    public static final int ICON_EYE = 12;
     public static final int ICON_CLICK = 13;
-    public static final int ICON_FILL = 14;
     public static final int ICON_LOGO = 15;
     public static final int ICON_FORWARD = 16;
     public static final int ICON_MENU = 17;
@@ -87,40 +82,6 @@ public class AcidIcons {
      * Parses a subset of SVG path data ("M x y L x y H x V y C x1 y1 x2 y2 x y Z")
      * in a 24x24 viewBox into an Android Graphics Path.
      */
-    /**
-     * Validates an agent-supplied SVG path before it is persisted.
-     *
-     * <p>{@link #parseSvgPath} silently skips commands it does not implement, so a path
-     * using arcs or smooth-curve shorthands would render as a partial shape with no error
-     * anywhere. This check surfaces the problem while the agent can still fix it.
-     *
-     * @return null when acceptable, otherwise a message naming the offending command.
-     */
-    public static String validateSvgPath(String path) {
-        if (path == null || path.trim().isEmpty()) {
-            return "图标路径为空";
-        }
-        String p = path.trim();
-
-        // Only command letters count; coordinates and exponents are digits, dots, signs,
-        // and the letter 'e' used in scientific notation.
-        for (int i = 0; i < p.length(); i++) {
-            char c = p.charAt(i);
-            if (c == 'A' || c == 'a') {
-                return "不支持弧线命令 A，请用多段 C 或 Q 曲线近似圆/弧";
-            }
-            if (c == 'S' || c == 's' || c == 'T' || c == 't') {
-                return "不支持平滑曲线命令 " + c + "，请改用完整的三次/二次贝塞尔 C 或 Q";
-            }
-        }
-
-        Path parsed = parseSvgPath(p);
-        if (parsed == null || parsed.isEmpty()) {
-            return "图标路径未产生任何图形，请检查坐标是否落在 24x24 范围内";
-        }
-        return null;
-    }
-
     public static Path parseSvgPath(String d) {
         Path p = new Path();
         if (d == null || d.isEmpty()) return p;
@@ -284,10 +245,18 @@ public class AcidIcons {
         return list;
     }
 
+    private static final android.util.SparseArray<Path> sIconPathCache = new android.util.SparseArray<Path>();
+
     /**
-     * Builds the vector Path in 24x24 SVG coordinate space for each icon ID.
+     * Builds (or returns cached) vector Path in 24x24 SVG coordinate space for each icon ID.
      */
     public static Path buildIconPath24(int iconId) {
+        synchronized (sIconPathCache) {
+            Path cached = sIconPathCache.get(iconId);
+            if (cached != null) {
+                return cached;
+            }
+        }
         Path p = new Path();
         switch (iconId) {
             case ICON_BACK:
@@ -318,18 +287,6 @@ public class AcidIcons {
                 // SVG Desktop Monitor + stand
                 p.addRoundRect(new RectF(2.5f, 3.5f, 21.5f, 16.5f), 1.8f, 1.8f, Path.Direction.CW);
                 p.addPath(parseSvgPath("M 12 16.5 V 20.5 M 8 20.5 H 16"));
-                break;
-
-            case ICON_SOM:
-                // SVG Set-of-Marks viewfider corners + center crosshair
-                p.addPath(parseSvgPath(
-                    "M 3 8 V 4 H 7 " +
-                    "M 17 4 H 21 V 8 " +
-                    "M 21 16 V 20 H 17 " +
-                    "M 7 20 H 3 V 16 " +
-                    "M 12 8.5 V 15.5 M 8.5 12 H 15.5"
-                ));
-                p.addCircle(12f, 12f, 2.2f, Path.Direction.CW);
                 break;
 
             case ICON_TABS:
@@ -367,23 +324,11 @@ public class AcidIcons {
                 p.addPath(parseSvgPath("M 6.5 9 L 10.5 12 L 6.5 15 M 12 15.5 H 17.2"));
                 break;
 
-            case ICON_EYE:
-                // SVG Semantic Observation Eye
-                p.addPath(parseSvgPath("M 2 12 C 4.5 6.8 8 4.5 12 4.5 C 16 4.5 19.5 6.8 22 12 C 19.5 17.2 16 19.5 12 19.5 C 8 19.5 4.5 17.2 2 12 Z"));
-                p.addCircle(12f, 12f, 3.2f, Path.Direction.CW);
-                break;
-
             case ICON_CLICK:
                 // Target Click Ripple + Arrow (uses native addArc because parseSvgPath omits 'A')
                 p.addArc(new RectF(4.5f, 4.5f, 18.5f, 18.5f), 105f, 200f);
                 p.addCircle(11.5f, 11.5f, 2.5f, Path.Direction.CW);
                 p.addPath(parseSvgPath("M 13.5 13.5 L 20.5 16.5 L 17.2 18 L 19.2 21 L 17.5 22 L 15.5 19 L 13.5 21 Z"));
-                break;
-
-            case ICON_FILL:
-                // SVG Input Field + I-Beam Cursor
-                p.addRoundRect(new RectF(2.5f, 6.5f, 21.5f, 17.5f), 2f, 2f, Path.Direction.CW);
-                p.addPath(parseSvgPath("M 7.5 9 V 15 M 6 9 H 9 M 6 15 H 9 M 12 12 H 17.5"));
                 break;
 
             case ICON_LOGO:
@@ -625,6 +570,9 @@ public class AcidIcons {
                 p.addCircle(12f, 12f, 8f, Path.Direction.CW);
                 break;
         }
+        synchronized (sIconPathCache) {
+            sIconPathCache.put(iconId, p);
+        }
         return p;
     }
 
@@ -640,37 +588,15 @@ public class AcidIcons {
         private Path mBasePath;
         private final Path mScaledPath = new Path();
         private final Matrix mScaleMatrix = new Matrix();
+        private boolean mScaledDirty = true;
+        private int mLastScaledW = -1;
+        private int mLastScaledH = -1;
 
         public SvgIconView(Context context, int iconId, int color, int sizeDp) {
             super(context);
             mIconId = iconId;
             mColor = color;
             mBasePath = buildIconPath24(iconId);
-            initPaintAndSize(context, color, sizeDp);
-        }
-
-        /**
-         * Renders an icon from a raw SVG path string instead of a compiled-in icon id.
-         *
-         * <p>Needed by agent-generated menu entries, whose glyphs do not exist at compile
-         * time. Only the command subset understood by {@link AcidIcons#parseSvgPath} is
-         * supported: M, L, H, V, C, Q and Z (upper and lower case). Arcs (A) and the
-         * smooth-curve shorthands (S, T) are silently ignored by the parser, so callers
-         * must validate the path first — see {@link #isSupportedSvgPath(String)}.
-         *
-         * <p>A path that yields no geometry falls back to a placeholder circle rather than
-         * rendering an invisible icon, so a bad path is visible rather than mysterious.
-         */
-        public SvgIconView(Context context, String svgPath, int color, int sizeDp) {
-            super(context);
-            mIconId = -1;
-            mColor = color;
-            mBasePath = parseSvgPath(svgPath != null ? svgPath : "");
-            if (mBasePath == null || mBasePath.isEmpty()) {
-                Log.w(TAG, "SVG path produced no geometry; drawing a placeholder: " + svgPath);
-                mBasePath = new Path();
-                mBasePath.addCircle(12f, 12f, 8f, Path.Direction.CW);
-            }
             initPaintAndSize(context, color, sizeDp);
         }
 
@@ -700,6 +626,7 @@ public class AcidIcons {
             if (mIconId != iconId) {
                 mIconId = iconId;
                 mBasePath = buildIconPath24(iconId);
+                mScaledDirty = true;
                 invalidate();
             }
         }
@@ -718,6 +645,14 @@ public class AcidIcons {
         }
 
         @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (w != mLastScaledW || h != mLastScaledH) {
+                mScaledDirty = true;
+            }
+        }
+
+        @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             int w = getWidth();
@@ -727,15 +662,20 @@ public class AcidIcons {
             float density = getResources().getDisplayMetrics().density;
             mPaint.setStrokeWidth(mStrokeWidthDp * density);
 
-            float scale = Math.min(w, h) / 24f;
-            float dx = (w - 24f * scale) / 2f;
-            float dy = (h - 24f * scale) / 2f;
+            if (mScaledDirty || w != mLastScaledW || h != mLastScaledH) {
+                float scale = Math.min(w, h) / 24f;
+                float dx = (w - 24f * scale) / 2f;
+                float dy = (h - 24f * scale) / 2f;
 
-            mScaleMatrix.reset();
-            mScaleMatrix.postScale(scale, scale);
-            mScaleMatrix.postTranslate(dx, dy);
+                mScaleMatrix.reset();
+                mScaleMatrix.postScale(scale, scale);
+                mScaleMatrix.postTranslate(dx, dy);
 
-            mBasePath.transform(mScaleMatrix, mScaledPath);
+                mBasePath.transform(mScaleMatrix, mScaledPath);
+                mLastScaledW = w;
+                mLastScaledH = h;
+                mScaledDirty = false;
+            }
             canvas.drawPath(mScaledPath, mPaint);
         }
     }

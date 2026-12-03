@@ -1356,34 +1356,6 @@ public class WebAutomationDriver {
         return false;
     }
 
-    public JSONObject fillSync(String ref, String text, boolean clear, boolean submit) {
-        JSONObject opts = new JSONObject();
-        try {
-            opts.put("ref", ref);
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to encode fill ref: " + ref, e);
-        }
-        return fillSync(opts, text, clear, submit);
-    }
-
-    public JSONObject fillFormSync(JSONArray fields, boolean submitLast) {
-        ensureBridgeInjectedSync();
-        try {
-            String expr = "(function(){ return JSON.stringify(window.__acidBridge.fillForm(" +
-                fields.toString() + "," + submitLast + ")); })()";
-            String raw = evaluateJsSync(expr, 5000);
-            mHost.emitLog("[FORM] Batch-filled (" + fields.length() + " fields)");
-            return new JSONObject(raw);
-        } catch (Exception e) {
-            Log.e(TAG, "fillFormSync failed for " + fields.length() + " field(s)", e);
-            JSONObject err = new JSONObject();
-            try { err.put("ok", false); err.put("error", e.getMessage()); } catch (Exception ee) {
-                Log.w(TAG, "Failed to encode fillForm error payload", ee);
-            }
-            return err;
-        }
-    }
-
     public JSONObject selectOptionSync(String ref, String valueOrLabel) {
         ensureBridgeInjectedSync();
         try {

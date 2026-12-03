@@ -33,13 +33,8 @@ public class HistoryRepository {
     private final Object mFileLock = new Object();
     private BrowserDataStore.OnHistoryChangedListener mHistoryChangedListener;
     private BrowserDataStore.CallbackDispatcher mDispatcher;
-    private volatile long mLastSelfSaveTime = 0;
     private volatile String mLastSyncedJson = null;
     private final AtomicLong mHistoryRevision = new AtomicLong(0);
-
-    public HistoryRepository(Context context) {
-        this(context, null, null);
-    }
 
     public HistoryRepository(Context context, SharedPreferences prefsOverride, File historyJsonFile) {
         mContext = context != null ? context.getApplicationContext() : null;
@@ -55,10 +50,6 @@ public class HistoryRepository {
 
     public synchronized void setJsonFile(File jsonFile) {
         mHistoryJsonFile = jsonFile;
-    }
-
-    public File getJsonFile() {
-        return mHistoryJsonFile;
     }
 
     public synchronized void setOnHistoryChangedListener(BrowserDataStore.OnHistoryChangedListener listener) {
@@ -78,14 +69,6 @@ public class HistoryRepository {
         }
     }
 
-    public long getLastSelfSaveTime() {
-        return mLastSelfSaveTime;
-    }
-
-    public void setLastSelfSaveTime(long time) {
-        mLastSelfSaveTime = time;
-    }
-
     public void syncJsonFile() {
         synchronized (mFileLock) {
             if (mHistoryJsonFile == null) return;
@@ -101,21 +84,34 @@ public class HistoryRepository {
         }
     }
 
-    public synchronized List<BrowserDataStore.EntryItem> loadHistory() {
-        SharedPreferences prefs = prefs();
+    private List<BrowserDataStore.EntryItem> mCachedHistory = null;
+    private String mCachedHistoryRaw = null;
+
+    private List<BrowserDataStore.EntryItem> getOrLoadHistoryLocked(SharedPreferences prefs) {
         String raw = prefs.getString(PREF_HISTORY, null);
-        List<BrowserDataStore.EntryItem> list = new ArrayList<BrowserDataStore.EntryItem>();
-        if (raw == null) return list;
-        try {
-            JSONArray arr = new JSONArray(raw);
-            for (int i = 0; i < arr.length(); i++) {
-                BrowserDataStore.EntryItem item = decodeHistoryEntry(arr.optJSONObject(i), i);
-                if (item != null) list.add(item);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "History store is unreadable; returning what could be recovered", e);
+        if (mCachedHistory != null && ((raw == null && mCachedHistoryRaw == null)
+                || (raw != null && raw.equals(mCachedHistoryRaw)))) {
+            return mCachedHistory;
         }
+        List<BrowserDataStore.EntryItem> list = new ArrayList<BrowserDataStore.EntryItem>();
+        if (raw != null) {
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    BrowserDataStore.EntryItem item = decodeHistoryEntry(arr.optJSONObject(i), i);
+                    if (item != null) list.add(item);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "History store is unreadable; returning what could be recovered", e);
+            }
+        }
+        mCachedHistory = list;
+        mCachedHistoryRaw = raw;
         return list;
+    }
+
+    public synchronized List<BrowserDataStore.EntryItem> loadHistory() {
+        return new ArrayList<BrowserDataStore.EntryItem>(getOrLoadHistoryLocked(prefs()));
     }
 
     private void dispatchJsonSave(final JSONArray snapshot, final long rev) {
@@ -136,6 +132,8 @@ public class HistoryRepository {
         final long rev;
         synchronized (this) {
             rev = mHistoryRevision.incrementAndGet();
+            mCachedHistory = new ArrayList<BrowserDataStore.EntryItem>();
+            mCachedHistoryRaw = "[]";
             prefs()
                 .edit()
                 .putString(PREF_HISTORY, "[]")
@@ -195,9 +193,12 @@ public class HistoryRepository {
             if (removed == 0) return 0;
 
             rev = mHistoryRevision.incrementAndGet();
+            String encoded = next.toString();
+            mCachedHistory = null;
+            mCachedHistoryRaw = null;
             prefs
                 .edit()
-                .putString(PREF_HISTORY, next.toString())
+                .putString(PREF_HISTORY, encoded)
                 .putBoolean(PREF_HISTORY_PENDING_SYNC, true)
                 .apply();
             snapshot = next;
@@ -249,7 +250,6 @@ public class HistoryRepository {
                 return false;
             }
             try {
-                mLastSelfSaveTime = System.currentTimeMillis();
                 String formatted;
                 try {
                     formatted = arr.toString(2);
@@ -318,9 +318,12 @@ public class HistoryRepository {
                 }
                 synchronized (this) {
                     mHistoryRevision.incrementAndGet();
+                    String encoded = next.toString();
+                    mCachedHistory = new ArrayList<BrowserDataStore.EntryItem>(list);
+                    mCachedHistoryRaw = encoded;
                     prefs()
                         .edit()
-                        .putString(PREF_HISTORY, next.toString())
+                        .putString(PREF_HISTORY, encoded)
                         .putBoolean(PREF_HISTORY_PENDING_SYNC, false)
                         .apply();
                 }
@@ -353,40 +356,42 @@ public class HistoryRepository {
         final long rev;
         synchronized (this) {
             SharedPreferences prefs = prefs();
-            String raw = prefs.getString(PREF_HISTORY, "[]");
+            List<BrowserDataStore.EntryItem> existing = getOrLoadHistoryLocked(prefs);
+            long now = System.currentTimeMillis();
+            String cleanTitle = TextUtils.isEmpty(title) ? url : title;
+            List<BrowserDataStore.EntryItem> updated = new ArrayList<BrowserDataStore.EntryItem>(
+                Math.min(existing.size() + 1, MAX_HISTORY_RETENTION_ENTRIES)
+            );
+            updated.add(new BrowserDataStore.EntryItem(cleanTitle, url, now));
+            for (int i = 0; i < existing.size() && updated.size() < MAX_HISTORY_RETENTION_ENTRIES; i++) {
+                BrowserDataStore.EntryItem item = existing.get(i);
+                if (item != null && !url.equals(item.url)) {
+                    updated.add(item);
+                }
+            }
+
             JSONArray next = new JSONArray();
             try {
-                JSONObject cur = new JSONObject();
-                cur.put("title", TextUtils.isEmpty(title) ? url : title);
-                cur.put("url", url);
-                cur.put("time", System.currentTimeMillis());
-                next.put(cur);
+                for (int i = 0; i < updated.size(); i++) {
+                    BrowserDataStore.EntryItem item = updated.get(i);
+                    JSONObject o = new JSONObject();
+                    o.put("title", item.title);
+                    o.put("url", item.url);
+                    o.put("time", item.time);
+                    next.put(o);
+                }
             } catch (Exception e) {
                 Log.w(TAG, "Failed to encode history entry: " + url, e);
                 return;
             }
 
-            // Bounded retention policy up to MAX_HISTORY_RETENTION_ENTRIES, skipping corrupt items and deduplicating
-            try {
-                JSONArray arr = new JSONArray(raw);
-                for (int i = 0; i < arr.length() && next.length() < MAX_HISTORY_RETENTION_ENTRIES; i++) {
-                    JSONObject o = arr.optJSONObject(i);
-                    if (o == null) {
-                        Log.w(TAG, "history[" + i + "] is not a JSON object; dropped on rewrite");
-                        continue;
-                    }
-                    if (!url.equals(o.optString("url", ""))) {
-                        next.put(o);
-                    }
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "Previous history is unreadable; starting a fresh list", e);
-            }
-
             rev = mHistoryRevision.incrementAndGet();
+            String encoded = next.toString();
+            mCachedHistory = updated;
+            mCachedHistoryRaw = encoded;
             prefs
                 .edit()
-                .putString(PREF_HISTORY, next.toString())
+                .putString(PREF_HISTORY, encoded)
                 .putBoolean(PREF_HISTORY_PENDING_SYNC, true)
                 .apply();
             snapshot = next;

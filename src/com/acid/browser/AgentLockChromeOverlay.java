@@ -469,6 +469,6 @@ public class AgentLockChromeOverlay extends View {
         mBorderPaint.setStrokeWidth(strokeW);
 
         canvas.drawPath(mPath, mBorderPaint);
-        postInvalidateOnAnimation();
+        postInvalidateDelayed(33L);
     }
 }

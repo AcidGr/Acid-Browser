@@ -49,7 +49,6 @@ public class AcidAgentLoop {
 
     public static final int DEFAULT_MAX_LOOP_STEPS = 200;
 
-    private final Context mContext;
     private final BrowserController mController;
     private final AcidSandboxTools mSandboxTools;
     private final AcidSessionStore mSessionStore;
@@ -62,12 +61,11 @@ public class AcidAgentLoop {
     private volatile boolean mStopRequested = false;
     private volatile boolean mPausedForTakeover = false;
     private volatile int mMaxLoopSteps = DEFAULT_MAX_LOOP_STEPS;
-    private Thread mWorkerThread = null;
+    private volatile Thread mWorkerThread = null;
     private volatile HttpURLConnection mActiveConnection = null;
     private final java.util.concurrent.atomic.AtomicInteger mRunGeneration = new java.util.concurrent.atomic.AtomicInteger(0);
 
     public AcidAgentLoop(Context context, BrowserController controller, AgentLoopListener listener) {
-        mContext = context;
         mController = controller;
         mSandboxTools = new AcidSandboxTools(controller);
         mSessionStore = new AcidSessionStore(context);
@@ -578,14 +576,18 @@ public class AcidAgentLoop {
             @Override
             public void run() {
                 if (prevWorker != null && prevWorker.isAlive() && Thread.currentThread() != prevWorker) {
-                    disconnectQuietly(mActiveConnection);
-                    try {
-                        prevWorker.interrupt();
-                    } catch (Exception ignored) {}
-                    try {
-                        prevWorker.join(3000);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
+                    long waitDeadline = System.currentTimeMillis() + 12000L;
+                    while (prevWorker.isAlive() && !isRunCancelled(runGen) && System.currentTimeMillis() < waitDeadline) {
+                        disconnectQuietly(mActiveConnection);
+                        try {
+                            prevWorker.interrupt();
+                        } catch (Exception ignored) {}
+                        try {
+                            prevWorker.join(250);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
                     }
                     if (prevWorker.isAlive()) {
                         if (mWorkerThread == Thread.currentThread()) {
@@ -593,13 +595,18 @@ public class AcidAgentLoop {
                         }
                         if (!isRunCancelled(runGen)) {
                             mRunning = false;
-                            addErrorItem(session, "上一轮请求仍在清理连接，请稍后重试。");
+                            String preview = effectivePrompt.length() > 80
+                                ? effectivePrompt.substring(0, 80) + "..."
+                                : effectivePrompt;
+                            addErrorItem(session, "上一轮请求仍在清理连接，以下指令暂未执行，请稍后重试：\n" + preview);
                             final boolean paused = mPausedForTakeover;
                             mMainHandler.post(new Runnable() {
                                 @Override
                                 public void run() {
                                     if (mRunGeneration.get() == runGen) {
-                                        if (!paused) {
+                                        // Do not unbind the tab or reset control mode while prevWorker is still alive;
+                                        // only release if prevWorker has exited by the time this UI runnable executes.
+                                        if (!paused && !prevWorker.isAlive()) {
                                             mController.setAgentBoundTabId(-1);
                                             resetControlModeIfOwned();
                                         }
@@ -800,7 +807,7 @@ public class AcidAgentLoop {
                     attachments
                 );
                 session.apiMessages.add(userMsg);
-                mSessionStore.saveActiveSession();
+                mSessionStore.saveSession(session);
             }
             notifyContextUsage(session);
 
@@ -1308,6 +1315,18 @@ public class AcidAgentLoop {
         return "";
     }
 
+    private static JSONObject copyMessageWithContent(JSONObject orig, Object newContent) throws Exception {
+        JSONObject copy = new JSONObject();
+        java.util.Iterator<?> keys = orig.keys();
+        while (keys.hasNext()) {
+            String k = (String) keys.next();
+            if ("content".equals(k)) continue;
+            copy.put(k, orig.opt(k));
+        }
+        copy.put("content", newContent);
+        return copy;
+    }
+
     public static List<JSONObject> pruneHistoryForRequest(List<JSONObject> apiMessages) {
         if (apiMessages == null || apiMessages.isEmpty()) {
             return new ArrayList<JSONObject>();
@@ -1373,9 +1392,7 @@ public class AcidAgentLoop {
             if (orig == null) continue;
             if (screenshotKeepThreshold >= 0 && i < screenshotKeepThreshold && screenshotIndicesSet.contains(i)) {
                 try {
-                    JSONObject prunedImg = new JSONObject(orig.toString());
-                    prunedImg.put("content", "[Earlier browser screenshot omitted to preserve context]");
-                    result.add(prunedImg);
+                    result.add(copyMessageWithContent(orig, "[Earlier browser screenshot omitted to preserve context]"));
                 } catch (Exception e) {
                     result.add(orig);
                 }
@@ -1383,11 +1400,9 @@ public class AcidAgentLoop {
             }
             if (userImageKeepThreshold >= 0 && i < userImageKeepThreshold && userImageIndicesSet.contains(i)) {
                 try {
-                    JSONObject prunedUserImg = new JSONObject(orig.toString());
                     String userText = extractMessageText(orig);
                     String note = "[Earlier attached user image omitted from context; original file remains in workspace uploads/]";
-                    prunedUserImg.put("content", userText.isEmpty() ? note : (userText + "\n\n" + note));
-                    result.add(prunedUserImg);
+                    result.add(copyMessageWithContent(orig, userText.isEmpty() ? note : (userText + "\n\n" + note)));
                 } catch (Exception e) {
                     result.add(orig);
                 }
@@ -1397,19 +1412,19 @@ public class AcidAgentLoop {
             boolean shouldCompactGiantNonDom = nonDomKeepThreshold >= 0 && i < nonDomKeepThreshold && nonDomGiantSet.contains(i);
             if (shouldCompactDom || shouldCompactGiantNonDom) {
                 try {
-                    JSONObject pruned = new JSONObject(orig.toString());
                     String full = extractMessageText(orig);
+                    Object nextContent = orig.opt("content");
                     if ("user".equals(orig.optString("role"))) {
                         int marker = full.indexOf("[Current Browser State]");
                         if (marker >= 0) {
                             String prefix = full.substring(0, marker);
                             String compactedSnapshot = compactOldObservation(full.substring(marker));
-                            pruned.put("content", prefix + compactedSnapshot);
+                            nextContent = prefix + compactedSnapshot;
                         }
                     } else {
-                        pruned.put("content", compactOldObservation(full));
+                        nextContent = compactOldObservation(full);
                     }
-                    result.add(pruned);
+                    result.add(copyMessageWithContent(orig, nextContent));
                 } catch (Exception e) {
                     result.add(orig);
                 }
@@ -1627,7 +1642,32 @@ public class AcidAgentLoop {
         for (int i = 0; i < toolCallsDelta.length(); i++) {
             JSONObject tc = toolCallsDelta.optJSONObject(i);
             if (tc == null) continue;
-            int idx = (!tc.isNull("index") && tc.has("index")) ? tc.optInt("index", 0) : 0;
+            int idx;
+            if (!tc.isNull("index") && tc.has("index")) {
+                idx = tc.optInt("index", 0);
+            } else {
+                String tid = (!tc.isNull("id") && tc.has("id")) ? tc.optString("id", "") : "";
+                int matched = -1;
+                if (!tid.isEmpty() && !"null".equals(tid)) {
+                    for (Map.Entry<Integer, StreamingToolCall> entry : toolCallsMap.entrySet()) {
+                        if (tid.equals(entry.getValue().id)) {
+                            matched = entry.getKey();
+                            break;
+                        }
+                    }
+                }
+                if (matched >= 0) {
+                    idx = matched;
+                } else if (!tid.isEmpty() && !"null".equals(tid)) {
+                    int nextIdx = 0;
+                    while (toolCallsMap.containsKey(nextIdx)) {
+                        nextIdx++;
+                    }
+                    idx = nextIdx;
+                } else {
+                    idx = i;
+                }
+            }
             StreamingToolCall call = toolCallsMap.get(idx);
             if (call == null) {
                 call = new StreamingToolCall();
@@ -1702,6 +1742,76 @@ public class AcidAgentLoop {
         return raw.isEmpty() || "null".equals(raw) ? "Unknown stream error" : raw;
     }
 
+    /**
+     * Parses a non-streaming OpenAI Chat Completions JSON 200 response (from gateways that ignore
+     * {@code stream:true}) into {@code streamParser} and {@code toolCallsMap}.
+     *
+     * @return {@code true} if any reasoning, content, or tool calls were extracted.
+     */
+    public static boolean applyNonStreamingJsonResponse(
+        JSONObject body,
+        ThinkStreamParser streamParser,
+        Map<Integer, StreamingToolCall> toolCallsMap
+    ) throws IOException {
+        if (body == null || streamParser == null) return false;
+        String err = extractSseErrorMessage(body);
+        if (err != null) {
+            throw new IOException(err);
+        }
+        JSONArray choices = body.optJSONArray("choices");
+        if (choices == null || choices.length() == 0) return false;
+        JSONObject choice0 = choices.optJSONObject(0);
+        if (choice0 == null) return false;
+        JSONObject msg = choice0.optJSONObject("message");
+        if (msg == null) msg = choice0.optJSONObject("delta");
+        if (msg == null) return false;
+
+        boolean extracted = false;
+        String rChunk = msg.isNull("reasoning_content") ? "" : msg.optString("reasoning_content", "");
+        if (!rChunk.isEmpty()) {
+            streamParser.feedReasoningDelta(rChunk);
+            extracted = true;
+        }
+        String cChunk = msg.isNull("content") ? "" : msg.optString("content", "");
+        if (!cChunk.isEmpty()) {
+            streamParser.feedContentDelta(cChunk);
+            extracted = true;
+        }
+        JSONArray toolCalls = msg.optJSONArray("tool_calls");
+        if (toolCalls != null && toolCalls.length() > 0 && toolCallsMap != null) {
+            streamParser.flushPendingBeforeToolCalls();
+            accumulateToolCallsDelta(toolCallsMap, toolCalls);
+            extracted = true;
+        }
+        return extracted;
+    }
+
+    private void recordUsageFromJson(AcidSessionStore.AgentSession session, JSONObject chunk) {
+        if (session == null || chunk == null || !chunk.has("usage") || chunk.isNull("usage")) {
+            return;
+        }
+        JSONObject u = chunk.optJSONObject("usage");
+        if (u == null) return;
+        int pt = u.optInt("prompt_tokens", 0);
+        int ct = u.optInt("completion_tokens", 0);
+        int tt = u.optInt("total_tokens", pt + ct);
+        int cached = 0;
+        JSONObject ptd = u.optJSONObject("prompt_tokens_details");
+        if (ptd != null) {
+            cached = ptd.optInt("cached_tokens", 0);
+        }
+        if (cached == 0) {
+            cached = u.optInt("prompt_cache_hit_tokens", 0);
+        }
+        synchronized (mSessionStore) {
+            session.lastPromptTokens = pt;
+            session.lastCompletionTokens = ct;
+            session.lastTotalTokens = tt;
+            session.lastCachedTokens = cached;
+        }
+        notifyContextUsage(session);
+    }
+
     private JSONObject callChatCompletionsStream(
         AcidSessionStore.AgentSession session,
         JSONArray messages,
@@ -1743,11 +1853,9 @@ public class AcidAgentLoop {
 
         byte[] payload = reqBody.toString().getBytes(StandardCharsets.UTF_8);
 
-        URL endpointUrl = new URL(endpoint);
-        AcidHttp.createDownloadValidator(endpoint).validate(endpointUrl);
-        HttpURLConnection conn = (HttpURLConnection) endpointUrl.openConnection();
-        conn.setInstanceFollowRedirects(false);
-        mActiveConnection = conn;
+        URL currentUrl = new URL(endpoint);
+        AcidHttp.UrlValidator validator = AcidHttp.createDownloadValidator(endpoint);
+        validator.validate(currentUrl);
 
         ThinkStreamParser streamParser = new ThinkStreamParser();
         StringBuilder reasoningSb = streamParser.reasoningSb;
@@ -1760,214 +1868,290 @@ public class AcidAgentLoop {
         long lastUiUpdate = 0;
         final long THROTTLE_MS = 60;
 
+        HttpURLConnection conn = null;
         OutputStream os = null;
         InputStream is = null;
         BufferedReader reader = null;
         try {
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(90000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            conn.setRequestProperty("Accept", "text/event-stream");
             String key = getApiKey();
-            if (!key.isEmpty()) {
-                conn.setRequestProperty("Authorization", "Bearer " + key);
+            boolean sendAuth = !key.isEmpty();
+            int code = -1;
+            for (int redirects = 0; redirects <= AcidHttp.MAX_REDIRECTS; redirects++) {
+                if (isRunCancelled(runGen)) {
+                    return null;
+                }
+                HttpURLConnection hop = (HttpURLConnection) currentUrl.openConnection();
+                hop.setInstanceFollowRedirects(false);
+                hop.setRequestMethod("POST");
+                hop.setConnectTimeout(15000);
+                hop.setReadTimeout(90000);
+                hop.setDoOutput(true);
+                hop.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                hop.setRequestProperty("Accept", "text/event-stream, application/json");
+                if (sendAuth) {
+                    hop.setRequestProperty("Authorization", "Bearer " + key);
+                }
+                conn = hop;
+                mActiveConnection = hop;
+
+                os = hop.getOutputStream();
+                os.write(payload);
+                os.flush();
+                os.close();
+                os = null;
+
+                code = hop.getResponseCode();
+                if (code == 301 || code == 302 || code == 307 || code == 308) {
+                    String loc = hop.getHeaderField("Location");
+                    disconnectQuietly(hop);
+                    if (mActiveConnection == hop) {
+                        mActiveConnection = null;
+                    }
+                    conn = null;
+                    if (loc == null || loc.trim().isEmpty()) {
+                        throw new IOException("HTTP " + code + " redirect without Location header");
+                    }
+                    if (redirects >= AcidHttp.MAX_REDIRECTS) {
+                        throw new IOException("Too many redirects (exceeded " + AcidHttp.MAX_REDIRECTS + ")");
+                    }
+                    URL nextUrl = new URL(currentUrl, loc.trim());
+                    String proto = nextUrl.getProtocol() != null ? nextUrl.getProtocol().toLowerCase(java.util.Locale.ROOT) : "";
+                    if (!"http".equals(proto) && !"https".equals(proto)) {
+                        throw new IOException("Blocked redirect to unsupported protocol: " + proto);
+                    }
+                    validator.validate(nextUrl);
+                    if (sendAuth && !AcidHttp.SAME_ORIGIN_CREDENTIALS.shouldRetainCredentials(currentUrl, nextUrl)) {
+                        sendAuth = false;
+                    }
+                    currentUrl = nextUrl;
+                    continue;
+                }
+                break;
             }
 
-            os = conn.getOutputStream();
-            os.write(payload);
-            os.flush();
-            os.close();
-            os = null;
-
-            int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
                 String errStr = AcidIo.readStreamUtf8(conn.getErrorStream());
                 throw new Exception("HTTP " + code + ": " + (errStr.length() > 300 ? errStr.substring(0, 300) : errStr));
             }
 
             is = conn.getInputStream();
-            reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+            String contentType = conn.getContentType();
+            boolean isJsonContentType = contentType != null
+                && contentType.toLowerCase(java.util.Locale.ROOT).contains("application/json");
 
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (isRunCancelled(runGen)) {
-                    disconnectQuietly(conn);
-                    break;
+            if (isJsonContentType) {
+                byte[] rawJsonBytes = AcidIo.readBytesCapped(is, 16 * 1024 * 1024);
+                String rawJson = new String(rawJsonBytes, StandardCharsets.UTF_8).trim();
+                if (!rawJson.isEmpty() && !isRunCancelled(runGen)) {
+                    JSONObject body = new JSONObject(rawJson);
+                    recordUsageFromJson(session, body);
+                    applyNonStreamingJsonResponse(body, streamParser, toolCallsMap);
                 }
-                line = line.trim();
-                if (line.isEmpty() || line.startsWith(":")) {
-                    continue;
-                }
-                if (!line.startsWith("data:")) {
-                    continue;
-                }
-                String data = line.substring(5).trim();
-                if ("[DONE]".equals(data)) {
-                    break;
-                }
+            } else {
+                reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                boolean sawSseDataLine = false;
+                StringBuilder nonSseFallback = new StringBuilder();
+                final int MAX_NON_SSE_FALLBACK_CHARS = 4 * 1024 * 1024;
 
-                JSONObject chunk;
-                try {
-                    chunk = new JSONObject(data);
-                } catch (Exception e) {
-                    continue;
-                }
-
-                String streamErr = extractSseErrorMessage(chunk);
-                if (streamErr != null) {
-                    disconnectQuietly(conn);
-                    throw new IOException(streamErr);
-                }
-
-                if (chunk.has("usage") && !chunk.isNull("usage")) {
-                    JSONObject u = chunk.optJSONObject("usage");
-                    if (u != null) {
-                        int pt = u.optInt("prompt_tokens", 0);
-                        int ct = u.optInt("completion_tokens", 0);
-                        int tt = u.optInt("total_tokens", pt + ct);
-                        int cached = 0;
-                        JSONObject ptd = u.optJSONObject("prompt_tokens_details");
-                        if (ptd != null) {
-                            cached = ptd.optInt("cached_tokens", 0);
-                        }
-                        if (cached == 0) {
-                            cached = u.optInt("prompt_cache_hit_tokens", 0);
-                        }
-                        synchronized (mSessionStore) {
-                            session.lastPromptTokens = pt;
-                            session.lastCompletionTokens = ct;
-                            session.lastTotalTokens = tt;
-                            session.lastCachedTokens = cached;
-                        }
-                        notifyContextUsage(session);
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (isRunCancelled(runGen)) {
+                        disconnectQuietly(conn);
+                        break;
                     }
-                }
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty() || trimmed.startsWith(":")) {
+                        continue;
+                    }
+                    if (!trimmed.startsWith("data:")) {
+                        if (!sawSseDataLine && nonSseFallback.length() < MAX_NON_SSE_FALLBACK_CHARS) {
+                            nonSseFallback.append(line).append('\n');
+                        }
+                        continue;
+                    }
+                    sawSseDataLine = true;
+                    String data = trimmed.substring(5).trim();
+                    if ("[DONE]".equals(data)) {
+                        break;
+                    }
 
-                JSONArray choices = chunk.optJSONArray("choices");
-                if (choices == null || choices.length() == 0) continue;
-                JSONObject choice0 = choices.optJSONObject(0);
-                if (choice0 == null) continue;
-                JSONObject delta = choice0.optJSONObject("delta");
-                if (delta == null) continue;
+                    JSONObject chunk;
+                    try {
+                        chunk = new JSONObject(data);
+                    } catch (Exception e) {
+                        continue;
+                    }
 
-                streamParser.thinkUpdated = false;
-                streamParser.thinkClosed = false;
-                streamParser.contentUpdated = false;
+                    String streamErr = extractSseErrorMessage(chunk);
+                    if (streamErr != null) {
+                        disconnectQuietly(conn);
+                        throw new IOException(streamErr);
+                    }
 
-                // 1. Process reasoning_content (DeepSeek R1 / Reasoner native)
-                String rChunk = delta.isNull("reasoning_content") ? "" : delta.optString("reasoning_content", "");
-                streamParser.feedReasoningDelta(rChunk);
+                    recordUsageFromJson(session, chunk);
 
-                // 2. Process content (including cross-chunk <think>...</think> state machine)
-                String cChunk = delta.isNull("content") ? "" : delta.optString("content", "");
-                streamParser.feedContentDelta(cChunk);
+                    JSONArray choices = chunk.optJSONArray("choices");
+                    if (choices == null || choices.length() == 0) continue;
+                    JSONObject choice0 = choices.optJSONObject(0);
+                    if (choice0 == null) continue;
+                    JSONObject delta = choice0.optJSONObject("delta");
+                    if (delta == null) delta = choice0.optJSONObject("message");
+                    if (delta == null) continue;
 
-                if (streamParser.thinkUpdated) {
-                    String currentReasoning = reasoningSb.toString();
-                    if (!currentReasoning.trim().isEmpty()) {
-                        if (currentThinkItem == null) {
-                            currentThinkItem = new AcidSessionStore.UiMessageItem();
-                            currentThinkItem.type = AcidSessionStore.TYPE_THINKING;
-                            currentThinkItem.isRunning = true;
-                            currentThinkItem.text = currentReasoning;
-                            currentThinkItem.timestamp = System.currentTimeMillis();
-                            synchronized (mSessionStore) {
-                                session.uiItems.add(currentThinkItem);
+                    streamParser.thinkUpdated = false;
+                    streamParser.thinkClosed = false;
+                    streamParser.contentUpdated = false;
+
+                    // 1. Process reasoning_content (DeepSeek R1 / Reasoner native)
+                    String rChunk = delta.isNull("reasoning_content") ? "" : delta.optString("reasoning_content", "");
+                    streamParser.feedReasoningDelta(rChunk);
+
+                    // 2. Process content (including cross-chunk <think>...</think> state machine)
+                    String cChunk = delta.isNull("content") ? "" : delta.optString("content", "");
+                    streamParser.feedContentDelta(cChunk);
+
+                    if (streamParser.thinkUpdated) {
+                        String currentReasoning = reasoningSb.toString();
+                        if (!currentReasoning.trim().isEmpty()) {
+                            if (currentThinkItem == null) {
+                                currentThinkItem = new AcidSessionStore.UiMessageItem();
+                                currentThinkItem.type = AcidSessionStore.TYPE_THINKING;
+                                currentThinkItem.isRunning = true;
+                                currentThinkItem.text = currentReasoning;
+                                currentThinkItem.timestamp = System.currentTimeMillis();
+                                synchronized (mSessionStore) {
+                                    session.uiItems.add(currentThinkItem);
+                                }
+                                lastUiUpdate = currentThinkItem.timestamp;
+                                notifyItemAdded(currentThinkItem);
+                            } else {
+                                long now = System.currentTimeMillis();
+                                if (now - lastUiUpdate >= THROTTLE_MS) {
+                                    lastUiUpdate = now;
+                                    currentThinkItem.text = currentReasoning;
+                                    notifyItemUpdated(currentThinkItem);
+                                }
                             }
-                            lastUiUpdate = currentThinkItem.timestamp;
-                            notifyItemAdded(currentThinkItem);
+                        }
+                    }
+
+                    if (streamParser.thinkClosed) {
+                        finishStreamingThinkItemIfNeeded(session, currentThinkItem, reasoningSb, false);
+                    }
+
+                    if (streamParser.contentUpdated && contentSb.length() > 0) {
+                        finishStreamingThinkItemIfNeeded(session, currentThinkItem, reasoningSb, false);
+
+                        if (currentReplyItem == null) {
+                            currentReplyItem = new AcidSessionStore.UiMessageItem();
+                            currentReplyItem.type = AcidSessionStore.TYPE_ASSISTANT;
+                            currentReplyItem.isRunning = true;
+                            currentReplyItem.text = contentSb.toString();
+                            currentReplyItem.timestamp = System.currentTimeMillis();
+                            synchronized (mSessionStore) {
+                                session.uiItems.add(currentReplyItem);
+                            }
+                            lastUiUpdate = currentReplyItem.timestamp;
+                            notifyItemAdded(currentReplyItem);
                         } else {
                             long now = System.currentTimeMillis();
                             if (now - lastUiUpdate >= THROTTLE_MS) {
                                 lastUiUpdate = now;
-                                currentThinkItem.text = currentReasoning;
-                                notifyItemUpdated(currentThinkItem);
+                                currentReplyItem.text = contentSb.toString();
+                                notifyItemUpdated(currentReplyItem);
                             }
                         }
                     }
-                }
 
-                if (streamParser.thinkClosed) {
-                    finishStreamingThinkItemIfNeeded(session, currentThinkItem, reasoningSb, false);
-                }
+                    // 3. Process tool_calls delta chunks
+                    JSONArray toolCallsDelta = delta.optJSONArray("tool_calls");
+                    if (toolCallsDelta != null && toolCallsDelta.length() > 0) {
+                        streamParser.flushPendingBeforeToolCalls();
+                        finishStreamingThinkItemIfNeeded(session, currentThinkItem, reasoningSb, false);
+                        currentReplyItem = finishStreamingReplyItemIfNeeded(session, currentReplyItem, contentSb);
+                        accumulateToolCallsDelta(toolCallsMap, toolCallsDelta);
 
-                if (streamParser.contentUpdated && contentSb.length() > 0) {
-                    finishStreamingThinkItemIfNeeded(session, currentThinkItem, reasoningSb, false);
-
-                    if (currentReplyItem == null) {
-                        currentReplyItem = new AcidSessionStore.UiMessageItem();
-                        currentReplyItem.type = AcidSessionStore.TYPE_ASSISTANT;
-                        currentReplyItem.isRunning = true;
-                        currentReplyItem.text = contentSb.toString();
-                        currentReplyItem.timestamp = System.currentTimeMillis();
-                        synchronized (mSessionStore) {
-                            session.uiItems.add(currentReplyItem);
-                        }
-                        lastUiUpdate = currentReplyItem.timestamp;
-                        notifyItemAdded(currentReplyItem);
-                    } else {
                         long now = System.currentTimeMillis();
-                        if (now - lastUiUpdate >= THROTTLE_MS) {
+                        boolean allowThrottledUpdate = (now - lastUiUpdate >= THROTTLE_MS);
+                        boolean didThrottledUpdate = false;
+                        for (StreamingToolCall call : toolCallsMap.values()) {
+                            if (call.name == null || call.name.isEmpty()) continue;
+                            String resolvedId = (call.id != null && !call.id.isEmpty())
+                                ? call.id
+                                : ("call_" + step + "_" + call.index);
+                            if (call.uiItem == null) {
+                                AcidSessionStore.UiMessageItem tItem = new AcidSessionStore.UiMessageItem();
+                                tItem.type = AcidSessionStore.TYPE_TOOL;
+                                tItem.toolCallId = resolvedId;
+                                tItem.toolName = call.name;
+                                tItem.toolSummary = formatStreamingToolSummary(call.arguments.length());
+                                tItem.toolArgsJson = call.arguments.length() > 0 ? call.arguments.toString() : "{}";
+                                tItem.toolResult = "正在生成调用参数...";
+                                tItem.isRunning = true;
+                                tItem.timestamp = now;
+                                call.uiItem = tItem;
+                                synchronized (mSessionStore) {
+                                    session.uiItems.add(tItem);
+                                }
+                                notifyItemAdded(tItem);
+                            } else if (allowThrottledUpdate) {
+                                call.uiItem.toolCallId = resolvedId;
+                                call.uiItem.toolName = call.name;
+                                call.uiItem.toolSummary = formatStreamingToolSummary(call.arguments.length());
+                                call.uiItem.toolArgsJson = call.arguments.length() > 0 ? call.arguments.toString() : "{}";
+                                notifyItemUpdated(call.uiItem);
+                                didThrottledUpdate = true;
+                            }
+                        }
+                        if (didThrottledUpdate) {
                             lastUiUpdate = now;
-                            currentReplyItem.text = contentSb.toString();
-                            notifyItemUpdated(currentReplyItem);
                         }
                     }
                 }
 
-                // 3. Process tool_calls delta chunks
-                JSONArray toolCallsDelta = delta.optJSONArray("tool_calls");
-                if (toolCallsDelta != null && toolCallsDelta.length() > 0) {
-                    streamParser.flushPendingBeforeToolCalls();
-                    finishStreamingThinkItemIfNeeded(session, currentThinkItem, reasoningSb, false);
-                    currentReplyItem = finishStreamingReplyItemIfNeeded(session, currentReplyItem, contentSb);
-                    accumulateToolCallsDelta(toolCallsMap, toolCallsDelta);
-
-                    long now = System.currentTimeMillis();
-                    boolean allowThrottledUpdate = (now - lastUiUpdate >= THROTTLE_MS);
-                    boolean didThrottledUpdate = false;
-                    for (StreamingToolCall call : toolCallsMap.values()) {
-                        if (call.name == null || call.name.isEmpty()) continue;
-                        String resolvedId = (call.id != null && !call.id.isEmpty())
-                            ? call.id
-                            : ("call_" + step + "_" + call.index);
-                        if (call.uiItem == null) {
-                            AcidSessionStore.UiMessageItem tItem = new AcidSessionStore.UiMessageItem();
-                            tItem.type = AcidSessionStore.TYPE_TOOL;
-                            tItem.toolCallId = resolvedId;
-                            tItem.toolName = call.name;
-                            tItem.toolSummary = formatStreamingToolSummary(call.arguments.length());
-                            tItem.toolArgsJson = call.arguments.length() > 0 ? call.arguments.toString() : "{}";
-                            tItem.toolResult = "正在生成调用参数...";
-                            tItem.isRunning = true;
-                            tItem.timestamp = now;
-                            call.uiItem = tItem;
-                            synchronized (mSessionStore) {
-                                session.uiItems.add(tItem);
-                            }
-                            notifyItemAdded(tItem);
-                        } else if (allowThrottledUpdate) {
-                            call.uiItem.toolCallId = resolvedId;
-                            call.uiItem.toolName = call.name;
-                            call.uiItem.toolSummary = formatStreamingToolSummary(call.arguments.length());
-                            call.uiItem.toolArgsJson = call.arguments.length() > 0 ? call.arguments.toString() : "{}";
-                            notifyItemUpdated(call.uiItem);
-                            didThrottledUpdate = true;
-                        }
-                    }
-                    if (didThrottledUpdate) {
-                        lastUiUpdate = now;
+                if (!sawSseDataLine && !isRunCancelled(runGen)) {
+                    String fallbackRaw = nonSseFallback.toString().trim();
+                    if (fallbackRaw.startsWith("{")) {
+                        JSONObject body = new JSONObject(fallbackRaw);
+                        recordUsageFromJson(session, body);
+                        applyNonStreamingJsonResponse(body, streamParser, toolCallsMap);
                     }
                 }
             }
             streamParser.finish();
+
+            // Populate UI items for non-streaming JSON responses that bypassed SSE incremental hooks
+            if (!isRunCancelled(runGen)) {
+                String parsedReasoning = reasoningSb.toString().trim();
+                if (currentThinkItem == null && !parsedReasoning.isEmpty()) {
+                    currentThinkItem = new AcidSessionStore.UiMessageItem();
+                    currentThinkItem.type = AcidSessionStore.TYPE_THINKING;
+                    currentThinkItem.isRunning = false;
+                    currentThinkItem.text = parsedReasoning;
+                    currentThinkItem.timestamp = System.currentTimeMillis();
+                    synchronized (mSessionStore) {
+                        session.uiItems.add(currentThinkItem);
+                    }
+                    notifyItemAdded(currentThinkItem);
+                }
+                String parsedContent = contentSb.toString();
+                if (currentReplyItem == null && !parsedContent.trim().isEmpty()) {
+                    currentReplyItem = new AcidSessionStore.UiMessageItem();
+                    currentReplyItem.type = AcidSessionStore.TYPE_ASSISTANT;
+                    currentReplyItem.isRunning = false;
+                    currentReplyItem.text = parsedContent;
+                    currentReplyItem.timestamp = System.currentTimeMillis();
+                    synchronized (mSessionStore) {
+                        session.uiItems.add(currentReplyItem);
+                    }
+                    notifyItemAdded(currentReplyItem);
+                }
+            }
         } catch (Exception e) {
             closeAbortedStreamingItems(session, currentThinkItem, currentReplyItem, toolCallsMap.values());
             throw e;
         } finally {
-            if (mActiveConnection == conn) {
+            if (conn != null && mActiveConnection == conn) {
                 mActiveConnection = null;
             }
             if (os != null) {
@@ -1984,9 +2168,11 @@ public class AcidAgentLoop {
                     is.close();
                 } catch (Exception ignored) {}
             }
-            try {
-                conn.disconnect();
-            } catch (Exception ignored) {}
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {}
+            }
         }
 
         if (isRunCancelled(runGen)) {

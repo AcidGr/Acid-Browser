@@ -209,7 +209,14 @@ public class SkillPackageImporter {
                 return SkillManager.ImportResult.error("该目录下未包含 SKILL.md 或任何 .md 技能主文档");
             }
 
-            File finalDir = mVault.promoteStagingDir(stagingDir, slug);
+            File finalDir;
+            if (mManager != null) {
+                synchronized (mManager) {
+                    finalDir = mVault.promoteStagingDir(stagingDir, slug);
+                }
+            } else {
+                finalDir = mVault.promoteStagingDir(stagingDir, slug);
+            }
             if (mManager != null) mManager.notifyExternalMutation();
             File finalEntry = SkillManager.findDirectorySkillEntry(finalDir);
             SkillManager.SkillMeta meta = (finalEntry != null && mManager != null)
@@ -381,7 +388,14 @@ public class SkillPackageImporter {
                 return SkillManager.ImportResult.error("ZIP 包中未找到 SKILL.md 或任何 .md 技能文档");
             }
 
-            File finalDir = mVault.promoteStagingDir(sourceRoot, slug);
+            File finalDir;
+            if (mManager != null) {
+                synchronized (mManager) {
+                    finalDir = mVault.promoteStagingDir(sourceRoot, slug);
+                }
+            } else {
+                finalDir = mVault.promoteStagingDir(sourceRoot, slug);
+            }
             if (!sourceRoot.equals(tempExtractDir)) {
                 SkillStorageVault.deleteRecursiveSafe(tempExtractDir);
             }

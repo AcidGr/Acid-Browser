@@ -52,24 +52,6 @@ public final class AcidFeedback {
         }
     }
 
-    public static synchronized void dismiss() {
-        if (sCurrentToast != null) {
-            try {
-                sCurrentToast.cancel();
-            } catch (Exception ignored) {}
-            sCurrentToast = null;
-        }
-        final InAppToastHost host = sHostRef != null ? sHostRef.get() : null;
-        if (host != null) {
-            runOnMain(new Runnable() {
-                @Override
-                public void run() {
-                    host.dismissInAppToast();
-                }
-            });
-        }
-    }
-
     public static void ok(Context context, String message) {
         show(context, message, LEVEL_OK, Toast.LENGTH_SHORT);
     }
@@ -86,13 +68,20 @@ public final class AcidFeedback {
         show(context, message, LEVEL_ERROR, Toast.LENGTH_LONG);
     }
 
+    private static volatile Handler sMainHandler;
+
     private static void runOnMain(Runnable action) {
         try {
             Looper mainLooper = Looper.getMainLooper();
             if (mainLooper == null || Looper.myLooper() == mainLooper) {
                 action.run();
             } else {
-                new Handler(mainLooper).post(action);
+                Handler h = sMainHandler;
+                if (h == null || h.getLooper() != mainLooper) {
+                    h = new Handler(mainLooper);
+                    sMainHandler = h;
+                }
+                h.post(action);
             }
         } catch (Throwable ignored) {
             // Safe no-op in headless/JVM test environments

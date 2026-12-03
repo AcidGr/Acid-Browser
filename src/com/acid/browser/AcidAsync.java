@@ -52,15 +52,30 @@ public final class AcidAsync {
         }
     }
 
-    private static final ExecutorService POOL = Executors.newCachedThreadPool(new ThreadFactory() {
-        private final AtomicInteger mCount = new AtomicInteger(1);
-        @Override
-        public Thread newThread(Runnable r) {
-            Thread t = new Thread(r, "AcidAsync-" + mCount.getAndIncrement());
-            t.setDaemon(true);
-            return t;
-        }
-    });
+    private static final String TAG = "AcidAsync";
+
+    private static final ExecutorService POOL = createBoundedPool();
+
+    private static ExecutorService createBoundedPool() {
+        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
+            8,
+            16,
+            60L,
+            java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+            new ThreadFactory() {
+                private final AtomicInteger mCount = new AtomicInteger(1);
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "AcidAsync-" + mCount.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                }
+            }
+        );
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
 
     private static final ExecutorService SERIAL_IO = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
@@ -71,16 +86,40 @@ public final class AcidAsync {
         }
     });
 
+    private static volatile Handler sMainHandler;
+
+    private static Handler getMainHandler(Looper main) {
+        Handler h = sMainHandler;
+        if (h == null || h.getLooper() != main) {
+            h = new Handler(main);
+            sMainHandler = h;
+        }
+        return h;
+    }
+
     private AcidAsync() {}
+
+    private static Runnable guardRunnable(final Runnable action) {
+        return new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    action.run();
+                } catch (Throwable t) {
+                    android.util.Log.e(TAG, "Uncaught async task error", t);
+                }
+            }
+        };
+    }
 
     public static Future<?> run(Runnable action) {
         if (action == null) return null;
-        return POOL.submit(action);
+        return POOL.submit(guardRunnable(action));
     }
 
     public static Future<?> runSerialized(Runnable action) {
         if (action == null) return null;
-        return SERIAL_IO.submit(action);
+        return SERIAL_IO.submit(guardRunnable(action));
     }
 
     public static boolean isMainThread() {
@@ -110,13 +149,16 @@ public final class AcidAsync {
                             }
                         }
                     });
-                } catch (final Exception e) {
+                } catch (final Throwable t) {
                     if (handle.isCancelled()) return;
+                    final Exception wrapped = (t instanceof Exception)
+                        ? (Exception) t
+                        : new RuntimeException(t);
                     postToMain(new Runnable() {
                         @Override
                         public void run() {
                             if (!handle.isCancelled() && callback != null) {
-                                callback.onError(e);
+                                callback.onError(wrapped);
                             }
                         }
                     });
@@ -135,7 +177,7 @@ public final class AcidAsync {
                 if (Looper.myLooper() == main) {
                     action.run();
                 } else {
-                    new Handler(main).post(action);
+                    getMainHandler(main).post(action);
                 }
                 return;
             }

@@ -751,11 +751,28 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
                 @Override
                 public void onClearWorkspaceOnlyRequested() {
-                    int cleaned = mDataStore.clearWorkspaceTempFiles(mController.getWorkspaceDir());
-                    String msg = cleaned > 0
-                        ? ("已清理 AI 工作区 (" + cleaned + " 个临时项，settings.json 与脚本已保留)")
-                        : "AI 工作区当前无临时残留 (settings.json 与脚本已安全保留)";
-                    AcidFeedback.ok(BrowserActivity.this, msg);
+                    if (mController == null) return;
+                    final java.io.File wsDir = mController.getWorkspaceDir();
+                    AcidAsync.run(new AcidAsync.Task<Integer>() {
+                        @Override
+                        public Integer execute() {
+                            return Integer.valueOf(mDataStore.clearWorkspaceTempFiles(wsDir));
+                        }
+                    }, new AcidAsync.Callback<Integer>() {
+                        @Override
+                        public void onSuccess(Integer cleanedObj) {
+                            int cleaned = cleanedObj != null ? cleanedObj.intValue() : 0;
+                            String msg = cleaned > 0
+                                ? ("已清理 AI 工作区 (" + cleaned + " 个临时项，settings.json 与脚本已保留)")
+                                : "AI 工作区当前无临时残留 (settings.json 与脚本已安全保留)";
+                            AcidFeedback.ok(BrowserActivity.this, msg);
+                        }
+
+                        @Override
+                        public void onError(Exception e) {
+                            AcidFeedback.error(BrowserActivity.this, "清理 AI 工作区失败");
+                        }
+                    });
                 }
 
                 @Override
@@ -1302,7 +1319,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             @Override
             public void onLayoutChange(View v, int left, int top, int right, int bottom,
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
-                if (mLockBorderOverlay != null) {
+                if (mLockBorderOverlay != null && mLockBorderOverlay.getVisibility() == View.VISIBLE) {
                     mLockBorderOverlay.invalidateOutlineGeometry();
                 }
             }
@@ -1990,7 +2007,6 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         int bg = AcidTheme.bg(dark);
         int bar = AcidTheme.bar(dark);
         int border = AcidTheme.border(dark);
-        int muted = AcidTheme.muted(dark);
         int icon = AcidTheme.icon(dark);
         int accent = AcidTheme.accent(dark);
         int pressed = AcidTheme.rowPressed(dark);
@@ -2535,7 +2551,6 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         super.onStop();
         if (mController != null) {
             mController.flushTabSessionNow();
-            mController.flushCookiesNow();
         }
     }
 

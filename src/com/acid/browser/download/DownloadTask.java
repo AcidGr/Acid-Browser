@@ -24,7 +24,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class DownloadTask {
 
-    public static final int STATUS_SAVED = 0;
     public static final int STATUS_PENDING = 1;
     public static final int STATUS_RUNNING = 2;
     public static final int STATUS_PAUSED = 4;
@@ -106,10 +105,6 @@ public class DownloadTask {
                 c.disconnect();
             } catch (Throwable ignored) {}
         }
-    }
-
-    public void abortActiveConnections() {
-        disconnectConnections(drainActiveConnections());
     }
 
     void setPendingCheckpointFuture(Future<?> future) {
@@ -464,15 +459,47 @@ public class DownloadTask {
 
                 JSONArray chunkArr = root.optJSONArray("chunks");
                 if (chunkArr != null && chunkArr.length() > 0) {
-                    chunks.clear();
+                    List<DownloadChunk> loaded = new ArrayList<DownloadChunk>(chunkArr.length());
                     long totalDownloaded = 0;
+                    long physLen = (destinationFile != null && destinationFile.exists())
+                        ? destinationFile.length()
+                        : -1L;
                     for (int i = 0; i < chunkArr.length(); i++) {
                         DownloadChunk chunk = DownloadChunk.fromJsonObject(chunkArr.optJSONObject(i));
-                        if (chunk != null) {
-                            chunks.add(chunk);
-                            totalDownloaded += chunk.downloadedBytes;
+                        if (chunk == null) {
+                            return false;
                         }
+                        if (chunk.startByte < 0L || chunk.downloadedBytes < 0L) {
+                            return false;
+                        }
+                        if (chunk.endByte >= 0L) {
+                            if (chunk.endByte < chunk.startByte) {
+                                return false;
+                            }
+                            long chunkLen = chunk.endByte - chunk.startByte + 1L;
+                            if (chunk.downloadedBytes > chunkLen) {
+                                return false;
+                            }
+                            if (this.contentLength > 0L && chunk.endByte >= this.contentLength) {
+                                return false;
+                            }
+                        }
+                        if (this.contentLength > 0L && chunk.startByte >= this.contentLength) {
+                            return false;
+                        }
+                        if (physLen >= 0L && chunk.downloadedBytes > 0L
+                                && (chunk.startByte + chunk.downloadedBytes) > physLen) {
+                            // Local file was truncated below claimed chunk progress: invalidate to prevent \0 holes
+                            return false;
+                        }
+                        loaded.add(chunk);
+                        totalDownloaded += chunk.downloadedBytes;
                     }
+                    if (this.contentLength > 0L && totalDownloaded > this.contentLength) {
+                        return false;
+                    }
+                    chunks.clear();
+                    chunks.addAll(loaded);
                     this.downloadedBytes = totalDownloaded;
                     return true;
                 }

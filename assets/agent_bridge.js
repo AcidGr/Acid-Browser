@@ -1047,28 +1047,34 @@
     // 8. Fingerprint & Semantic Target Resolver (Auto-Healing & Semantic Locators)
     function collectAllSearchRoots() {
         const roots = [];
-        const visitedDocs = [];
-        const visitedRoots = [];
+        const hasSet = typeof Set === 'function';
+        const visitedDocs = hasSet ? new Set() : [];
+        const visitedRoots = hasSet ? new Set() : [];
+        const hasItem = (col, item) => (hasSet ? col.has(item) : col.indexOf(item) >= 0);
+        const addItem = (col, item) => { if (hasSet) col.add(item); else col.push(item); };
+        let scannedNodes = 0;
+        const MAX_ROOT_SCAN_NODES = 12000;
         function scanRoot(root) {
-            if (!root || visitedRoots.indexOf(root) >= 0) return;
-            visitedRoots.push(root);
+            if (!root || hasItem(visitedRoots, root)) return;
+            addItem(visitedRoots, root);
             roots.push(root);
             try {
                 const startEl = root.body || root.documentElement || root;
                 const stack = [startEl];
-                while (stack.length > 0) {
+                while (stack.length > 0 && scannedNodes < MAX_ROOT_SCAN_NODES) {
                     const node = stack.pop();
                     if (!node) continue;
+                    scannedNodes++;
                     const shadow = node.shadowRoot || node.__acidShadowRoot;
-                    if (shadow && visitedRoots.indexOf(shadow) < 0) {
+                    if (shadow && !hasItem(visitedRoots, shadow)) {
                         scanRoot(shadow);
                     }
                     const tag = (node.tagName || '').toLowerCase();
                     if (tag === 'iframe') {
                         try {
                             const doc = node.contentDocument;
-                            if (doc && visitedDocs.indexOf(doc) < 0) {
-                                visitedDocs.push(doc);
+                            if (doc && !hasItem(visitedDocs, doc)) {
+                                addItem(visitedDocs, doc);
                                 scanRoot(doc);
                             }
                         } catch (ignored) {}
@@ -1082,7 +1088,7 @@
                 }
             } catch (ignored) {}
         }
-        visitedDocs.push(document);
+        addItem(visitedDocs, document);
         scanRoot(document);
         return roots;
     }

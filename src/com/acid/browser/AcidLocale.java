@@ -102,15 +102,9 @@ public final class AcidLocale {
                         }
                     }
                     Configuration cfg = new Configuration(baseRes.getConfiguration());
-                    if (Build.VERSION.SDK_INT >= 17) {
-                        cfg.setLocale(targetLocale);
-                        Context localizedCtx = context.createConfigurationContext(cfg);
-                        sLocalizedResources = localizedCtx.getResources();
-                    } else {
-                        cfg.locale = targetLocale;
-                        baseRes.updateConfiguration(cfg, baseRes.getDisplayMetrics());
-                        sLocalizedResources = baseRes;
-                    }
+                    cfg.setLocale(targetLocale);
+                    Context localizedCtx = context.createConfigurationContext(cfg);
+                    sLocalizedResources = localizedCtx.getResources();
                 }
             } catch (Throwable ignored) {
                 // Safe no-op in JVM unit test stubs
@@ -178,10 +172,6 @@ public final class AcidLocale {
         return sEffectiveEnglish;
     }
 
-    public static int getLanguageIndex() {
-        return sLanguageIndex;
-    }
-
     /**
      * Resolves an Android {@code R.string.*} resource ID using the active localized {@link Resources},
      * with a fallback for headless JVM tests.
@@ -197,15 +187,6 @@ public final class AcidLocale {
         return sEffectiveEnglish ? fallbackEn : fallbackZh;
     }
 
-    public static String[] trArray(String[] items) {
-        if (items == null || !sEffectiveEnglish) return items;
-        String[] out = new String[items.length];
-        for (int i = 0; i < items.length; i++) {
-            out[i] = tr(items[i]);
-        }
-        return out;
-    }
-
     /**
      * Translates a UI label, sentence, or dynamic status phrase into English when {@link #isEn()}
      * is active; returns {@code text} unchanged in Simplified Chinese mode.
@@ -217,6 +198,16 @@ public final class AcidLocale {
         String direct = EN_MAP.get(text);
         if (direct != null) {
             return direct;
+        }
+        boolean hasNonAscii = false;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > 0x7F) {
+                hasNonAscii = true;
+                break;
+            }
+        }
+        if (!hasNonAscii) {
+            return text;
         }
         return translateDynamicPattern(text);
     }
@@ -440,9 +431,6 @@ public final class AcidLocale {
         if (s.startsWith("配置 ")) {
             return "Configure " + s.substring(3);
         }
-        if (s.startsWith("输入 API Key (")) {
-            return "Enter API Key (" + s.substring(12);
-        }
         if (s.startsWith("选择要装载的模型 (共 ") && s.endsWith(" 个)")) {
             String n = s.substring(12, s.length() - 3).trim();
             return "Select models to load (" + n + " found)";
@@ -484,10 +472,6 @@ public final class AcidLocale {
             String count = s.substring(8, s.length() - 4).trim();
             return "Deleted folder and " + count + " bookmarks";
         }
-        if (s.startsWith("确定解散文件夹「") && s.endsWith("」吗？其中的书签将移至上级或未分类，不会被删除。")) {
-            String name = s.substring(8, s.length() - 24);
-            return "Dissolve folder \"" + name + "\"? Bookmarks inside will be moved up or uncategorized without being deleted.";
-        }
         if (s.startsWith("解散「") && s.endsWith("」后，书签将移至未分类。")) {
             String name = s.substring(3, s.length() - 12);
             return "Dissolving \"" + name + "\" moves its bookmarks to Uncategorized.";
@@ -525,9 +509,6 @@ public final class AcidLocale {
         }
         if (s.startsWith("已删除 ") && s.endsWith(" 条书签")) {
             return "Deleted " + s.substring(4, s.length() - 4).trim() + " bookmarks";
-        }
-        if (s.startsWith("将选中的 ") && s.endsWith(" 条书签移至目标文件夹（留空则移至未分类）：")) {
-            return "Move " + s.substring(5, s.length() - 22).trim() + " selected bookmarks to folder (leave empty for Uncategorized):";
         }
         if (s.startsWith("已将 ") && s.endsWith(" 条书签移至未分类")) {
             return "Moved " + s.substring(3, s.length() - 9).trim() + " bookmarks to Uncategorized";
@@ -871,8 +852,6 @@ public final class AcidLocale {
         EN_MAP.put("界面语言", "Language");
         EN_MAP.put("选择界面语言", "Select Language");
         EN_MAP.put("跟随系统", "Follow System");
-        EN_MAP.put("简体中文", "简体中文");
-        EN_MAP.put("English", "English");
         EN_MAP.put("设置", "Settings");
         EN_MAP.put("功能", "Menu");
         EN_MAP.put("浏览与智能体", "Browsing & AI Agent");
@@ -899,7 +878,6 @@ public final class AcidLocale {
         EN_MAP.put("空白页 (about:blank)", "Blank Page (about:blank)");
         EN_MAP.put("自定义网址", "Custom URL");
         EN_MAP.put("自定义主页网址", "Custom Homepage URL");
-        EN_MAP.put("主页网址", "Homepage URL");
         EN_MAP.put("主页网址不能为空", "Homepage URL cannot be empty");
         EN_MAP.put("已保存自定义主页", "Custom homepage saved");
         EN_MAP.put("保留上次未关闭的标签页", "Restore Tabs on Startup");
@@ -922,7 +900,6 @@ public final class AcidLocale {
         EN_MAP.put("浏览数据管理", "Browsing Data");
         EN_MAP.put("清除浏览数据", "Clear Browsing Data");
         EN_MAP.put("退出时自动清理", "Clear Data on Exit");
-        EN_MAP.put("历史浏览记录", "Browsing History");
         EN_MAP.put("请至少勾选一项要清除的数据", "Please select at least one item to clear");
 
         // AI & Automation settings
@@ -1009,10 +986,6 @@ public final class AcidLocale {
         EN_MAP.put("新建对话", "New Chat");
         EN_MAP.put("删除对话记录", "Delete Chat");
         EN_MAP.put("已删除对话", "Chat deleted");
-        EN_MAP.put("💡 帮我下载网盘里的这个文件", "💡 Download this file from the cloud drive");
-        EN_MAP.put("💡 帮我做一个贪吃蛇游戏并直接展示在页面上", "💡 Build a Snake game and display it on the page");
-        EN_MAP.put("💡 帮我去掉当前页面上的广告", "💡 Remove ads on the current page");
-        EN_MAP.put("💡 帮我下载当前页面上的媒体内容", "💡 Download media from the current page");
         EN_MAP.put("执行中", "Running");
         EN_MAP.put("失败", "Failed");
         EN_MAP.put("完成", "Done");
@@ -1027,7 +1000,6 @@ public final class AcidLocale {
         EN_MAP.put("尚未装载任何可用模型！请点击浏览器右下角 [功能 -> 模型配置] 添加供应商与模型。", "No model loaded! Tap [Menu -> Model Configuration] at bottom-right to add a provider and model.");
         EN_MAP.put("等待人工接管协助", "Waiting for human takeover");
         EN_MAP.put("已停止当前 Agent 任务", "Stopped current Agent task");
-        EN_MAP.put("请输入要让 Agent 执行的任务指令", "Please enter a task for the Agent");
         EN_MAP.put("已复制回答内容到剪贴板", "Copied reply to clipboard");
         EN_MAP.put("已复制代码块到剪贴板", "Copied code block to clipboard");
         EN_MAP.put("已复制表格 Markdown 到剪贴板", "Copied Markdown table to clipboard");
@@ -1041,8 +1013,6 @@ public final class AcidLocale {
         EN_MAP.put("删除供应商", "Delete Provider");
         EN_MAP.put("添加模型供应商", "Add Model Provider");
         EN_MAP.put("创建自定义供应商", "Create Custom Provider");
-        EN_MAP.put("显示密钥", "Show Key");
-        EN_MAP.put("恢复默认模型", "Restore Defaults");
         EN_MAP.put("已恢复预设模型目录", "Restored preset models");
         EN_MAP.put("供应商名称不能为空", "Provider name cannot be empty");
         EN_MAP.put("+ 手动添加", "+ Add Manually");
@@ -1072,8 +1042,6 @@ public final class AcidLocale {
         // Bookmarks & History
         EN_MAP.put("书签与历史", "Bookmarks & History");
         EN_MAP.put("收藏当前页", "Bookmark Page");
-        EN_MAP.put("已收藏当前网页", "Page bookmarked");
-        EN_MAP.put("清空历史", "Clear History");
         EN_MAP.put("暂无书签收藏", "No bookmarks yet");
         EN_MAP.put("暂无历史浏览记录", "No browsing history yet");
         EN_MAP.put("全选", "Select All");
@@ -1178,19 +1146,6 @@ public final class AcidLocale {
         EN_MAP.put("阻止调用第三方 APP", "Block External App Launches");
         EN_MAP.put("完全拦截", "Block All");
         EN_MAP.put("弹窗询问", "Ask First");
-        EN_MAP.put("完全不拦截", "Allow All");
-        EN_MAP.put(
-            "当前为「一级：完全拦截」—— 严禁网页自动拉起任何外部应用，强制留在浏览器内浏览。\n注：当 AI Agent 处于运行接管状态时，将自动临时锁定为「完全拦截」，任务结束后恢复您的设置。",
-            "Current: Level 1 (Block All) — Prevents web pages from launching any external apps and keeps browsing inside Acid Browser.\nNote: Automatically locked to \"Block All\" while AI Agent is active, and restored when finished."
-        );
-        EN_MAP.put(
-            "当前为「二级：弹窗询问」—— 当网页试图打开外部应用时，弹出小窗口询问，由您选择「确定」或「取消」。\n注：当 AI Agent 处于运行接管状态时，将自动临时锁定为「完全拦截」，任务结束后恢复您的设置。",
-            "Current: Level 2 (Ask First) — Prompts for confirmation whenever a web page attempts to open an external app.\nNote: Automatically locked to \"Block All\" while AI Agent is active, and restored when finished."
-        );
-        EN_MAP.put(
-            "当前为「三级：完全不拦截」—— 允许网页直接唤起手机上已安装的第三方客户端。\n注：当 AI Agent 处于运行接管状态时，将自动临时锁定为「完全拦截」，任务结束后恢复您的设置。",
-            "Current: Level 3 (Allow All) — Allows web pages to directly launch installed third-party apps.\nNote: Automatically locked to \"Block All\" while AI Agent is active, and restored when finished."
-        );
         EN_MAP.put("在线规则订阅", "Filter Subscription");
         EN_MAP.put("请输入有效的订阅规则 URL", "Please enter a valid subscription URL");
         EN_MAP.put("自定义拦截规则", "Custom Filter Rules");
@@ -1320,7 +1275,6 @@ public final class AcidLocale {
         EN_MAP.put("正在读取附件...", "Importing attachments...");
         EN_MAP.put("正在导入所选附件，请稍候...", "Importing selected attachments, please wait...");
         EN_MAP.put("任务执行或接管中，暂不支持添加新附件", "Cannot attach files while Agent is running or paused for takeover");
-        EN_MAP.put("单次最多上传 5 个附件", "Up to 5 attachments can be added per message");
         EN_MAP.put("请输入要让 Agent 执行的任务指令，或点击左侧 + 上传附件", "Enter a task instruction or tap + on the left to attach files");
         EN_MAP.put("工作区路径: ", "Workspace path: ");
         EN_MAP.put("继续加载更多", "Load more");
@@ -1358,11 +1312,9 @@ public final class AcidLocale {
         EN_MAP.put("导出书签", "Export Bookmarks");
         EN_MAP.put("不包含浏览历史、Cookie、API Key 与 Token。", "Excludes history, cookies, API Keys, and Tokens.");
         EN_MAP.put("WebDAV 配置", "WebDAV Setup");
-        EN_MAP.put("WebDAV 账号配置", "WebDAV Account Setup");
         EN_MAP.put("预设", "Presets");
         EN_MAP.put("坚果云", "Jianguoyun");
         EN_MAP.put("坚果云需使用第三方应用专用密码", "Jianguoyun requires an app-specific password");
-        EN_MAP.put("WebDAV URL", "WebDAV URL");
         EN_MAP.put("同步目录", "Remote Folder");
         EN_MAP.put("留空为根目录", "Blank for root");
         EN_MAP.put("用户名", "Username");
@@ -1428,7 +1380,6 @@ public final class AcidLocale {
         EN_MAP.put("搜索模型", "Search models");
         EN_MAP.put("未找到匹配模型", "No matching models");
         EN_MAP.put("配置", "Configure");
-        EN_MAP.put("服务器地址", "Server URL");
         EN_MAP.put("名称", "Name");
         EN_MAP.put("如 Ollama", "e.g. Ollama");
         EN_MAP.put("恢复默认", "Reset Defaults");
@@ -1443,7 +1394,6 @@ public final class AcidLocale {
         EN_MAP.put("未开启", "Disabled");
         EN_MAP.put("请先启动 MCP 服务", "Start MCP server first");
         EN_MAP.put("请先开启局域网访问", "Enable LAN access first");
-        EN_MAP.put("访问令牌", "Access Token");
         EN_MAP.put("允许局域网连接", "Allow LAN Connections");
         EN_MAP.put("同一 Wi-Fi 设备可访问", "Accessible over the same Wi-Fi");
         EN_MAP.put("使用说明", "Guide");
@@ -1456,7 +1406,6 @@ public final class AcidLocale {
         EN_MAP.put("规则列表（支持 ||domain^ 与 ##selector）", "Rules (||domain^ & ##selector)");
         EN_MAP.put("保存规则", "Save Rules");
         EN_MAP.put("暂无用户脚本", "No userscripts");
-        EN_MAP.put("技能文档", "Skill Document");
         EN_MAP.put("手动新建", "Create Manually");
         EN_MAP.put("导入", "Import");
         EN_MAP.put("---\nname: my-skill\ndescription: 技能描述\n---\n",
@@ -1467,7 +1416,6 @@ public final class AcidLocale {
         EN_MAP.put("暂无书签", "No bookmarks");
         EN_MAP.put("暂无历史记录", "No history");
         EN_MAP.put("标题", "Title");
-        EN_MAP.put("网址", "URL");
         EN_MAP.put("文件夹", "Folder");
         EN_MAP.put("选填，多级用 / 分隔", "Optional, use / for nested");
         EN_MAP.put("新名称", "New name");
@@ -1496,8 +1444,6 @@ public final class AcidLocale {
         EN_MAP.put("sk-...（选填）", "sk-... (Optional)");
         EN_MAP.put("显示 Key", "Show Key");
         EN_MAP.put("隐藏 Key", "Hide Key");
-        EN_MAP.put("API Key", "API Key");
-        EN_MAP.put("Base URL", "Base URL");
         EN_MAP.put("拉取 /models", "Fetch /models");
         EN_MAP.put("请先填写有效的 Base URL", "Please enter a valid Base URL first");
         EN_MAP.put("Token 认证", "Token Auth");
@@ -1514,13 +1460,11 @@ public final class AcidLocale {
         EN_MAP.put("订阅 URL", "Subscription URL");
         EN_MAP.put("脚本 URL 或源码", "Script URL or source");
         EN_MAP.put("暂无 Skill", "No skills");
-        EN_MAP.put("SKILL.md", "SKILL.md");
         EN_MAP.put("Markdown 内容", "Markdown Content");
         EN_MAP.put("从 URL 导入", "Import from URL");
         EN_MAP.put("从 URL 导入 Skill", "Import Skill from URL");
         EN_MAP.put("GitHub 目录、SKILL.md 或 .zip URL", "GitHub folder, SKILL.md, or .zip URL");
         EN_MAP.put("新建 Skill", "New Skill");
         EN_MAP.put("保存 Skill", "Save Skill");
-        EN_MAP.put("URL", "URL");
     }
 }

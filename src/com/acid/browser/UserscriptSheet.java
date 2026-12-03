@@ -540,12 +540,16 @@ public class UserscriptSheet extends AcidBottomSheetView {
                 @Override
                 public boolean onSubmit(String input) {
                     if (input.startsWith("http://") || input.startsWith("https://")) {
-                        requestInstallFromUrl(input, "script.user.js");
+                        String inferred = UserscriptManager.inferFileNameFromUrl(input);
+                        requestInstallFromUrl(input, inferred);
                         return true;
                     } else if (input.contains("==UserScript==")) {
+                        String resolved = (mManager != null)
+                            ? mManager.resolveImportFileName("", "", input)
+                            : ("custom_" + (System.currentTimeMillis() % 10000) + ".user.js");
                         showInstallConfirmDialog(
                             "手动导入",
-                            "custom_" + (System.currentTimeMillis() % 10000) + ".user.js",
+                            resolved,
                             input
                         );
                         return true;
@@ -560,7 +564,8 @@ public class UserscriptSheet extends AcidBottomSheetView {
 
     public void requestInstallFromUrl(final String url, final String fileName) {
         final Context ctx = getContext();
-        AcidFeedback.info(ctx, "正在拉取脚本: " + fileName + "...");
+        String label = (fileName != null && !fileName.trim().isEmpty()) ? fileName : url;
+        AcidFeedback.info(ctx, "正在拉取脚本: " + label + "...");
         AcidAsync.run(new AcidAsync.Task<String>() {
             @Override
             public String execute() throws Exception {
@@ -573,7 +578,10 @@ public class UserscriptSheet extends AcidBottomSheetView {
                     AcidFeedback.warn(ctx, "获取脚本失败，内容为空");
                     return;
                 }
-                showInstallConfirmDialog(url, fileName, scriptContent);
+                String resolvedName = (mManager != null)
+                    ? mManager.resolveImportFileName(url, fileName, scriptContent)
+                    : UserscriptManager.resolveImportFileName(url, fileName, scriptContent, null);
+                showInstallConfirmDialog(url, resolvedName, scriptContent);
             }
 
             @Override

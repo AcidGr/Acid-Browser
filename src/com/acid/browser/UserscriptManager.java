@@ -642,7 +642,7 @@ public class UserscriptManager {
         if (content == null || content.trim().isEmpty()) {
             return "脚本内容为空";
         }
-        if (content.length() > MAX_SCRIPT_BYTES) {
+        if (content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_SCRIPT_BYTES) {
             return "脚本超过 " + (MAX_SCRIPT_BYTES / (1024 * 1024)) + " MB 上限";
         }
 
@@ -811,5 +811,128 @@ public class UserscriptManager {
         base = base.replaceAll("[^a-zA-Z0-9._-]", "_");
         if (!base.endsWith(".js")) base += ".user.js";
         return base;
+    }
+
+    /**
+     * Infers a candidate {@code .user.js} filename from an HTTP(S) URL path, or returns empty
+     * when the URL has no meaningful script filename segment.
+     */
+    public static String inferFileNameFromUrl(String urlStr) {
+        if (urlStr == null || urlStr.trim().isEmpty()) return "";
+        try {
+            String path = new java.net.URI(urlStr.trim()).getPath();
+            if (path == null || path.isEmpty()) return "";
+            while (path.endsWith("/")) {
+                path = path.substring(0, path.length() - 1);
+            }
+            int slash = path.lastIndexOf('/');
+            String seg = (slash >= 0) ? path.substring(slash + 1) : path;
+            seg = seg.trim();
+            if (seg.isEmpty()) return "";
+            String lower = seg.toLowerCase(java.util.Locale.ROOT);
+            if ("script.user.js".equals(lower) || "script.js".equals(lower)
+                    || "index.js".equals(lower) || "code.user.js".equals(lower)
+                    || "raw".equals(lower)) {
+                return "";
+            }
+            if (lower.endsWith(".user.js") || lower.endsWith(".js")) {
+                return safeFileName(seg);
+            }
+            return "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * Resolves a unique, collision-safe filename for a newly imported userscript.
+     *
+     * <p>Priority: non-generic {@code suggestedFileName} -> filename inferred from {@code url}
+     * -> slug derived from {@code @name} metadata -> content-hash fallback. If a file with the
+     * chosen name already exists on disk for a <em>different</em> script ({@code @name}/{@code @namespace}
+     * differ), appends a numeric suffix ({@code _2.user.js}, {@code _3.user.js}, ...) so importing
+     * another URL never silently overwrites an unrelated script.
+     */
+    public String resolveImportFileName(String url, String suggestedFileName, String content) {
+        return resolveImportFileName(url, suggestedFileName, content, mUserscriptsDir);
+    }
+
+    public static String resolveImportFileName(
+        String url,
+        String suggestedFileName,
+        String content,
+        File userscriptsDir
+    ) {
+        UserscriptMeta incomingMeta = UserscriptMeta.parse("script.user.js", content != null ? content : "");
+
+        String candidate = "";
+        if (suggestedFileName != null && !suggestedFileName.trim().isEmpty()) {
+            String trimmed = suggestedFileName.trim();
+            String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+            if (!"script.user.js".equals(lower) && !"script.js".equals(lower)) {
+                candidate = safeFileName(trimmed);
+            }
+        }
+        if (candidate.isEmpty()) {
+            candidate = inferFileNameFromUrl(url);
+        }
+        if (candidate.isEmpty() && incomingMeta != null && incomingMeta.name != null) {
+            String metaName = incomingMeta.name.trim();
+            if (!metaName.isEmpty() && !"script.user.js".equalsIgnoreCase(metaName)
+                    && !"Unnamed Script".equalsIgnoreCase(metaName)) {
+                String slug = metaName.replaceAll("[^a-zA-Z0-9._-]+", "_")
+                    .replaceAll("^_+|_+$", "");
+                if (slug.length() > 64) {
+                    slug = slug.substring(0, 64);
+                }
+                if (!slug.isEmpty() && !"script".equalsIgnoreCase(slug)) {
+                    candidate = safeFileName(slug);
+                }
+            }
+        }
+        if (candidate.isEmpty()) {
+            int hash = ((url != null ? url : "") + "\n" + (incomingMeta != null && incomingMeta.name != null ? incomingMeta.name : "")).hashCode();
+            candidate = "script_" + Integer.toHexString(hash & 0x7FFFFFFF) + ".user.js";
+        }
+
+        if (userscriptsDir == null || !userscriptsDir.exists()) {
+            return candidate;
+        }
+
+        String stem;
+        String ext;
+        if (candidate.toLowerCase(java.util.Locale.ROOT).endsWith(".user.js")) {
+            stem = candidate.substring(0, candidate.length() - 8);
+            ext = ".user.js";
+        } else if (candidate.toLowerCase(java.util.Locale.ROOT).endsWith(".js")) {
+            stem = candidate.substring(0, candidate.length() - 3);
+            ext = ".js";
+        } else {
+            stem = candidate;
+            ext = ".user.js";
+        }
+
+        String chosen = candidate;
+        for (int n = 2; n <= 999; n++) {
+            File existing = new File(userscriptsDir, chosen);
+            if (!existing.exists()) {
+                return chosen;
+            }
+            // Allow intentional overwrite/update only if it represents the same script identity
+            String existingContent = AcidIo.readFileUtf8OrEmpty(existing, MAX_SCRIPT_BYTES);
+            if (!existingContent.isEmpty() && incomingMeta != null && incomingMeta.hasMetadata) {
+                UserscriptMeta existingMeta = UserscriptMeta.parse(chosen, existingContent);
+                boolean sameName = existingMeta.name != null && incomingMeta.name != null
+                    && existingMeta.name.trim().equalsIgnoreCase(incomingMeta.name.trim());
+                boolean sameNs = (existingMeta.namespace == null || existingMeta.namespace.trim().isEmpty())
+                    || (incomingMeta.namespace == null || incomingMeta.namespace.trim().isEmpty())
+                    || existingMeta.namespace.trim().equalsIgnoreCase(incomingMeta.namespace.trim());
+                if (sameName && sameNs) {
+                    return chosen;
+                }
+            }
+            chosen = stem + "_" + n + ext;
+        }
+        return stem + "_" + System.currentTimeMillis() + ext;
     }
 }

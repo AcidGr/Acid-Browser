@@ -67,6 +67,7 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
     private final Paint mLabelBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mLabelTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF mBorderRect = new RectF();
+    private final RectF mLabelRect = new RectF();
 
     private final Paint mDimFilterPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mTipCardBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -325,16 +326,16 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
                 float textW = mLabelTextPaint.measureText(p.label);
                 float bx = Math.min(Math.max(dp(6), p.x - textW / 2f - dp(6)), w - textW - dp(16));
                 float by = Math.max(dp(24), p.y - dp(18));
-                RectF pill = new RectF(bx, by - dp(14), bx + textW + dp(12), by + dp(4));
+                mLabelRect.set(bx, by - dp(14), bx + textW + dp(12), by + dp(4));
                 mLabelBgPaint.setAlpha(alpha);
                 mLabelTextPaint.setAlpha(alpha);
-                canvas.drawRoundRect(pill, dp(4), dp(4), mLabelBgPaint);
+                canvas.drawRoundRect(mLabelRect, dp(4), dp(4), mLabelBgPaint);
                 canvas.drawText(p.label, bx + dp(6), by - dp(1), mLabelTextPaint);
             }
         }
 
         if (needsMoreFrames) {
-            postInvalidateOnAnimation();
+            postInvalidateDelayed(33L);
         }
     }
 }

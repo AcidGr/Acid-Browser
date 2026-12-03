@@ -176,43 +176,6 @@ public class AcidMarkdownView extends LinearLayout {
         container.addView(tv, lp);
     }
 
-    private static void addQuoteView(
-        Context ctx,
-        LinearLayout container,
-        String quoteText,
-        boolean darkTheme,
-        int mutedColor,
-        int inlineCodeBg,
-        int inlineCodeFg,
-        float d
-    ) {
-        LinearLayout box = new LinearLayout(ctx);
-        box.setOrientation(HORIZONTAL);
-        box.setPadding(Math.round(8 * d), Math.round(4 * d), Math.round(8 * d), Math.round(4 * d));
-
-        GradientDrawable bar = new GradientDrawable();
-        bar.setColor(AcidTheme.accent(darkTheme));
-        bar.setCornerRadius(2 * d);
-
-        TextView leftLine = new TextView(ctx);
-        leftLine.setBackground(bar);
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(Math.round(3 * d), ViewGroup.LayoutParams.MATCH_PARENT);
-        barLp.rightMargin = Math.round(8 * d);
-        box.addView(leftLine, barLp);
-
-        TextView tv = new TextView(ctx);
-        tv.setTextColor(mutedColor);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, AcidTheme.SP_BODY);
-        tv.setText(parseInlineMarkdown(quoteText, inlineCodeBg, inlineCodeFg));
-        box.addView(tv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        lp.bottomMargin = Math.round(6 * d);
-        container.addView(box, lp);
-    }
-
     private static void addCodeBlockView(
         Context ctx,
         LinearLayout container,
@@ -490,10 +453,6 @@ public class AcidMarkdownView extends LinearLayout {
         cardLp.topMargin = Math.round(4 * d);
         cardLp.bottomMargin = Math.round(8 * d);
         container.addView(card, cardLp);
-    }
-
-    static CharSequence formatRichLines(String text, int inlineCodeBg, int inlineCodeFg) {
-        return formatRichLines(text, inlineCodeBg, inlineCodeFg, 0x88888888, 0xFF4A90E2, 1.0f);
     }
 
     static CharSequence formatRichLines(

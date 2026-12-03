@@ -71,10 +71,15 @@ public final class FaviconManager {
         return sInstance;
     }
 
-    private final Context mContext;
+    private static final int MAX_NEGATIVE_CACHE_ENTRIES = 1024;
+    private static final long MAX_DISK_CACHE_BYTES = 20L * 1024L * 1024L;
+    private static final long VISITED_DISK_DEDUP_MS = 5L * 60L * 1000L;
+
     private final File mCacheDir;
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService mExecutor = Executors.newFixedThreadPool(4);
+    private final java.util.concurrent.atomic.AtomicInteger mDiskWriteCount = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final ConcurrentHashMap<String, Long> mVisitedDiskWriteAtMs = new ConcurrentHashMap<String, Long>();
 
     // Fast in-memory Bitmap cache (indexed by lowercase host, sized in KB)
     private final LruCache<String, Bitmap> mMemCache = new LruCache<String, Bitmap>(MEM_CACHE_MAX_KB) {
@@ -98,15 +103,27 @@ public final class FaviconManager {
     private final Map<String, List<FaviconCallback>> mInFlightCallbacks = new HashMap<String, List<FaviconCallback>>();
 
     private FaviconManager(Context context) {
-        mContext = context;
         mCacheDir = new File(context.getCacheDir(), "favicons");
         if (!mCacheDir.exists()) {
             mCacheDir.mkdirs();
         }
     }
 
-    public File getCacheDir() {
-        return mCacheDir;
+    private void recordNegativeLookup(String host) {
+        if (host == null || host.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        if (mNegativeCache.size() >= MAX_NEGATIVE_CACHE_ENTRIES) {
+            for (Map.Entry<String, Long> e : mNegativeCache.entrySet()) {
+                Long ts = e.getValue();
+                if (ts == null || (now - ts.longValue()) >= NEGATIVE_CACHE_TTL_MS) {
+                    mNegativeCache.remove(e.getKey());
+                }
+            }
+            if (mNegativeCache.size() >= MAX_NEGATIVE_CACHE_ENTRIES) {
+                mNegativeCache.clear();
+            }
+        }
+        mNegativeCache.put(host, Long.valueOf(now));
     }
 
     /**
@@ -118,6 +135,7 @@ public final class FaviconManager {
             mMemCache.evictAll();
         }
         mNegativeCache.clear();
+        mVisitedDiskWriteAtMs.clear();
         if (mCacheDir != null && mCacheDir.isDirectory()) {
             File[] files = mCacheDir.listFiles();
             if (files != null) {
@@ -364,7 +382,7 @@ public final class FaviconManager {
                                 }
                             }
                         } else {
-                            mNegativeCache.put(host, Long.valueOf(System.currentTimeMillis()));
+                            recordNegativeLookup(host);
                         }
                     }
                 }
@@ -420,6 +438,16 @@ public final class FaviconManager {
         }
         mNegativeCache.remove(host);
 
+        long now = System.currentTimeMillis();
+        Long lastPersist = mVisitedDiskWriteAtMs.get(host);
+        if (lastPersist != null && (now - lastPersist.longValue()) < VISITED_DISK_DEDUP_MS) {
+            return;
+        }
+        if (mVisitedDiskWriteAtMs.size() >= MAX_NEGATIVE_CACHE_ENTRIES) {
+            mVisitedDiskWriteAtMs.clear();
+        }
+        mVisitedDiskWriteAtMs.put(host, Long.valueOf(now));
+
         mExecutor.execute(new Runnable() {
             @Override
             public void run() {
@@ -442,7 +470,43 @@ public final class FaviconManager {
     public boolean saveToDisk(String host, byte[] bytes) {
         File file = getCacheFileForHost(host);
         if (file == null || bytes == null || bytes.length == 0) return false;
-        return AcidIo.writeBytesSafe(file, bytes);
+        boolean ok = AcidIo.writeBytesSafe(file, bytes);
+        if (ok && (mDiskWriteCount.incrementAndGet() % 32) == 0) {
+            trimDiskCacheIfNeeded();
+        }
+        return ok;
+    }
+
+    private void trimDiskCacheIfNeeded() {
+        try {
+            File[] files = mCacheDir.listFiles();
+            if (files == null || files.length == 0) return;
+            long total = 0L;
+            for (File f : files) {
+                if (f != null && f.isFile()) {
+                    total += f.length();
+                }
+            }
+            if (total <= MAX_DISK_CACHE_BYTES) return;
+            java.util.Arrays.sort(files, new java.util.Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    long la = a != null ? a.lastModified() : 0L;
+                    long lb = b != null ? b.lastModified() : 0L;
+                    return Long.compare(la, lb);
+                }
+            });
+            long target = (MAX_DISK_CACHE_BYTES * 3L) / 4L;
+            for (File f : files) {
+                if (total <= target) break;
+                if (f != null && f.isFile()) {
+                    long len = f.length();
+                    if (f.delete()) {
+                        total -= len;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
     }
 
     // =========================================================================
@@ -643,7 +707,7 @@ public final class FaviconManager {
                     return buildFaviconResponse(downloaded);
                 }
 
-                mNegativeCache.put(host, Long.valueOf(System.currentTimeMillis()));
+                recordNegativeLookup(host);
             } else if (downloaded != null && isValidFaviconBytes(downloaded)) {
                 return buildFaviconResponse(downloaded);
             }
@@ -675,16 +739,11 @@ public final class FaviconManager {
     }
 
     private static byte[] readFileBytes(File f) {
-        if (f == null || !f.exists()) return null;
+        if (f == null || !f.exists() || f.length() > MAX_FAVICON_BYTES) return null;
         FileInputStream fis = null;
         try {
             fis = new FileInputStream(f);
-            int initCap = (int) Math.min(Math.max(f.length(), 256L), 512L * 1024L);
-            ByteArrayOutputStream bos = new ByteArrayOutputStream(initCap);
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = fis.read(buf)) != -1) bos.write(buf, 0, n);
-            return bos.toByteArray();
+            return AcidIo.readBytesCapped(fis, MAX_FAVICON_BYTES);
         } catch (Exception e) {
             return null;
         } finally {

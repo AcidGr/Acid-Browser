@@ -73,6 +73,21 @@ public final class HttpProbe {
      * pause/cancel immediately aborts in-flight probe sockets.
      */
     public static ProbeResult probe(String initialUrl, Map<String, String> headers, final DownloadTask task) throws IOException {
+        ProbeResult first = probeOnce(initialUrl, headers, task, true);
+        if (first.responseCode == 416) {
+            // RFC 7233 §4.4: 0-byte resources or servers rejecting bytes=0-0 return 416.
+            // Retry once without Range header and treat the resource as non-range.
+            return probeOnce(initialUrl, headers, task, false);
+        }
+        return first;
+    }
+
+    private static ProbeResult probeOnce(
+        String initialUrl,
+        Map<String, String> headers,
+        final DownloadTask task,
+        final boolean sendRangeHeader
+    ) throws IOException {
         HttpURLConnection conn = AcidHttp.openConnectionWithRedirects(
             initialUrl,
             "GET",
@@ -91,8 +106,10 @@ public final class HttpProbe {
                         }
                         task.registerConnection(c);
                     }
-                    // Probe with Range: bytes=0-0 to test both total length and HTTP 206 support in one shot
-                    c.setRequestProperty("Range", "bytes=0-0");
+                    if (sendRangeHeader) {
+                        // Probe with Range: bytes=0-0 to test both total length and HTTP 206 support in one shot
+                        c.setRequestProperty("Range", "bytes=0-0");
+                    }
                 }
 
                 @Override

@@ -40,15 +40,8 @@ public class BrowserDataStore {
     private static final String PREF_SETTINGS_PENDING_SYNC = "settings_pending_json_sync";
     private static final String LEGACY_PREF_ACTIVITY = "acid_browser_prefs";
 
-    public static final int SEARCH_GOOGLE = 0;
-    public static final int SEARCH_BAIDU = 1;
     public static final int SEARCH_BING = 2;
-    public static final int SEARCH_DUCKDUCKGO = 3;
     public static final int SEARCH_CUSTOM = 4;
-
-    public static final String[] SEARCH_ENGINE_NAMES = new String[] {
-        "Google", "百度 (Baidu)", "必应 (Bing)", "DuckDuckGo", "自定义"
-    };
 
     public static final String[] SEARCH_ENGINE_URLS = new String[] {
         "https://www.google.com/search?q=%s",
@@ -61,10 +54,6 @@ public class BrowserDataStore {
     public static final int HOME_ACID = 0;
     public static final int HOME_BLANK = 1;
     public static final int HOME_CUSTOM = 2;
-
-    public static final String[] HOME_TYPE_NAMES = new String[] {
-        "Acid 默认首页", "空白页 (about:blank)", "自定义网址"
-    };
 
     public static class EntryItem {
         public final String title;
@@ -125,7 +114,6 @@ public class BrowserDataStore {
     private OnSettingsChangedListener mSettingsChangedListener = null;
     private CallbackDispatcher mDispatcher = null;
     private FileObserver mFileObserver = null;
-    private volatile long mLastSelfSaveTime = 0;
     private volatile String mLastSyncedSettingsJson = null;
     private final AtomicLong mSettingsRevision = new AtomicLong(0);
     private final Object mSettingsFileLock = new Object();
@@ -509,7 +497,6 @@ public class BrowserDataStore {
                 return;
             }
             try {
-                mLastSelfSaveTime = System.currentTimeMillis();
                 final JSONObject o;
                 synchronized (mSettingsStateLock) {
                     o = exportToJson();
@@ -590,8 +577,7 @@ public class BrowserDataStore {
                     mSettingsRevision.incrementAndGet();
                 }
                 if (mSettingsJsonFile != null) {
-                    mLastSelfSaveTime = System.currentTimeMillis();
-                    final JSONObject o;
+                        final JSONObject o;
                     synchronized (mSettingsStateLock) {
                         o = exportToJson();
                     }
@@ -944,28 +930,12 @@ public class BrowserDataStore {
     // Bookmarks Repository Facade
     // =========================================================================
 
-    public BookmarkRepository getBookmarkRepository() {
-        return mBookmarkRepo;
-    }
-
     public List<EntryItem> loadBookmarks() {
         return mBookmarkRepo.loadBookmarks();
     }
 
     public void saveBookmarks(List<EntryItem> list) {
         mBookmarkRepo.saveBookmarks(list);
-    }
-
-    public void saveBookmarks(List<EntryItem> list, boolean syncFile) {
-        mBookmarkRepo.saveBookmarks(list, syncFile);
-    }
-
-    public boolean saveBookmarksToJsonFile() {
-        return mBookmarkRepo.saveBookmarksToJsonFile();
-    }
-
-    public boolean saveBookmarksToJsonFile(JSONArray cachedArr) {
-        return mBookmarkRepo.saveBookmarksToJsonFile(cachedArr);
     }
 
     public boolean reloadBookmarksFromJsonFile() {
@@ -998,10 +968,6 @@ public class BrowserDataStore {
         return mBookmarkRepo.moveBookmarksToFolder(indices, targetFolder);
     }
 
-    public boolean updateBookmark(int index, String title, String url) {
-        return mBookmarkRepo.updateBookmark(index, title, url);
-    }
-
     public boolean updateBookmark(int index, String title, String url, String folder) {
         return mBookmarkRepo.updateBookmark(index, title, url, folder);
     }
@@ -1030,10 +996,6 @@ public class BrowserDataStore {
     // History Repository Facade
     // =========================================================================
 
-    public HistoryRepository getHistoryRepository() {
-        return mHistoryRepo;
-    }
-
     public List<EntryItem> loadHistory() {
         return mHistoryRepo.loadHistory();
     }
@@ -1049,18 +1011,6 @@ public class BrowserDataStore {
 
     public int removeHistoryItems(Set<String> urls) {
         return mHistoryRepo.removeHistoryByUrls(urls);
-    }
-
-    public boolean saveHistoryToJsonFile() {
-        return mHistoryRepo.saveHistoryToJsonFile();
-    }
-
-    public boolean saveHistoryToJsonFile(JSONArray cachedArr) {
-        return mHistoryRepo.saveHistoryToJsonFile(cachedArr);
-    }
-
-    public boolean reloadHistoryFromJsonFile() {
-        return mHistoryRepo.reloadHistoryFromJsonFile();
     }
 
     public boolean reloadHistoryFromJsonFile(boolean forceOverwritePending) {

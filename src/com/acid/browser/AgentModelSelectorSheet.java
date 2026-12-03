@@ -177,12 +177,24 @@ public class AgentModelSelectorSheet extends AcidBottomSheetView {
             etSearch.setText(mFilterQuery);
             pinned.addView(AcidWidgets.searchBox(ctx, mIsDarkMode, etSearch, "搜索模型"));
 
+            final Runnable[] pendingFilter = new Runnable[1];
             etSearch.addTextChangedListener(new TextWatcher() {
                 @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
                 @Override
                 public void onTextChanged(CharSequence s, int start, int before, int count) {
                     mFilterQuery = s != null ? s.toString() : "";
-                    populateGroups(groupsContainer, providers, activeProvider, activeModel);
+                    if (pendingFilter[0] != null) {
+                        etSearch.removeCallbacks(pendingFilter[0]);
+                    }
+                    pendingFilter[0] = new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isAttachedToWindow()) {
+                                populateGroups(groupsContainer, providers, activeProvider, activeModel);
+                            }
+                        }
+                    };
+                    etSearch.postDelayed(pendingFilter[0], 120L);
                 }
                 @Override public void afterTextChanged(Editable s) {}
             });

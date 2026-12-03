@@ -228,6 +228,16 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testTabBackNavigationPolicy(); }
         });
 
+        // 35. Audit Batch-1 P0 Bug & ANR/OOM Regressions
+        run("35. Audit Batch-1 P0 Fixes: SingleFlight Gen, MCP Socket, Non-SSE JSON, 206/416/LastModified/Checkpoint, Bookmark Lock, Userscript Import/Quota, Skill ANR & Tall Image Sample", new TestCase() {
+            @Override public void execute() throws Exception { testAuditBatch1P0Fixes(); }
+        });
+
+        // 36. Audit Batch-3 Performance & Dead-Code Cleanup Regressions
+        run("36. Audit Batch-3 Perf & Cleanup: Streaming Read/Edit Cap, AdBlock Batched CSS Cache, History Cache Coherence, AcidLocale ASCII Fast-Path & AcidAsync Error Guard", new TestCase() {
+            @Override public void execute() throws Exception { testAuditBatch3PerfAndCleanup(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -6050,5 +6060,533 @@ public final class TestRunner {
             TabBackNavigationPolicy.resolve(true, canBackOnHomePlusPageA, 2, false, true),
             "Non-last agent-driven tab with [home, Page A] switches away without reverting to home"
         );
+    }
+
+    // =========================================================================
+    // 35. Audit Batch-1 P0 Bug & ANR/OOM Regressions
+    // =========================================================================
+
+    static void testAuditBatch1P0Fixes() throws Exception {
+        // 1. RendererSingleFlightGate: recovery probe increments generation so stale Ticket cannot corrupt fresh request
+        RendererSingleFlightGate gate = new RendererSingleFlightGate(500L);
+        RendererSingleFlightGate.Ticket staleTicket = gate.tryBegin(7);
+        assertTrue(staleTicket != null, "Initial ticket acquired");
+        gate.onTimedOut(staleTicket, 1000L);
+        assertTrue(gate.isTabCongested(7), "Tab marked congested after timeout");
+        RendererSingleFlightGate.ProbeTicket probe = gate.tryBeginRecoveryProbe(7, 1600L);
+        assertTrue(probe != null, "Recovery probe begins after cooldown");
+        gate.onRecoveryProbeFinished(probe, true);
+        assertTrue(!gate.isTabCongested(7), "Recovery probe clears congestion");
+        RendererSingleFlightGate.Ticket freshTicket = gate.tryBegin(7);
+        assertTrue(freshTicket != null, "Fresh ticket acquired after recovery");
+        assertTrue(freshTicket.generation > staleTicket.generation,
+            "Recovery probe increments generation so stale tickets are invalidated");
+        gate.onTimedOut(freshTicket, 2000L);
+        assertTrue(gate.isTabCongested(7), "Fresh ticket timeout marks tab congested");
+        gate.onCompleted(staleTicket);
+        assertTrue(gate.isTabCongested(7),
+            "Late completion of stale ticket must not clear fresh ticket's congestion/inFlightCount");
+        gate.onCompleted(freshTicket);
+        assertTrue(!gate.isTabCongested(7), "Fresh ticket completion clears congestion cleanly");
+
+        // 2. HttpControlServer: rapid start/stop race must not leak ServerSocket on port
+        int mcpPort;
+        ServerSocket probeSock = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        try {
+            mcpPort = probeSock.getLocalPort();
+        } finally {
+            probeSock.close();
+        }
+        HttpControlServer raceServer = new HttpControlServer(null, null, mcpPort);
+        for (int round = 0; round < 5; round++) {
+            final CountDownLatch cbLatch = new CountDownLatch(1);
+            raceServer.start(new HttpControlServer.StartCallback() {
+                @Override
+                public void onStartResult(boolean success, String errorMessage) {
+                    cbLatch.countDown();
+                }
+            });
+            raceServer.stop();
+            cbLatch.await(1500, TimeUnit.MILLISECONDS);
+        }
+        // Verify port is immediately re-bindable (zero leaked ServerSocket)
+        ServerSocket verifyFree = new ServerSocket();
+        try {
+            verifyFree.setReuseAddress(true);
+            verifyFree.bind(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), mcpPort));
+        } finally {
+            verifyFree.close();
+        }
+
+        // 3. AcidAgentLoop: non-streaming JSON 200 parsing & parallel tool_calls without index
+        AcidAgentLoop.ThinkStreamParser nonSseParser = new AcidAgentLoop.ThinkStreamParser();
+        java.util.Map<Integer, AcidAgentLoop.StreamingToolCall> tcMap =
+            new java.util.TreeMap<Integer, AcidAgentLoop.StreamingToolCall>();
+        JSONObject nonSseBody = new JSONObject(
+            "{\"choices\":[{\"message\":{"
+                + "\"role\":\"assistant\","
+                + "\"reasoning_content\":\"plan step\","
+                + "\"content\":\"<think>inner</think>Final answer\","
+                + "\"tool_calls\":["
+                + "{\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"a\\\":1}\"}},"
+                + "{\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"b\\\":2}\"}}"
+                + "]}}]}"
+        );
+        boolean extracted = AcidAgentLoop.applyNonStreamingJsonResponse(nonSseBody, nonSseParser, tcMap);
+        nonSseParser.finish();
+        assertTrue(extracted, "Non-streaming JSON 200 extracts response");
+        assertTrue(nonSseParser.reasoningSb.toString().contains("plan step")
+                && nonSseParser.reasoningSb.toString().contains("inner"),
+            "Non-streaming JSON extracts reasoning_content and inline <think>");
+        assertEquals("Final answer", nonSseParser.contentSb.toString(), "Non-streaming JSON extracts content");
+        assertEquals(Integer.valueOf(2), Integer.valueOf(tcMap.size()),
+            "Parallel tool_calls without index do not overwrite slot 0");
+        assertEquals("call_a", tcMap.get(0).id, "First parallel tool call preserved");
+        assertEquals("call_b", tcMap.get(1).id, "Second parallel tool call preserved");
+        assertEquals("{\"b\":2}", tcMap.get(1).arguments.toString(), "Second tool arguments intact");
+        boolean inlineErrThrown = false;
+        try {
+            AcidAgentLoop.applyNonStreamingJsonResponse(
+                new JSONObject("{\"error\":{\"message\":\"rate limited\",\"code\":\"429\"}}"),
+                new AcidAgentLoop.ThinkStreamParser(),
+                null
+            );
+        } catch (IOException expected) {
+            inlineErrThrown = expected.getMessage() != null && expected.getMessage().contains("rate limited");
+        }
+        assertTrue(inlineErrThrown, "Non-streaming JSON inline error throws IOException");
+
+        // 4. DownloadWorker.parseContentRangeStart + DownloadTask.loadCheckpoint invariants
+        assertEquals(Long.valueOf(0L), Long.valueOf(DownloadWorker.parseContentRangeStart("bytes 0-99/100")),
+            "Parses standard Content-Range start 0");
+        assertEquals(Long.valueOf(4096L), Long.valueOf(DownloadWorker.parseContentRangeStart("BYTES 4096-8191/*")),
+            "Parses case-insensitive Content-Range with unknown total");
+        assertEquals(Long.valueOf(-1L), Long.valueOf(DownloadWorker.parseContentRangeStart("bytes */100")),
+            "Rejects unsatisfied Content-Range");
+        assertEquals(Long.valueOf(-1L), Long.valueOf(DownloadWorker.parseContentRangeStart("items 0-10/20")),
+            "Rejects non-bytes Content-Range unit");
+
+        File cpTestDir = new File("build/test_b1_cp_invariants");
+        SkillStorageVault.deleteRecursiveSafe(cpTestDir);
+        cpTestDir.mkdirs();
+        try {
+            DownloadTask badTask = new DownloadTask(
+                7701L, "https://example.com/a.bin", "a.bin", "application/octet-stream", cpTestDir, null);
+            AcidIo.writeFileUtf8Safe(badTask.destinationFile, "12345"); // 5 bytes only
+            // Checkpoint claims 50 bytes downloaded on a 5-byte truncated file -> must reject!
+            AcidIo.writeFileUtf8Safe(badTask.checkpointFile,
+                "{\"url\":\"https://example.com/a.bin\",\"contentLength\":100,\"supportsRange\":true,"
+                + "\"chunks\":[{\"index\":0,\"start\":0,\"end\":99,\"downloaded\":50,\"completed\":false}]}");
+            assertTrue(!badTask.loadCheckpoint(),
+                "loadCheckpoint rejects checkpoint claiming more downloaded bytes than physical file length");
+
+            // Negative startByte -> must reject!
+            AcidIo.writeFileUtf8Safe(badTask.checkpointFile,
+                "{\"url\":\"https://example.com/a.bin\",\"contentLength\":100,\"supportsRange\":true,"
+                + "\"chunks\":[{\"index\":0,\"start\":-5,\"end\":10,\"downloaded\":0,\"completed\":false}]}");
+            assertTrue(!badTask.loadCheckpoint(),
+                "loadCheckpoint rejects negative chunk startByte");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(cpTestDir);
+        }
+
+        // 5. HttpProbe 416 fallback (0-byte file succeeds via AcidDownloader) + 206 Content-Range mismatch guard + Last-Modified invalidation
+        final File dlTestDir = new File("build/test_b1_dl_http");
+        SkillStorageVault.deleteRecursiveSafe(dlTestDir);
+        dlTestDir.mkdirs();
+        final ServerSocket dlServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+        final int dlPort = dlServer.getLocalPort();
+        Thread dlServerThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!dlServer.isClosed()) {
+                    try {
+                        Socket s = dlServer.accept();
+                        try {
+                            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
+                            String reqLine = r.readLine();
+                            boolean hasRange = false;
+                            String line;
+                            while ((line = r.readLine()) != null && !line.isEmpty()) {
+                                if (line.toLowerCase(java.util.Locale.ROOT).startsWith("range:")) {
+                                    hasRange = true;
+                                }
+                            }
+                            OutputStream out = s.getOutputStream();
+                            if (reqLine != null && reqLine.contains("/empty.bin")) {
+                                if (hasRange) {
+                                    out.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        .getBytes(StandardCharsets.US_ASCII));
+                                } else {
+                                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        .getBytes(StandardCharsets.US_ASCII));
+                                }
+                            } else if (reqLine != null && reqLine.contains("/bad206.bin")) {
+                                // Probe returns 206 bytes 0-0/20, but chunk at offset 10 gets mismatched bytes 0-9/20
+                                if (hasRange) {
+                                    out.write(("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/20\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+                                        + "0123456789").getBytes(StandardCharsets.US_ASCII));
+                                } else {
+                                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n01234567890123456789"
+                                        .getBytes(StandardCharsets.US_ASCII));
+                                }
+                            } else if (reqLine != null && reqLine.contains("/lastmod.bin")) {
+                                byte[] fresh = "NEW-CONTENT-10BYTES!".getBytes(StandardCharsets.US_ASCII); // 20 bytes
+                                if (hasRange) {
+                                    out.write(("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-19/20\r\nLast-Modified: Wed, 03 Dec 2026 08:00:00 GMT\r\nContent-Length: "
+                                        + fresh.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                                    out.write(fresh);
+                                } else {
+                                    out.write(("HTTP/1.1 200 OK\r\nLast-Modified: Wed, 03 Dec 2026 08:00:00 GMT\r\nContent-Length: "
+                                        + fresh.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                                    out.write(fresh);
+                                }
+                            }
+                            out.flush();
+                        } finally {
+                            s.close();
+                        }
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            }
+        });
+        dlServerThread.setDaemon(true);
+        dlServerThread.start();
+        try {
+            // 5a. 0-byte file: Range: bytes=0-0 gets 416 -> HttpProbe falls back to non-Range GET -> 200 OK, len=0
+            HttpProbe.ProbeResult zeroProbe = HttpProbe.probe("http://127.0.0.1:" + dlPort + "/empty.bin", null);
+            assertEquals(Integer.valueOf(200), Integer.valueOf(zeroProbe.responseCode),
+                "HttpProbe falls back from 416 to 200 OK");
+            assertEquals(Long.valueOf(0L), Long.valueOf(zeroProbe.contentLength), "0-byte file contentLength preserved");
+            assertTrue(!zeroProbe.supportsRange, "416 fallback marks supportsRange=false");
+
+            AcidDownloader dl = new AcidDownloader();
+            final CountDownLatch emptyLatch = new CountDownLatch(1);
+            final String[] emptyErr = new String[1];
+            AcidDownloader.DownloaderListener emptyListener = new AcidDownloader.DownloaderListener() {
+                @Override public void onTaskStarted(DownloadTask t) {}
+                @Override public void onTaskProgress(DownloadTask t) {}
+                @Override public void onTaskPaused(DownloadTask t) {}
+                @Override public void onTaskCompleted(DownloadTask t) { emptyLatch.countDown(); }
+                @Override public void onTaskFailed(DownloadTask t, String e) { emptyErr[0] = e; emptyLatch.countDown(); }
+            };
+            dl.addListener(emptyListener);
+            DownloadTask emptyTask = new DownloadTask(
+                7702L, "http://127.0.0.1:" + dlPort + "/empty.bin", "empty.bin", "application/octet-stream", dlTestDir, null);
+            dl.startTaskAsync(emptyTask);
+            assertTrue(emptyLatch.await(5, TimeUnit.SECONDS), "0-byte download finishes");
+            assertTrue(emptyErr[0] == null, "0-byte download succeeds without 416 error: " + emptyErr[0]);
+            assertTrue(emptyTask.destinationFile.exists() && emptyTask.destinationFile.length() == 0L,
+                "0-byte file created cleanly");
+            dl.removeListener(emptyListener);
+
+            // 5b. DownloadWorker rejects HTTP 206 with mismatched Content-Range start
+            DownloadTask bad206Task = new DownloadTask(
+                7703L, "http://127.0.0.1:" + dlPort + "/bad206.bin", "bad206.bin", "application/octet-stream", dlTestDir, null);
+            bad206Task.supportsRange = true;
+            bad206Task.contentLength = 20L;
+            DownloadChunk offsetChunk = new DownloadChunk(1, 10L, 19L);
+            final String[] bad206Err = new String[1];
+            DownloadWorker worker = new DownloadWorker(bad206Task, offsetChunk, new DownloadWorker.WorkerListener() {
+                @Override public void onChunkProgress(DownloadTask t, DownloadChunk c, int bytesRead) {}
+                @Override public void onChunkCompleted(DownloadTask t, DownloadChunk c) {}
+                @Override public void onChunkFailed(DownloadTask t, DownloadChunk c, Exception e) {
+                    bad206Err[0] = e != null ? e.getMessage() : "err";
+                }
+            }, bad206Task.getGeneration());
+            worker.run();
+            assertTrue(bad206Err[0] != null && bad206Err[0].contains("Content-Range"),
+                "DownloadWorker rejects mismatched 206 Content-Range start: " + bad206Err[0]);
+
+            // 5c. AcidDownloader invalidates resume checkpoint when Last-Modified changes (same size, no ETag)
+            final CountDownLatch lmLatch = new CountDownLatch(1);
+            final String[] lmErr = new String[1];
+            AcidDownloader.DownloaderListener lmListener = new AcidDownloader.DownloaderListener() {
+                @Override public void onTaskStarted(DownloadTask t) {}
+                @Override public void onTaskProgress(DownloadTask t) {}
+                @Override public void onTaskPaused(DownloadTask t) {}
+                @Override public void onTaskCompleted(DownloadTask t) { lmLatch.countDown(); }
+                @Override public void onTaskFailed(DownloadTask t, String e) { lmErr[0] = e; lmLatch.countDown(); }
+            };
+            dl.addListener(lmListener);
+            DownloadTask lmTask = new DownloadTask(
+                7704L, "http://127.0.0.1:" + dlPort + "/lastmod.bin", "lastmod.bin", "application/octet-stream", dlTestDir, null);
+            AcidIo.writeFileUtf8Safe(lmTask.destinationFile, "OLD-STALE-0123456789");
+            lmTask.contentLength = 20L;
+            lmTask.supportsRange = true;
+            lmTask.lastModified = "Tue, 02 Dec 2026 00:00:00 GMT";
+            DownloadChunk lmChunk = new DownloadChunk(0, 0L, 19L);
+            lmChunk.downloadedBytes = 10L;
+            lmTask.chunks.add(lmChunk);
+            lmTask.downloadedBytes = 10L;
+            assertTrue(lmTask.saveCheckpoint(), "Seeded Last-Modified checkpoint");
+            dl.startTaskAsync(lmTask);
+            assertTrue(lmLatch.await(5, TimeUnit.SECONDS), "Last-Modified invalidated download finishes");
+            assertTrue(lmErr[0] == null, "Last-Modified fresh restart succeeds: " + lmErr[0]);
+            assertEquals("NEW-CONTENT-10BYTES!", AcidIo.readFileUtf8OrEmpty(lmTask.destinationFile, 1024),
+                "Stale bytes fully replaced when Last-Modified changed");
+            dl.removeListener(lmListener);
+        } finally {
+            try { dlServer.close(); } catch (Exception ignored) {}
+            SkillStorageVault.deleteRecursiveSafe(dlTestDir);
+        }
+
+        // 6. BookmarkRepository: concurrent first-run addBookmark + syncJsonFile has zero AB-BA deadlock
+        File bmLockDir = new File("build/test_b1_bm_lock");
+        SkillStorageVault.deleteRecursiveSafe(bmLockDir);
+        bmLockDir.mkdirs();
+        try {
+            final InMemoryPrefs bmPrefs = new InMemoryPrefs();
+            final BookmarkRepository repo = new BookmarkRepository(null, bmPrefs, new File(bmLockDir, "bookmarks.json"));
+            final CountDownLatch startGate = new CountDownLatch(1);
+            final CountDownLatch doneGate = new CountDownLatch(2);
+            final Throwable[] errBox = new Throwable[1];
+            Thread t1 = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        startGate.await();
+                        for (int i = 0; i < 40; i++) {
+                            repo.addBookmark("Site " + i, "https://site" + i + ".example");
+                        }
+                    } catch (Throwable t) { errBox[0] = t; }
+                    finally { doneGate.countDown(); }
+                }
+            });
+            Thread t2 = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        startGate.await();
+                        for (int i = 0; i < 40; i++) {
+                            repo.syncJsonFile();
+                        }
+                    } catch (Throwable t) { errBox[0] = t; }
+                    finally { doneGate.countDown(); }
+                }
+            });
+            t1.start();
+            t2.start();
+            startGate.countDown();
+            assertTrue(doneGate.await(5, TimeUnit.SECONDS), "BookmarkRepository concurrent add + sync completes without deadlock");
+            assertTrue(errBox[0] == null, "No error during concurrent bookmark add + sync: " + errBox[0]);
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(bmLockDir);
+        }
+
+        // 7. UserscriptManager.resolveImportFileName: URL/meta derivation & collision-safe naming
+        File usDir = new File("build/test_b1_us_import");
+        SkillStorageVault.deleteRecursiveSafe(usDir);
+        usDir.mkdirs();
+        try {
+            String s1 = "// ==UserScript==\n// @name Script Alpha\n// @match https://a.test/*\n// ==/UserScript==\nconsole.log(1);";
+            String s2 = "// ==UserScript==\n// @name Script Beta\n// @match https://b.test/*\n// ==/UserScript==\nconsole.log(2);";
+            String f1 = UserscriptManager.resolveImportFileName("https://cdn.example/raw/script.user.js", "script.user.js", s1, usDir);
+            assertEquals("Script_Alpha.user.js", f1, "Generic script.user.js falls back to @name slug");
+            AcidIo.writeFileUtf8Safe(new File(usDir, f1), s1);
+            String f2 = UserscriptManager.resolveImportFileName("https://cdn.example/raw/script.user.js", "script.user.js", s2, usDir);
+            assertEquals("Script_Beta.user.js", f2, "Second URL script gets distinct filename");
+            // Same URL filename for a different script -> appends _2 instead of overwriting!
+            AcidIo.writeFileUtf8Safe(new File(usDir, "helper.user.js"), s1);
+            String f3 = UserscriptManager.resolveImportFileName("https://other.example/helper.user.js", "", s2, usDir);
+            assertEquals("helper_2.user.js", f3, "Different script with colliding URL name disambiguated to _2");
+            // Same @name script -> intentionally reuses existing filename for update
+            String f4 = UserscriptManager.resolveImportFileName("https://other.example/helper.user.js", "", s1, usDir);
+            assertEquals("helper.user.js", f4, "Same @name script reuses filename for clean update");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(usDir);
+        }
+
+        // 8. UserscriptStorage: quota rollback & read-only guard on oversized/corrupt disk file
+        File stDir = new File("build/test_b1_us_storage");
+        SkillStorageVault.deleteRecursiveSafe(stDir);
+        stDir.mkdirs();
+        try {
+            UserscriptStorage st = new UserscriptStorage(stDir);
+            st.setValue("a.user.js", "ok", "hello", false);
+            assertEquals("hello", st.getValue("a.user.js", "ok", null), "Normal value stored");
+            // Build >8 MB string to exceed MAX_PERSIST_BYTES -> must reject and roll back!
+            char[] huge = new char[UserscriptStorage.MAX_PERSIST_BYTES + 1024];
+            Arrays.fill(huge, 'x');
+            st.setValue("a.user.js", "huge", new String(huge), false);
+            assertEquals(null, st.getValue("a.user.js", "huge", null), "Oversized value rejected and rolled back");
+            assertEquals("hello", st.getValue("a.user.js", "ok", null), "Existing data preserved after quota rejection");
+
+            // Corrupt storage file on disk -> reload enters read-only guard and never overwrites disk
+            File storageFile = new File(stDir, "userscript_storage.json");
+            AcidIo.writeFileUtf8Safe(storageFile, "{corrupted-json-payload");
+            UserscriptStorage guarded = new UserscriptStorage(stDir);
+            assertTrue(guarded.isLoadFailedReadOnly(), "Corrupt storage enters read-only guard");
+            guarded.setValue("b.user.js", "k", "v", false);
+            assertEquals("{corrupted-json-payload", AcidIo.readFileUtf8OrEmpty(storageFile, 1024),
+                "Read-only guard prevents silently wiping unreadable storage file on disk");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(stDir);
+        }
+
+        // 9. SkillManager: importSkillFromUrl & importFromZipBytes must NOT hold SkillManager lock across network/unzip I/O
+        assertTrue(
+            !java.lang.reflect.Modifier.isSynchronized(
+                SkillManager.class.getMethod("importSkillFromUrl", String.class).getModifiers()
+            ),
+            "SkillManager.importSkillFromUrl must not be method-synchronized"
+        );
+        assertTrue(
+            !java.lang.reflect.Modifier.isSynchronized(
+                SkillManager.class.getMethod("importFromZipBytes", byte[].class, String.class).getModifiers()
+            ),
+            "SkillManager.importFromZipBytes must not be method-synchronized"
+        );
+        File skDir = new File("build/test_b1_skill_lock");
+        SkillStorageVault.deleteRecursiveSafe(skDir);
+        skDir.mkdirs();
+        try {
+            final SkillManager sm = new SkillManager(null, skDir);
+            final CountDownLatch lockHeld = new CountDownLatch(1);
+            final CountDownLatch releaseLock = new CountDownLatch(1);
+            Thread holder = new Thread(new Runnable() {
+                @Override public void run() {
+                    synchronized (sm) {
+                        lockHeld.countDown();
+                        try { releaseLock.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    }
+                }
+            });
+            holder.start();
+            assertTrue(lockHeld.await(2, TimeUnit.SECONDS), "Monitor holder acquired SkillManager lock");
+            long t0 = System.currentTimeMillis();
+            SkillManager.ImportResult res = sm.importSkillFromUrl("http://127.0.0.1:1/blocked.md");
+            long elapsed = System.currentTimeMillis() - t0;
+            releaseLock.countDown();
+            holder.join(2000);
+            assertTrue(res != null && !res.success, "Loopback skill URL rejected cleanly");
+            assertTrue(elapsed < 500L,
+                "importSkillFromUrl runs pre-promote work without blocking on SkillManager monitor (elapsed=" + elapsed + "ms)");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(skDir);
+        }
+
+        // 10. AgentAttachmentHelper.computeSampleSize: tall screenshots must be downsampled (not inSampleSize=1 OOM)
+        assertEquals(Integer.valueOf(8), Integer.valueOf(AgentAttachmentHelper.computeSampleSize(720, 15000, 1536, 1536)),
+            "Tall 720x15000 screenshot downsampled by 8x for 1536px max edge");
+        assertEquals(Integer.valueOf(128), Integer.valueOf(AgentAttachmentHelper.computeSampleSize(1080, 20000, 96, 96)),
+            "Tall 1080x20000 screenshot downsampled by 128x for 96px thumbnail");
+        assertEquals(Integer.valueOf(2), Integer.valueOf(AgentAttachmentHelper.computeSampleSize(3000, 4000, 1536, 1536)),
+            "Normal 3000x4000 photo downsampled by 2x cleanly");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(AgentAttachmentHelper.computeSampleSize(1000, 1000, 1536, 1536)),
+            "Small 1000x1000 image keeps inSampleSize=1");
+    }
+
+    // =========================================================================
+    // 36. Audit Batch-3 Performance & Dead-Code Cleanup Regressions
+    // =========================================================================
+
+    static void testAuditBatch3PerfAndCleanup() throws Exception {
+        // 1. AcidSandboxTools streaming read & 4MB edit cap
+        File readWs = new File("build/test_b3_stream_read");
+        SkillStorageVault.deleteRecursiveSafe(readWs);
+        readWs.mkdirs();
+        try {
+            AcidSandboxTools tools = new AcidSandboxTools(null, readWs);
+            AcidIo.writeFileUtf8Safe(new File(readWs, "lines.txt"), "L1\nL2\nL3\nL4\nL5");
+            String r1 = tools.executeTool("read", new JSONObject("{\"file_path\":\"lines.txt\",\"offset\":2,\"limit\":2}")).outputText;
+            assertTrue(r1.contains("(Total lines: 5)"), "Streaming read reports exact total line count: " + r1);
+            assertTrue(r1.contains("2: L2\n3: L3\n"), "Streaming read returns exact requested window");
+            assertTrue(!r1.contains("1: L1") && !r1.contains("4: L4"), "Streaming read omits out-of-window lines");
+            assertTrue(r1.contains("Use offset=4 to continue."), "Streaming read emits continuation hint");
+
+            AcidIo.writeFileUtf8Safe(new File(readWs, "empty.txt"), "");
+            String rEmpty = tools.executeTool("read", new JSONObject("{\"file_path\":\"empty.txt\"}")).outputText;
+            assertTrue(rEmpty.contains("(Total lines: 1)"), "Empty file matches split(\"\\n\", -1) 1-line convention");
+
+            // >4MB UTF-8 text file edit guard (fill leading probe window with ASCII so it's non-binary)
+            File bigFile = new File(readWs, "big.txt");
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(bigFile, "rw");
+            try {
+                byte[] asciiChunk = new byte[16384];
+                Arrays.fill(asciiChunk, (byte) 'a');
+                raf.writeBytes("needle\n");
+                raf.write(asciiChunk);
+                raf.setLength(4L * 1024L * 1024L + 128L);
+            } finally {
+                raf.close();
+            }
+            String editRes = tools.executeTool("edit",
+                new JSONObject("{\"file_path\":\"big.txt\",\"old_string\":\"needle\",\"new_string\":\"patched\"}")).outputText;
+            assertTrue(editRes.contains("Error: File too large for in-memory edit"),
+                "edit rejects >4MB files to prevent OOM: " + editRes);
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(readWs);
+        }
+
+        // 2. AdBlockManager batched & cached global element-hiding CSS
+        AdBlockManager.RuleSet cssRs = new AdBlockManager.RuleSet();
+        AdBlockManager.parseRuleLine("##.ad-slot-a", cssRs);
+        AdBlockManager.parseRuleLine("##.ad-slot-b", cssRs);
+        AdBlockManager.parseRuleLine("##.ad-slot-a", cssRs); // duplicate selector
+        AdBlockManager.parseRuleLine("news.test##.banner-top", cssRs);
+        String builtCss = AdBlockManager.buildIsolatedElementHidingCss(cssRs, "news.test");
+        assertTrue(cssRs.cachedGlobalCss != null && !cssRs.cachedGlobalCss.isEmpty(),
+            "Global element-hiding CSS is cached on RuleSet");
+        assertTrue(builtCss.contains(".ad-slot-a, .ad-slot-b {"),
+            "Global selectors are batched & deduplicated instead of repeating 107-byte declarations");
+        assertTrue(builtCss.contains(".banner-top {"), "Domain-scoped hiding rule preserved");
+
+        // 3. HistoryRepository in-memory cache coherence across mutations & external prefs edit
+        File histDir = new File("build/test_b3_hist_cache");
+        SkillStorageVault.deleteRecursiveSafe(histDir);
+        histDir.mkdirs();
+        try {
+            InMemoryPrefs hp = new InMemoryPrefs();
+            HistoryRepository hRepo = new HistoryRepository(null, hp, new File(histDir, "history.json"));
+            hRepo.recordHistory("https://one.test", "One", false);
+            hRepo.recordHistory("https://two.test", "Two", false);
+            hRepo.recordHistory("https://one.test", "One Updated", false);
+            List<BrowserDataStore.EntryItem> items = hRepo.loadHistory();
+            assertEquals(Integer.valueOf(2), Integer.valueOf(items.size()), "Cached history deduplicates URLs");
+            assertEquals("One Updated", items.get(0).title, "Most recent entry at index 0");
+            // External prefs mutation must automatically invalidate cached raw string
+            hp.edit().putString(HistoryRepository.PREF_HISTORY,
+                "[{\"title\":\"External\",\"url\":\"https://ext.test\",\"time\":123}]").apply();
+            List<BrowserDataStore.EntryItem> refreshed = hRepo.loadHistory();
+            assertEquals(Integer.valueOf(1), Integer.valueOf(refreshed.size()),
+                "History cache detects external SharedPreferences updates");
+            assertEquals("https://ext.test", refreshed.get(0).url, "External entry loaded cleanly");
+            hRepo.clearHistory();
+            assertEquals(Integer.valueOf(0), Integer.valueOf(hRepo.loadHistory().size()),
+                "clearHistory updates cache to empty");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(histDir);
+        }
+
+        // 4. AcidLocale.tr() pure-ASCII fast-path preserves URLs while translating Chinese
+        boolean prevEn = AcidLocale.isEn();
+        try {
+            AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_EN);
+            assertEquals("https://example.com/path?q=1&b=2",
+                AcidLocale.tr("https://example.com/path?q=1&b=2"),
+                "Pure ASCII URL bypasses dynamic translation unchanged");
+            assertEquals("Settings", AcidLocale.tr("设置"), "Direct EN_MAP translation intact");
+            assertEquals("Added 3 models", AcidLocale.tr("已添加 3 个模型"),
+                "Dynamic Chinese translation intact");
+        } finally {
+            AcidLocale.applyLanguageIndex(null, prevEn ? AcidSettings.LANG_EN : AcidSettings.LANG_ZH);
+        }
+
+        // 5. AcidAsync.run(Task, Callback) catches Throwable/Error and delivers to onError
+        final CountDownLatch errLatch = new CountDownLatch(1);
+        final Exception[] caughtErr = new Exception[1];
+        AcidAsync.run(new AcidAsync.Task<String>() {
+            @Override
+            public String execute() {
+                throw new AssertionError("simulated fatal error");
+            }
+        }, new AcidAsync.Callback<String>() {
+            @Override public void onSuccess(String res) { errLatch.countDown(); }
+            @Override public void onError(Exception e) { caughtErr[0] = e; errLatch.countDown(); }
+        });
+        assertTrue(errLatch.await(3, TimeUnit.SECONDS), "AcidAsync Error callback fires without hanging");
+        assertTrue(caughtErr[0] != null && caughtErr[0].getCause() instanceof AssertionError,
+            "AcidAsync wraps Error and forwards to callback.onError");
     }
 }

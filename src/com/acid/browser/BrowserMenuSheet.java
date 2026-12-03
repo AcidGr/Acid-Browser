@@ -94,29 +94,6 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         ) {
             return new TileSpec(iconId, iconId, title, title, true, highlightState, onOpen);
         }
-
-        public static TileSpec toggle(
-            final StateSource.BoolState state,
-            int activeIconId,
-            int inactiveIconId,
-            String activeTitle,
-            String inactiveTitle
-        ) {
-            return new TileSpec(
-                activeIconId,
-                inactiveIconId,
-                activeTitle,
-                inactiveTitle,
-                false,
-                state,
-                new Runnable() {
-                    @Override
-                    public void run() {
-                        if (state != null) state.toggle();
-                    }
-                }
-            );
-        }
     }
 
     /**
@@ -673,24 +650,6 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         refreshTileVisuals();
     }
 
-    public void toggle() {
-        if (isShowing()) {
-            dismiss();
-        } else {
-            show();
-        }
-    }
-
-    public void updateCards(
-        boolean isDarkMode,
-        boolean isIncognito,
-        boolean isDesktop,
-        int providerCount,
-        int modelCount
-    ) {
-        updateCards(isDarkMode, isIncognito, isDesktop, mFullscreenState.get(), mMcpState != null && mMcpState.get(), providerCount, modelCount);
-    }
-
     public void updateCards(
         boolean isDarkMode,
         boolean isIncognito,
@@ -706,11 +665,6 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         mFullscreenState.syncExternal(isFullscreen);
         mAdBlockState.syncExternal(AdBlockManager.getInstance(getContext()).isEnabled());
         mMcpState.syncExternal(isMcpRunning);
-        refreshTileVisuals();
-    }
-
-    public void updateMcpState(boolean isRunning) {
-        mMcpState.syncExternal(isRunning);
         refreshTileVisuals();
     }
 

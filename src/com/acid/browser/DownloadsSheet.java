@@ -179,6 +179,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ));
 
+                final Runnable[] pendingSearch = new Runnable[1];
                 etSearch.addTextChangedListener(new TextWatcher() {
                     @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
                     @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
@@ -187,8 +188,18 @@ public class DownloadsSheet extends AcidBottomSheetView {
                         String nextKw = s != null ? s.toString().trim() : "";
                         if (mSearchKeyword.equals(nextKw)) return;
                         mSearchKeyword = nextKw;
-                        if (getScrollView() != null) getScrollView().scrollTo(0, 0);
-                        updateDownloadListRows();
+                        if (pendingSearch[0] != null) {
+                            etSearch.removeCallbacks(pendingSearch[0]);
+                        }
+                        pendingSearch[0] = new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!isAttachedToWindow()) return;
+                                if (getScrollView() != null) getScrollView().scrollTo(0, 0);
+                                updateDownloadListRows();
+                            }
+                        };
+                        etSearch.postDelayed(pendingSearch[0], 120L);
                     }
                 });
 
@@ -714,22 +725,42 @@ public class DownloadsSheet extends AcidBottomSheetView {
             .setDangerButton("删除", new AcidDialog.OnActionListener() {
                 @Override
                 public boolean onAction(Dialog dialog) {
-                    boolean delFile = deletePhysical[0];
-                    int removed = mDownloads != null ? mDownloads.deleteDownloads(targetIds, delFile) : 0;
+                    final boolean delFile = deletePhysical[0];
                     if (mMultiSelectMode) {
                         resetMultiSelectState();
                     }
-                    updateDownloadListRows();
-                    if (isSingle) {
-                        AcidFeedback.info(ctx, delFile ? "已删除任务及本地源文件" : "已移除下载任务记录");
-                    } else {
-                        AcidFeedback.info(
-                            ctx,
-                            delFile
-                                ? ("已删除 " + removed + " 个任务及本地源文件")
-                                : ("已移除 " + removed + " 个下载任务记录")
-                        );
+                    if (mDownloads == null) {
+                        return true;
                     }
+                    AcidAsync.run(new AcidAsync.Task<Integer>() {
+                        @Override
+                        public Integer execute() {
+                            return Integer.valueOf(mDownloads.deleteDownloads(targetIds, delFile));
+                        }
+                    }, new AcidAsync.Callback<Integer>() {
+                        @Override
+                        public void onSuccess(Integer removedObj) {
+                            int removed = removedObj != null ? removedObj.intValue() : 0;
+                            if (isAttachedToWindow()) {
+                                updateDownloadListRows();
+                            }
+                            if (isSingle) {
+                                AcidFeedback.info(ctx, delFile ? "已删除任务及本地源文件" : "已移除下载任务记录");
+                            } else {
+                                AcidFeedback.info(
+                                    ctx,
+                                    delFile
+                                        ? ("已删除 " + removed + " 个任务及本地源文件")
+                                        : ("已移除 " + removed + " 个下载任务记录")
+                                );
+                            }
+                        }
+
+                        @Override
+                        public void onError(Exception e) {
+                            AcidFeedback.error(ctx, "删除下载任务失败");
+                        }
+                    });
                     return true;
                 }
             })

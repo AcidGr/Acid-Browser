@@ -111,7 +111,7 @@ public class HttpControlServer {
         return sActiveMcpPort;
     }
 
-    private ServerSocket mServerSocket;
+    private volatile ServerSocket mServerSocket;
     private volatile boolean mRunning = false;
     private volatile boolean mLanBound = false;
     private final java.util.concurrent.atomic.AtomicInteger mServerGeneration = new java.util.concurrent.atomic.AtomicInteger(0);
@@ -123,13 +123,11 @@ public class HttpControlServer {
         final String id;
         final OutputStream os;
         final Socket socket;
-        final long createdAt;
 
         SseSession(String id, OutputStream os, Socket socket) {
             this.id = id;
             this.os = os;
             this.socket = socket;
-            this.createdAt = System.currentTimeMillis();
         }
 
         synchronized boolean sendEvent(String eventName, String data) {
@@ -358,20 +356,26 @@ public class HttpControlServer {
         pool.execute(new Runnable() {
             @Override
             public void run() {
+                ServerSocket ss = null;
                 try {
                     InetAddress bindAddr = lanEnabled ? InetAddress.getByName("0.0.0.0") : InetAddress.getByName("127.0.0.1");
-                    ServerSocket ss = new ServerSocket();
+                    ss = new ServerSocket();
                     ss.setReuseAddress(true);
                     ss.bind(new InetSocketAddress(bindAddr, mPort), 32);
-                    mServerSocket = ss;
-                    sActiveMcpPort = ss.getLocalPort();
+                    synchronized (HttpControlServer.this) {
+                        if (!mRunning || mServerGeneration.get() != gen) {
+                            return;
+                        }
+                        mServerSocket = ss;
+                        sActiveMcpPort = ss.getLocalPort();
+                    }
                     emitLog("[MCP] Acid MCP Server listening on " + (lanEnabled ? "0.0.0.0" : "127.0.0.1") + ":" + mPort
                         + (lanEnabled ? " (LAN enabled)" : " (Localhost only)"));
                     if (cbFired.compareAndSet(false, true) && callback != null) {
                         notifyStartCallback(callback, true, null);
                     }
                     while (mRunning && mServerGeneration.get() == gen) {
-                        final Socket client = mServerSocket.accept();
+                        final Socket client = ss.accept();
                         try {
                             pool.execute(new Runnable() {
                                 @Override
@@ -392,13 +396,23 @@ public class HttpControlServer {
                         notifyStartCallback(callback, false, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
                     }
                 } finally {
-                    if (mServerGeneration.get() == gen) {
-                        mRunning = false;
-                        mLanBound = false;
-                        sActiveMcpPort = -1;
-                        if (cbFired.compareAndSet(false, true) && callback != null) {
-                            notifyStartCallback(callback, false, "MCP server stopped before binding");
+                    if (ss != null) {
+                        try {
+                            ss.close();
+                        } catch (Exception ignored) {}
+                    }
+                    synchronized (HttpControlServer.this) {
+                        if (mServerSocket == ss) {
+                            mServerSocket = null;
                         }
+                        if (mServerGeneration.get() == gen) {
+                            mRunning = false;
+                            mLanBound = false;
+                            sActiveMcpPort = -1;
+                        }
+                    }
+                    if (cbFired.compareAndSet(false, true) && callback != null) {
+                        notifyStartCallback(callback, false, "MCP server stopped before binding");
                     }
                 }
             }
@@ -462,7 +476,7 @@ public class HttpControlServer {
     private void handleClient(Socket socket) {
         try {
             socket.setSoTimeout(15000);
-            InputStream is = socket.getInputStream();
+            InputStream is = new java.io.BufferedInputStream(socket.getInputStream(), 8192);
             OutputStream os = socket.getOutputStream();
 
             ByteArrayOutputStream headerBuffer = new ByteArrayOutputStream();

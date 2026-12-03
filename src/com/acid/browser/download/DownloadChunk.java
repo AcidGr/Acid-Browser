@@ -25,18 +25,6 @@ public class DownloadChunk {
         this.completed = completed;
     }
 
-    public long getTotalBytes() {
-        if (endByte < startByte) return 0;
-        return (endByte - startByte + 1);
-    }
-
-    public long getRemainingBytes() {
-        if (completed) return 0;
-        long total = getTotalBytes();
-        long rem = total - downloadedBytes;
-        return Math.max(0, rem);
-    }
-
     public long getCurrentSeekOffset() {
         return startByte + downloadedBytes;
     }

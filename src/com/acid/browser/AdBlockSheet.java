@@ -279,9 +279,20 @@ public class AdBlockSheet extends AcidBottomSheetView {
                         AcidTheme.hideKeyboard(AdBlockSheet.this);
                         String text = etCustom.getText() != null ? etCustom.getText().toString() : "";
                         mDraftCustomRules = text;
-                        mManager.saveCustomRulesText(text);
-                        AcidFeedback.ok(ctx, "自定义拦截规则已保存生效");
-                        refreshActivePage();
+                        mManager.saveCustomRulesTextAsync(text, new AdBlockManager.AdBlockCallback() {
+                            @Override
+                            public void onSuccess(int totalRules) {
+                                AcidFeedback.ok(ctx, "自定义拦截规则已保存生效");
+                                if (isAttachedToWindow()) {
+                                    refreshActivePage();
+                                }
+                            }
+
+                            @Override
+                            public void onError(String message) {
+                                AcidFeedback.error(ctx, "保存规则失败");
+                            }
+                        });
                     }
                 });
                 customCard.addView(btnSaveCustom, new LinearLayout.LayoutParams(

@@ -64,15 +64,6 @@ public class UserscriptNativeBridge {
     private WeakReference<WebView> mWebViewRef;
     private volatile boolean mAllowIsInstalledProbe = false;
 
-    /** Permissive form (no token, no grant checks); kept for tests and tooling. */
-    public UserscriptNativeBridge(
-        Context context,
-        UserscriptStorage storage,
-        UserscriptHttpHandler httpHandler
-    ) {
-        this(context, storage, httpHandler, null);
-    }
-
     public UserscriptNativeBridge(
         Context context,
         UserscriptStorage storage,

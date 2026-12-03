@@ -1,9 +1,7 @@
 package com.acid.browser;
 
-import android.content.Context;
 import android.util.Log;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -25,6 +23,8 @@ public class UserscriptStorage {
     private static final String TAG = "AcidUserscriptStorage";
     private static final String STORAGE_FILE = "userscript_storage.json";
     private static final long DEBOUNCE_DELAY_MS = 350L;
+    public static final int MAX_STORAGE_BYTES = 10 * 1024 * 1024;
+    public static final int MAX_PERSIST_BYTES = 8 * 1024 * 1024;
 
     private static final java.util.concurrent.ScheduledExecutorService sDebounceScheduler =
         java.util.concurrent.Executors.newSingleThreadScheduledExecutor(new java.util.concurrent.ThreadFactory() {
@@ -39,7 +39,7 @@ public class UserscriptStorage {
     private final File mStorageFile;
     private final ConcurrentHashMap<String, JSONObject> mStores = new ConcurrentHashMap<String, JSONObject>();
     private final Object mLock = new Object();
-    private boolean mLoaded = false;
+    private boolean mLoadFailedReadOnly = false;
     private java.util.concurrent.ScheduledFuture<?> mPendingSaveFuture;
 
     public UserscriptStorage(File workspaceDir) {
@@ -47,15 +47,34 @@ public class UserscriptStorage {
         load();
     }
 
+    public boolean isLoadFailedReadOnly() {
+        synchronized (mLock) {
+            return mLoadFailedReadOnly;
+        }
+    }
+
     public void load() {
         synchronized (mLock) {
             mStores.clear();
+            mLoadFailedReadOnly = false;
             if (!mStorageFile.exists()) {
-                mLoaded = true;
+                return;
+            }
+            long fileLen = mStorageFile.length();
+            if (fileLen > MAX_STORAGE_BYTES) {
+                Log.e(TAG, "Userscript storage file exceeds max read limit (" + fileLen + " bytes > "
+                    + MAX_STORAGE_BYTES + "); entering read-only guard to prevent data wipe");
+                mLoadFailedReadOnly = true;
                 return;
             }
             try {
-                String content = AcidIo.readFileUtf8OrEmpty(mStorageFile, 10 * 1024 * 1024);
+                String content = AcidIo.readFileUtf8OrEmpty(mStorageFile, MAX_STORAGE_BYTES);
+                if (fileLen > 0L && content.isEmpty()) {
+                    Log.e(TAG, "Userscript storage file was unreadable despite non-zero size (" + fileLen
+                        + " bytes); entering read-only guard to prevent data wipe");
+                    mLoadFailedReadOnly = true;
+                    return;
+                }
                 if (!content.isEmpty()) {
                     JSONObject root = new JSONObject(content);
                     Iterator<?> keys = root.keys();
@@ -68,9 +87,9 @@ public class UserscriptStorage {
                     }
                 }
             } catch (Exception e) {
-                Log.w(TAG, "Failed to load userscript storage file", e);
+                Log.w(TAG, "Failed to load userscript storage file; preserving disk file read-only", e);
+                mLoadFailedReadOnly = true;
             }
-            mLoaded = true;
         }
     }
 
@@ -88,6 +107,17 @@ public class UserscriptStorage {
         }
     }
 
+    private String serializeStoresLocked() throws Exception {
+        JSONObject root = new JSONObject();
+        for (String k : mStores.keySet()) {
+            JSONObject s = mStores.get(k);
+            if (s != null) {
+                root.put(k, s);
+            }
+        }
+        return root.toString(2);
+    }
+
     /**
      * Persists storage state immediately to disk. Cancels any pending debounced flushes.
      */
@@ -96,15 +126,19 @@ public class UserscriptStorage {
             if (mPendingSaveFuture != null && !mPendingSaveFuture.isDone()) {
                 mPendingSaveFuture.cancel(false);
             }
+            if (mLoadFailedReadOnly) {
+                Log.w(TAG, "Skipping userscript storage overwrite because initial load failed/exceeded cap");
+                return;
+            }
             try {
-                JSONObject root = new JSONObject();
-                for (String k : mStores.keySet()) {
-                    JSONObject s = mStores.get(k);
-                    if (s != null) {
-                        root.put(k, s);
-                    }
+                String serialized = serializeStoresLocked();
+                int byteLen = serialized.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                if (byteLen > MAX_PERSIST_BYTES) {
+                    Log.w(TAG, "Refusing to persist userscript storage: serialized size " + byteLen
+                        + " exceeds quota " + MAX_PERSIST_BYTES);
+                    return;
                 }
-                AcidIo.writeFileUtf8Safe(mStorageFile, root.toString(2));
+                AcidIo.writeFileUtf8Safe(mStorageFile, serialized);
             } catch (Exception e) {
                 Log.w(TAG, "Failed to persist userscript storage", e);
             }
@@ -123,17 +157,43 @@ public class UserscriptStorage {
     public void setValue(String scriptId, String key, Object value, boolean debounce) {
         if (scriptId == null || key == null) return;
         synchronized (mLock) {
+            if (mLoadFailedReadOnly) {
+                Log.w(TAG, "Ignoring setValue because userscript storage is in read-only recovery guard");
+                return;
+            }
+            boolean hadStore = mStores.containsKey(scriptId);
             JSONObject store = mStores.get(scriptId);
             if (store == null) {
                 store = new JSONObject();
                 mStores.put(scriptId, store);
             }
+            boolean hadKey = store.has(key);
+            Object previous = hadKey ? store.opt(key) : null;
             try {
                 store.put(key, value == null ? JSONObject.NULL : value);
+                String serialized = serializeStoresLocked();
+                int byteLen = serialized.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                if (byteLen > MAX_PERSIST_BYTES) {
+                    // Roll back mutation so in-memory state stays strictly within persistable quota
+                    if (hadKey) {
+                        store.put(key, previous);
+                    } else {
+                        store.remove(key);
+                        if (!hadStore && store.length() == 0) {
+                            mStores.remove(scriptId);
+                        }
+                    }
+                    Log.w(TAG, "Rejected setValue for " + scriptId + "/" + key + ": quota exceeded ("
+                        + byteLen + " > " + MAX_PERSIST_BYTES + ")");
+                    return;
+                }
                 if (debounce) {
                     scheduleDebounceSave();
                 } else {
-                    save();
+                    if (mPendingSaveFuture != null && !mPendingSaveFuture.isDone()) {
+                        mPendingSaveFuture.cancel(false);
+                    }
+                    AcidIo.writeFileUtf8Safe(mStorageFile, serialized);
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Failed to set value for script " + scriptId + ", key " + key, e);

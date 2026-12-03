@@ -44,13 +44,8 @@ public class BookmarkRepository {
     private BrowserDataStore.OnBookmarksChangedListener mBookmarksChangedListener;
     private Runnable mBookmarksMutatedListener;
     private BrowserDataStore.CallbackDispatcher mDispatcher;
-    private volatile long mLastSelfSaveTime = 0;
     private volatile String mLastSyncedJson = null;
     private final AtomicLong mBookmarksRevision = new AtomicLong(0);
-
-    public BookmarkRepository(Context context) {
-        this(context, null, null);
-    }
 
     public BookmarkRepository(Context context, SharedPreferences prefsOverride, File bookmarksJsonFile) {
         mContext = context != null ? context.getApplicationContext() : null;
@@ -66,10 +61,6 @@ public class BookmarkRepository {
 
     public synchronized void setJsonFile(File jsonFile) {
         mBookmarksJsonFile = jsonFile;
-    }
-
-    public File getJsonFile() {
-        return mBookmarksJsonFile;
     }
 
     public synchronized void setOnBookmarksChangedListener(BrowserDataStore.OnBookmarksChangedListener listener) {
@@ -91,14 +82,6 @@ public class BookmarkRepository {
         } else {
             action.run();
         }
-    }
-
-    public long getLastSelfSaveTime() {
-        return mLastSelfSaveTime;
-    }
-
-    public void setLastSelfSaveTime(long time) {
-        mLastSelfSaveTime = time;
     }
 
     public void syncJsonFile() {
@@ -268,7 +251,6 @@ public class BookmarkRepository {
                 return false;
             }
             try {
-                mLastSelfSaveTime = System.currentTimeMillis();
                 String formatted;
                 try {
                     formatted = arr.toString(2);
@@ -369,7 +351,7 @@ public class BookmarkRepository {
 
         PendingFlush flush;
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             list.add(0, new BrowserDataStore.EntryItem(trimmedTitle, trimmedUrl, now, normFolder));
             flush = commitListLocked(list, true);
         }
@@ -379,7 +361,7 @@ public class BookmarkRepository {
     public void removeBookmark(int index) {
         PendingFlush flush = null;
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             if (index >= 0 && index < list.size()) {
                 list.remove(index);
                 flush = commitListLocked(list, true);
@@ -396,7 +378,7 @@ public class BookmarkRepository {
         int removed = 0;
         PendingFlush flush = null;
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             List<BrowserDataStore.EntryItem> remaining = new ArrayList<BrowserDataStore.EntryItem>(list.size());
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
@@ -427,7 +409,7 @@ public class BookmarkRepository {
         PendingFlush flush = null;
 
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             for (int i = 0; i < list.size(); i++) {
                 if (!indices.contains(Integer.valueOf(i))) continue;
                 BrowserDataStore.EntryItem existing = list.get(i);
@@ -472,7 +454,7 @@ public class BookmarkRepository {
 
         PendingFlush flush;
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             if (index < 0 || index >= list.size()) return false;
             BrowserDataStore.EntryItem existing = list.get(index);
             String targetFolder = replaceFolder
@@ -501,7 +483,7 @@ public class BookmarkRepository {
         PendingFlush flush = null;
 
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             Set<String> seenUrls = new HashSet<String>(list.size() + incoming.size());
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
@@ -562,7 +544,7 @@ public class BookmarkRepository {
         String oldPrefix = oldNorm + "/";
 
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
                 if (item == null || item.folder == null || item.folder.isEmpty()) continue;
@@ -595,7 +577,7 @@ public class BookmarkRepository {
         String prefix = norm + "/";
 
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
                 if (item == null || item.folder == null || item.folder.isEmpty()) continue;
@@ -628,7 +610,7 @@ public class BookmarkRepository {
         String prefix = norm + "/";
 
         synchronized (this) {
-            List<BrowserDataStore.EntryItem> list = loadBookmarks();
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
             List<BrowserDataStore.EntryItem> remaining = new ArrayList<BrowserDataStore.EntryItem>(list.size());
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);

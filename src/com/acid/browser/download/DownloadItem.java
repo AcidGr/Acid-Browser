@@ -32,12 +32,6 @@ public class DownloadItem {
     public static final int CAT_ARCHIVE = 2;
     public static final int CAT_DOC = 3;
     public static final int CAT_IMAGE = 4;
-    /**
-     * Legacy bucket that used to hold both audio and video. Kept so old serialized
-     * constants resolve cleanly, though {@link #getCategory()} now splits video/audio.
-     */
-    @Deprecated
-    public static final int CAT_MEDIA = 5;
     public static final int CAT_VIDEO = 6;
     public static final int CAT_AUDIO = 7;
     public static final int CAT_OTHER = 8;

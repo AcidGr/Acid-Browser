@@ -50,15 +50,28 @@ public class AcidDownloader {
     private final ConcurrentHashMap<Long, DownloadTask> mTasks = new ConcurrentHashMap<Long, DownloadTask>();
     private final List<DownloaderListener> mListeners = new CopyOnWriteArrayList<DownloaderListener>();
 
-    private final ExecutorService mDispatcherPool = Executors.newCachedThreadPool(new ThreadFactory() {
-        private final AtomicInteger mCount = new AtomicInteger(1);
-        @Override
-        public Thread newThread(Runnable r) {
-            Thread t = new Thread(r, "AcidDownloadDispatcher-" + mCount.getAndIncrement());
-            t.setDaemon(true);
-            return t;
-        }
-    });
+    private final ExecutorService mDispatcherPool = createBoundedDispatcherPool();
+
+    private static ExecutorService createBoundedDispatcherPool() {
+        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
+            4,
+            8,
+            60L,
+            java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+            new ThreadFactory() {
+                private final AtomicInteger mCount = new AtomicInteger(1);
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "AcidDownloadDispatcher-" + mCount.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                }
+            }
+        );
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
     private final ExecutorService mWorkerPool = Executors.newFixedThreadPool(16, new ThreadFactory() {
         private final AtomicInteger mCount = new AtomicInteger(1);
         @Override
@@ -301,6 +314,13 @@ public class AcidDownloader {
                             // Remote ETag changed! Resource was modified
                             resumed = false;
                             task.cleanCheckpointFile();
+                        } else if (probe.lastModified != null && task.lastModified != null
+                                && !probe.lastModified.trim().isEmpty()
+                                && !task.lastModified.trim().isEmpty()
+                                && !probe.lastModified.trim().equals(task.lastModified.trim())) {
+                            // Remote Last-Modified changed! Resource was modified
+                            resumed = false;
+                            task.cleanCheckpointFile();
                         } else if (probe.responseCode == 200 && !probe.supportsRange) {
                             // Server no longer supports Range requests
                             resumed = false;
@@ -334,6 +354,9 @@ public class AcidDownloader {
                     throw new IOException("HTTP " + probe.responseCode + " from pre-flight probe");
                 }
 
+                File preAllocFile = null;
+                long preAllocLen = -1L;
+                String initialCpJson = null;
                 synchronized (task) {
                     if (task.getGeneration() != runGen || task.isPaused || task.isCanceled) {
                         return;
@@ -359,16 +382,9 @@ public class AcidDownloader {
                         parent.mkdirs();
                     }
 
-                    // Pre-allocate destination file space if length is known to avoid fragmentation
                     if (task.contentLength > 0) {
-                        RandomAccessFile raf = null;
-                        try {
-                            raf = new RandomAccessFile(task.destinationFile, "rw");
-                            raf.setLength(task.contentLength);
-                        } catch (Exception ignored) {
-                        } finally {
-                            AcidIo.closeQuietly(raf);
-                        }
+                        preAllocFile = task.destinationFile;
+                        preAllocLen = task.contentLength;
                     }
 
                     // Compute chunks
@@ -379,7 +395,23 @@ public class AcidDownloader {
                     );
                     List<DownloadChunk> chunks = ChunkDivider.divide(task.contentLength, chunkCount);
                     task.setChunks(chunks);
-                    task.saveCheckpoint();
+                    initialCpJson = task.buildCheckpointJson();
+                }
+
+                // Perform blocking disk pre-allocation & checkpoint fsync OUTSIDE synchronized (task)
+                // so main-thread pause()/cancel() calls never block waiting for disk I/O.
+                if (preAllocFile != null && preAllocLen > 0) {
+                    RandomAccessFile raf = null;
+                    try {
+                        raf = new RandomAccessFile(preAllocFile, "rw");
+                        raf.setLength(preAllocLen);
+                    } catch (Exception ignored) {
+                    } finally {
+                        AcidIo.closeQuietly(raf);
+                    }
+                }
+                if (initialCpJson != null) {
+                    task.writeActiveCheckpointJson(initialCpJson, runGen);
                 }
             }
 
