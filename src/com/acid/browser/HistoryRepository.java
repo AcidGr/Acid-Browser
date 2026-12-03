@@ -2,154 +2,261 @@ package com.acid.browser;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.util.Log;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Repository managing user browsing history, in-memory caching, SharedPreferences persistence,
- * bounded retention (up to 2000 entries), and two-way sync with workspace `history.json`.
+ * Repository managing user browsing history with unlimited SQLite (WAL) retention,
+ * seamless one-time idempotent migration from legacy {@link SharedPreferences} / {@code history.json},
+ * true SQL pagination & search, and one-way debounced read-only export of recent visits to
+ * workspace {@code history.json}.
  */
 public class HistoryRepository {
 
     private static final String TAG = "AcidHistoryRepo";
+
+    /** Legacy SharedPreferences key migrated once into SQLite and then cleaned up. */
     public static final String PREF_HISTORY = "history";
-    public static final String PREF_HISTORY_PENDING_SYNC = "history_pending_json_sync";
-    public static final int MAX_HISTORY_RETENTION_ENTRIES = 2000;
+    private static final String LEGACY_PREF_PENDING_SYNC = "history_pending_json_sync";
+
+    /** Max recent entries exported to the read-only workspace {@code history.json} snapshot. */
+    public static final int HISTORY_JSON_SNAPSHOT_LIMIT = 1000;
     public static final String PREF_NAME = BrowserDataStore.PREF_NAME;
+    private static final long SNAPSHOT_DEBOUNCE_MS = 500L;
 
     private final Context mContext;
     private final SharedPreferences mPrefsOverride;
+    private final HistoryStoreBackend mBackend;
     private volatile File mHistoryJsonFile;
+
+    private final Object mDbLock = new Object();
     private final Object mFileLock = new Object();
-    private BrowserDataStore.OnHistoryChangedListener mHistoryChangedListener;
-    private BrowserDataStore.CallbackDispatcher mDispatcher;
-    private volatile String mLastSyncedJson = null;
-    private final AtomicLong mHistoryRevision = new AtomicLong(0);
+    private volatile boolean mMigrated = false;
+
+    private volatile BrowserDataStore.OnHistoryChangedListener mHistoryChangedListener;
+    private volatile BrowserDataStore.CallbackDispatcher mDispatcher;
+
+    private final AtomicLong mHistoryRevision = new AtomicLong(0L);
+    private final AtomicLong mClearGeneration = new AtomicLong(0L);
+    private final Object mDebounceLock = new Object();
+    private Handler mDebounceHandler;
+    private Runnable mPendingSnapshotRunnable;
 
     public HistoryRepository(Context context, SharedPreferences prefsOverride, File historyJsonFile) {
+        this(
+            context,
+            context != null
+                ? new HistoryStoreBackend.SqliteHistoryBackend(context.getApplicationContext())
+                : new HistoryStoreBackend.InMemoryHistoryBackend(),
+            prefsOverride,
+            historyJsonFile
+        );
+    }
+
+    /** Package-private factory for unit tests injecting a custom backend. */
+    static HistoryRepository createWithBackend(
+        HistoryStoreBackend backend,
+        SharedPreferences legacyPrefs,
+        File historyJsonFile
+    ) {
+        return new HistoryRepository(
+            null,
+            backend != null ? backend : new HistoryStoreBackend.InMemoryHistoryBackend(),
+            legacyPrefs,
+            historyJsonFile
+        );
+    }
+
+    private HistoryRepository(
+        Context context,
+        HistoryStoreBackend backend,
+        SharedPreferences prefsOverride,
+        File historyJsonFile
+    ) {
         mContext = context != null ? context.getApplicationContext() : null;
         mPrefsOverride = prefsOverride;
         mHistoryJsonFile = historyJsonFile;
+        mBackend = backend;
     }
 
-    private SharedPreferences prefs() {
+    private SharedPreferences legacyPrefsOrNull() {
         if (mPrefsOverride != null) return mPrefsOverride;
         if (mContext != null) return mContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-        throw new IllegalStateException("Neither SharedPreferences override nor Context provided to HistoryRepository");
+        return null;
     }
 
-    public synchronized void setJsonFile(File jsonFile) {
-        mHistoryJsonFile = jsonFile;
+    public void setJsonFile(File jsonFile) {
+        synchronized (mFileLock) {
+            mHistoryJsonFile = jsonFile;
+        }
     }
 
-    public synchronized void setOnHistoryChangedListener(BrowserDataStore.OnHistoryChangedListener listener) {
+    public void setOnHistoryChangedListener(BrowserDataStore.OnHistoryChangedListener listener) {
         mHistoryChangedListener = listener;
     }
 
-    public synchronized void setCallbackDispatcher(BrowserDataStore.CallbackDispatcher dispatcher) {
+    public void setCallbackDispatcher(BrowserDataStore.CallbackDispatcher dispatcher) {
         mDispatcher = dispatcher;
     }
 
     private void dispatchCallback(Runnable action) {
         if (action == null) return;
-        if (mDispatcher != null) {
-            mDispatcher.dispatch(action);
+        BrowserDataStore.CallbackDispatcher dispatcher = mDispatcher;
+        if (dispatcher != null) {
+            dispatcher.dispatch(action);
         } else {
             action.run();
         }
     }
 
-    public void syncJsonFile() {
-        synchronized (mFileLock) {
-            if (mHistoryJsonFile == null) return;
-            boolean pending;
-            synchronized (this) {
-                pending = prefs().getBoolean(PREF_HISTORY_PENDING_SYNC, false);
-            }
-            if (pending || !mHistoryJsonFile.exists()) {
-                saveHistoryToJsonFile();
-            } else {
-                reloadHistoryFromJsonFile(false);
-            }
-        }
-    }
-
-    private List<BrowserDataStore.EntryItem> mCachedHistory = null;
-    private String mCachedHistoryRaw = null;
-
-    private List<BrowserDataStore.EntryItem> getOrLoadHistoryLocked(SharedPreferences prefs) {
-        String raw = prefs.getString(PREF_HISTORY, null);
-        if (mCachedHistory != null && ((raw == null && mCachedHistoryRaw == null)
-                || (raw != null && raw.equals(mCachedHistoryRaw)))) {
-            return mCachedHistory;
-        }
-        List<BrowserDataStore.EntryItem> list = new ArrayList<BrowserDataStore.EntryItem>();
-        if (raw != null) {
-            try {
-                JSONArray arr = new JSONArray(raw);
-                for (int i = 0; i < arr.length(); i++) {
-                    BrowserDataStore.EntryItem item = decodeHistoryEntry(arr.optJSONObject(i), i);
-                    if (item != null) list.add(item);
+    private void notifyHistoryChanged() {
+        dispatchCallback(new Runnable() {
+            @Override
+            public void run() {
+                BrowserDataStore.OnHistoryChangedListener listener = mHistoryChangedListener;
+                if (listener != null) {
+                    listener.onHistoryChanged();
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "History store is unreadable; returning what could be recovered", e);
+            }
+        });
+    }
+
+    /**
+     * Performs a safe, idempotent one-time migration from legacy {@link SharedPreferences}
+     * (falling back to an existing {@code history.json} only if legacy prefs are empty).
+     *
+     * <p>If a transient storage error occurs before {@code markMigrated()} succeeds, legacy prefs
+     * are preserved untouched so the next launch retries cleanly with zero data loss.
+     */
+    private void ensureMigratedLocked() {
+        if (mMigrated) return;
+        if (mBackend.isMigrated()) {
+            mMigrated = true;
+            return;
+        }
+
+        SharedPreferences prefs = legacyPrefsOrNull();
+        String legacyRaw = prefs != null ? prefs.getString(PREF_HISTORY, null) : null;
+        List<BrowserDataStore.EntryItem> legacyEntries = Collections.emptyList();
+
+        if (!TextUtils.isEmpty(legacyRaw)) {
+            legacyEntries = decodeLegacyHistoryJson(legacyRaw, "SharedPreferences");
+        } else {
+            File jsonFile = mHistoryJsonFile;
+            if (jsonFile != null && jsonFile.exists() && jsonFile.length() > 0) {
+                try {
+                    String fileJson = AcidIo.readFileUtf8(jsonFile);
+                    if (!TextUtils.isEmpty(fileJson)) {
+                        legacyEntries = decodeLegacyHistoryJson(fileJson.trim(), jsonFile.getName());
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Failed to read legacy history.json during migration; skipping fallback", e);
+                }
             }
         }
-        mCachedHistory = list;
-        mCachedHistoryRaw = raw;
-        return list;
+
+        if (!legacyEntries.isEmpty()) {
+            mBackend.upsertBatchIfAbsent(legacyEntries);
+        }
+        mBackend.markMigrated();
+        mMigrated = true;
+
+        // Clean up legacy SharedPreferences keys only after SQLite migration is durably committed.
+        if (prefs != null) {
+            try {
+                prefs.edit()
+                    .remove(PREF_HISTORY)
+                    .remove(LEGACY_PREF_PENDING_SYNC)
+                    .apply();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to remove migrated legacy history prefs", e);
+            }
+        }
     }
 
-    public synchronized List<BrowserDataStore.EntryItem> loadHistory() {
-        return new ArrayList<BrowserDataStore.EntryItem>(getOrLoadHistoryLocked(prefs()));
-    }
-
-    private void dispatchJsonSave(final JSONArray snapshot, final long rev) {
-        if (mHistoryJsonFile == null) return;
+    /**
+     * Ensures migration has completed and writes a fresh one-way read-only snapshot of recent
+     * history (up to {@link #HISTORY_JSON_SNAPSHOT_LIMIT} entries) to workspace {@code history.json}.
+     */
+    public void syncJsonFile() {
         if (AcidAsync.isMainThread()) {
             AcidAsync.runSerialized(new Runnable() {
                 @Override
                 public void run() {
-                    saveHistoryToJsonFile(snapshot, rev);
+                    long rev;
+                    synchronized (mDbLock) {
+                        ensureMigratedLocked();
+                        rev = mHistoryRevision.get();
+                    }
+                    exportSnapshotToJsonFile(rev);
                 }
             });
         } else {
-            saveHistoryToJsonFile(snapshot, rev);
+            long rev;
+            synchronized (mDbLock) {
+                ensureMigratedLocked();
+                rev = mHistoryRevision.get();
+            }
+            exportSnapshotToJsonFile(rev);
+        }
+    }
+
+    public List<BrowserDataStore.EntryItem> loadHistory() {
+        synchronized (mDbLock) {
+            ensureMigratedLocked();
+            return mBackend.queryAll();
+        }
+    }
+
+    public List<BrowserDataStore.EntryItem> loadHistoryPage(int limit, int offset, String searchQuery) {
+        synchronized (mDbLock) {
+            ensureMigratedLocked();
+            return mBackend.queryPage(limit, offset, searchQuery);
+        }
+    }
+
+    public int getHistoryCount(String searchQuery) {
+        synchronized (mDbLock) {
+            ensureMigratedLocked();
+            return mBackend.count(searchQuery);
+        }
+    }
+
+    public Set<String> findExistingUrls(Set<String> candidateUrls) {
+        if (candidateUrls == null || candidateUrls.isEmpty()) {
+            return Collections.emptySet();
+        }
+        synchronized (mDbLock) {
+            ensureMigratedLocked();
+            return mBackend.findExistingUrls(candidateUrls);
         }
     }
 
     public void clearHistory() {
+        cancelPendingDebouncedSnapshot();
         final long rev;
-        synchronized (this) {
+        synchronized (mDbLock) {
+            ensureMigratedLocked();
+            mClearGeneration.incrementAndGet();
+            mBackend.clear();
             rev = mHistoryRevision.incrementAndGet();
-            mCachedHistory = new ArrayList<BrowserDataStore.EntryItem>();
-            mCachedHistoryRaw = "[]";
-            prefs()
-                .edit()
-                .putString(PREF_HISTORY, "[]")
-                .putBoolean(PREF_HISTORY_PENDING_SYNC, true)
-                .apply();
         }
-        dispatchJsonSave(new JSONArray(), rev);
-
-        dispatchCallback(new Runnable() {
-            @Override
-            public void run() {
-                if (mHistoryChangedListener != null) {
-                    mHistoryChangedListener.onHistoryChanged();
-                }
-            }
-        });
+        dispatchSnapshotExport(rev, false);
+        notifyHistoryChanged();
     }
 
     public boolean removeHistoryItem(String url) {
@@ -158,95 +265,101 @@ public class HistoryRepository {
     }
 
     /**
-     * Removes all history entries whose URL appears in {@code urls} in one atomic rewrite.
+     * Removes all history entries whose URL appears in {@code urls} in one atomic transaction.
      */
     public int removeHistoryByUrls(Set<String> urls) {
         if (urls == null || urls.isEmpty()) return 0;
-        int removed = 0;
-        final JSONArray snapshot;
+        final int removed;
         final long rev;
-
-        synchronized (this) {
-            SharedPreferences prefs = prefs();
-            String raw = prefs.getString(PREF_HISTORY, null);
-            if (raw == null) return 0;
-            JSONArray next = new JSONArray();
-            try {
-                JSONArray arr = new JSONArray(raw);
-                for (int i = 0; i < arr.length(); i++) {
-                    BrowserDataStore.EntryItem item = decodeHistoryEntry(arr.optJSONObject(i), i);
-                    if (item == null) continue;
-                    if (urls.contains(item.url)) {
-                        removed++;
-                        continue;
-                    }
-                    JSONObject o = new JSONObject();
-                    o.put("title", item.title);
-                    o.put("url", item.url);
-                    o.put("time", item.time);
-                    next.put(o);
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "Failed to remove history entries: " + e.getMessage(), e);
-                return 0;
-            }
+        synchronized (mDbLock) {
+            ensureMigratedLocked();
+            removed = mBackend.deleteByUrls(urls);
             if (removed == 0) return 0;
-
             rev = mHistoryRevision.incrementAndGet();
-            String encoded = next.toString();
-            mCachedHistory = null;
-            mCachedHistoryRaw = null;
-            prefs
-                .edit()
-                .putString(PREF_HISTORY, encoded)
-                .putBoolean(PREF_HISTORY_PENDING_SYNC, true)
-                .apply();
-            snapshot = next;
         }
-
-        dispatchJsonSave(snapshot, rev);
-        dispatchCallback(new Runnable() {
-            @Override
-            public void run() {
-                if (mHistoryChangedListener != null) {
-                    mHistoryChangedListener.onHistoryChanged();
-                }
-            }
-        });
+        dispatchSnapshotExport(rev, false);
+        notifyHistoryChanged();
         return removed;
     }
 
-    public boolean saveHistoryToJsonFile() {
-        return saveHistoryToJsonFile(null, 0);
+    public void recordHistory(final String url, final String title, boolean incognitoMode) {
+        if (incognitoMode) return;
+        if (url == null || url.isEmpty() || url.equals(BrowserController.HOME_URL)
+            || url.contains("/acid_workspace/homepage/index.html")
+            || "acid://home".equalsIgnoreCase(url) || "about:home".equalsIgnoreCase(url)) {
+            return;
+        }
+        final String cleanTitle = TextUtils.isEmpty(title) ? url : title;
+        final long now = System.currentTimeMillis();
+        final long clearGen = mClearGeneration.get();
+
+        if (AcidAsync.isMainThread()) {
+            AcidAsync.runSerialized(new Runnable() {
+                @Override
+                public void run() {
+                    final long rev;
+                    synchronized (mDbLock) {
+                        ensureMigratedLocked();
+                        if (clearGen != mClearGeneration.get()) {
+                            return;
+                        }
+                        mBackend.upsert(url, cleanTitle, now);
+                        rev = mHistoryRevision.incrementAndGet();
+                    }
+                    scheduleDebouncedSnapshotExport(rev);
+                    notifyHistoryChanged();
+                }
+            });
+        } else {
+            final long rev;
+            synchronized (mDbLock) {
+                ensureMigratedLocked();
+                mBackend.upsert(url, cleanTitle, now);
+                rev = mHistoryRevision.incrementAndGet();
+            }
+            dispatchSnapshotExport(rev, false);
+            notifyHistoryChanged();
+        }
     }
 
-    public boolean saveHistoryToJsonFile(JSONArray cachedArr) {
-        return saveHistoryToJsonFile(cachedArr, 0);
+    /**
+     * Writes the most recent {@link #HISTORY_JSON_SNAPSHOT_LIMIT} entries as a read-only
+     * JSON snapshot to {@code history.json}. Never reads back external edits.
+     */
+    public boolean exportSnapshotToJsonFile() {
+        return exportSnapshotToJsonFile(0L);
     }
 
-    public boolean saveHistoryToJsonFile(JSONArray cachedArr, long expectedRevision) {
+    boolean exportSnapshotToJsonFile(long expectedRevision) {
         File file = mHistoryJsonFile;
         if (file == null) return false;
-        JSONArray arr = cachedArr;
-        if (arr == null) {
-            List<BrowserDataStore.EntryItem> list = loadHistory();
-            arr = new JSONArray();
-            for (BrowserDataStore.EntryItem item : list) {
-                if (item == null) continue;
-                try {
-                    JSONObject o = new JSONObject();
-                    o.put("title", item.title);
-                    o.put("url", item.url);
-                    o.put("time", item.time);
-                    arr.put(o);
-                } catch (Exception ignored) {}
+
+        List<BrowserDataStore.EntryItem> snapshotItems;
+        synchronized (mDbLock) {
+            ensureMigratedLocked();
+            if (expectedRevision > 0L && expectedRevision < mHistoryRevision.get()) {
+                return false;
             }
+            snapshotItems = mBackend.queryPage(HISTORY_JSON_SNAPSHOT_LIMIT, 0, null);
         }
+
+        JSONArray arr = new JSONArray();
+        for (int i = 0; i < snapshotItems.size(); i++) {
+            BrowserDataStore.EntryItem item = snapshotItems.get(i);
+            if (item == null || TextUtils.isEmpty(item.url)) continue;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("title", item.title);
+                o.put("url", item.url);
+                o.put("time", item.time);
+                arr.put(o);
+            } catch (Exception ignored) {}
+        }
+
         synchronized (mFileLock) {
             file = mHistoryJsonFile;
             if (file == null) return false;
-            if (expectedRevision > 0 && expectedRevision < mHistoryRevision.get()) {
-                // A newer history write or clearHistory() superseded this async snapshot
+            if (expectedRevision > 0L && expectedRevision < mHistoryRevision.get()) {
                 return false;
             }
             try {
@@ -257,156 +370,100 @@ public class HistoryRepository {
                     formatted = arr.toString();
                 }
                 AcidIo.writeFileUtf8(file, formatted);
-                mLastSyncedJson = formatted.trim();
-                synchronized (this) {
-                    if (expectedRevision <= 0 || expectedRevision == mHistoryRevision.get()) {
-                        prefs().edit().putBoolean(PREF_HISTORY_PENDING_SYNC, false).apply();
-                    }
-                }
                 return true;
             } catch (Exception e) {
-                Log.w(TAG, "Failed to save history to " + file, e);
+                Log.w(TAG, "Failed to export history snapshot to " + file, e);
                 return false;
             }
         }
     }
 
-    public boolean reloadHistoryFromObserver() {
-        return reloadHistoryInternal(false, true);
-    }
-
-    public boolean reloadHistoryFromJsonFile() {
-        return reloadHistoryInternal(false, false);
-    }
-
-    public boolean reloadHistoryFromJsonFile(boolean forceOverwritePending) {
-        return reloadHistoryInternal(forceOverwritePending, false);
-    }
-
-    private boolean reloadHistoryInternal(boolean forceOverwritePending, boolean checkObserverBaseline) {
-        synchronized (mFileLock) {
-            File file = mHistoryJsonFile;
-            if (file == null || !file.exists()) return false;
-            if (!forceOverwritePending) {
-                synchronized (this) {
-                    if (prefs().getBoolean(PREF_HISTORY_PENDING_SYNC, false)) {
-                        return false;
-                    }
-                }
-            }
-            try {
-                String jsonStr = AcidIo.readFileUtf8(file).trim();
-                if (jsonStr.isEmpty()) return false;
-                if (checkObserverBaseline && jsonStr.equals(mLastSyncedJson)) {
-                    return false;
-                }
-
-                JSONArray arr = new JSONArray(jsonStr);
-                List<BrowserDataStore.EntryItem> list = new ArrayList<BrowserDataStore.EntryItem>();
-                for (int i = 0; i < arr.length(); i++) {
-                    BrowserDataStore.EntryItem item = decodeHistoryEntry(arr.optJSONObject(i), i);
-                    if (item != null) list.add(item);
-                }
-
-                JSONArray next = new JSONArray();
-                for (BrowserDataStore.EntryItem item : list) {
-                    JSONObject o = new JSONObject();
-                    o.put("title", item.title);
-                    o.put("url", item.url);
-                    o.put("time", item.time);
-                    next.put(o);
-                }
-                synchronized (this) {
-                    mHistoryRevision.incrementAndGet();
-                    String encoded = next.toString();
-                    mCachedHistory = new ArrayList<BrowserDataStore.EntryItem>(list);
-                    mCachedHistoryRaw = encoded;
-                    prefs()
-                        .edit()
-                        .putString(PREF_HISTORY, encoded)
-                        .putBoolean(PREF_HISTORY_PENDING_SYNC, false)
-                        .apply();
-                }
-                mLastSyncedJson = jsonStr;
-            } catch (Exception e) {
-                Log.w(TAG, "Failed to reload history from " + file + ": " + e.getMessage(), e);
-                return false;
-            }
-        }
-
-        dispatchCallback(new Runnable() {
-            @Override
-            public void run() {
-                if (mHistoryChangedListener != null) {
-                    mHistoryChangedListener.onHistoryChanged();
-                }
-            }
-        });
-        return true;
-    }
-
-    public void recordHistory(String url, String title, boolean incognitoMode) {
-        if (incognitoMode) return;
-        if (url == null || url.isEmpty() || url.equals(BrowserController.HOME_URL)
-            || url.contains("/acid_workspace/homepage/index.html")
-            || "acid://home".equalsIgnoreCase(url) || "about:home".equalsIgnoreCase(url)) {
+    private void dispatchSnapshotExport(final long rev, boolean debounce) {
+        if (mHistoryJsonFile == null) return;
+        if (debounce) {
+            scheduleDebouncedSnapshotExport(rev);
             return;
         }
-        final JSONArray snapshot;
-        final long rev;
-        synchronized (this) {
-            SharedPreferences prefs = prefs();
-            List<BrowserDataStore.EntryItem> existing = getOrLoadHistoryLocked(prefs);
-            long now = System.currentTimeMillis();
-            String cleanTitle = TextUtils.isEmpty(title) ? url : title;
-            List<BrowserDataStore.EntryItem> updated = new ArrayList<BrowserDataStore.EntryItem>(
-                Math.min(existing.size() + 1, MAX_HISTORY_RETENTION_ENTRIES)
-            );
-            updated.add(new BrowserDataStore.EntryItem(cleanTitle, url, now));
-            for (int i = 0; i < existing.size() && updated.size() < MAX_HISTORY_RETENTION_ENTRIES; i++) {
-                BrowserDataStore.EntryItem item = existing.get(i);
-                if (item != null && !url.equals(item.url)) {
-                    updated.add(item);
+        if (AcidAsync.isMainThread()) {
+            AcidAsync.runSerialized(new Runnable() {
+                @Override
+                public void run() {
+                    exportSnapshotToJsonFile(rev);
                 }
-            }
+            });
+        } else {
+            exportSnapshotToJsonFile(rev);
+        }
+    }
 
-            JSONArray next = new JSONArray();
-            try {
-                for (int i = 0; i < updated.size(); i++) {
-                    BrowserDataStore.EntryItem item = updated.get(i);
-                    JSONObject o = new JSONObject();
-                    o.put("title", item.title);
-                    o.put("url", item.url);
-                    o.put("time", item.time);
-                    next.put(o);
+    private void scheduleDebouncedSnapshotExport(final long rev) {
+        if (mHistoryJsonFile == null) return;
+        try {
+            Looper main = Looper.getMainLooper();
+            if (main != null) {
+                synchronized (mDebounceLock) {
+                    if (mDebounceHandler == null || mDebounceHandler.getLooper() != main) {
+                        mDebounceHandler = new Handler(main);
+                    }
+                    if (mPendingSnapshotRunnable != null) {
+                        mDebounceHandler.removeCallbacks(mPendingSnapshotRunnable);
+                    }
+                    mPendingSnapshotRunnable = new Runnable() {
+                        @Override
+                        public void run() {
+                            AcidAsync.runSerialized(new Runnable() {
+                                @Override
+                                public void run() {
+                                    exportSnapshotToJsonFile(rev);
+                                }
+                            });
+                        }
+                    };
+                    mDebounceHandler.postDelayed(mPendingSnapshotRunnable, SNAPSHOT_DEBOUNCE_MS);
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "Failed to encode history entry: " + url, e);
                 return;
             }
-
-            rev = mHistoryRevision.incrementAndGet();
-            String encoded = next.toString();
-            mCachedHistory = updated;
-            mCachedHistoryRaw = encoded;
-            prefs
-                .edit()
-                .putString(PREF_HISTORY, encoded)
-                .putBoolean(PREF_HISTORY_PENDING_SYNC, true)
-                .apply();
-            snapshot = next;
+        } catch (Throwable ignored) {
+            // Headless JVM environment where Looper is stubbed
         }
+        exportSnapshotToJsonFile(rev);
+    }
 
-        dispatchJsonSave(snapshot, rev);
+    private void cancelPendingDebouncedSnapshot() {
+        synchronized (mDebounceLock) {
+            if (mDebounceHandler != null && mPendingSnapshotRunnable != null) {
+                try {
+                    mDebounceHandler.removeCallbacks(mPendingSnapshotRunnable);
+                } catch (Throwable ignored) {}
+                mPendingSnapshotRunnable = null;
+            }
+        }
+    }
 
-        dispatchCallback(new Runnable() {
-            @Override
-            public void run() {
-                if (mHistoryChangedListener != null) {
-                    mHistoryChangedListener.onHistoryChanged();
+    public void close() {
+        cancelPendingDebouncedSnapshot();
+        synchronized (mDbLock) {
+            mBackend.close();
+        }
+    }
+
+    private static List<BrowserDataStore.EntryItem> decodeLegacyHistoryJson(String raw, String sourceLabel) {
+        List<BrowserDataStore.EntryItem> out = new ArrayList<BrowserDataStore.EntryItem>();
+        Set<String> seenUrls = new HashSet<String>();
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                BrowserDataStore.EntryItem item = decodeHistoryEntry(arr.optJSONObject(i), i);
+                if (item != null && seenUrls.add(item.url)) {
+                    out.add(item);
                 }
             }
-        });
+        } catch (JSONException e) {
+            Log.w(TAG, "Legacy history from " + sourceLabel + " is malformed; migrating recovered entries", e);
+        } catch (Exception e) {
+            Log.w(TAG, "Unexpected error decoding legacy history from " + sourceLabel, e);
+        }
+        return out;
     }
 
     private static BrowserDataStore.EntryItem decodeHistoryEntry(JSONObject o, int index) {
@@ -419,7 +476,7 @@ public class HistoryRepository {
             Log.w(TAG, "history[" + index + "] has no usable url; skipped");
             return null;
         }
-        long time = o.optLong("time", 0);
+        long time = o.optLong("time", 0L);
         return new BrowserDataStore.EntryItem(o.optString("title", url), url, time);
     }
 }

@@ -234,8 +234,13 @@ public final class TestRunner {
         });
 
         // 36. Audit Batch-3 Performance & Dead-Code Cleanup Regressions
-        run("36. Audit Batch-3 Perf & Cleanup: Streaming Read/Edit Cap, AdBlock Batched CSS Cache, History Cache Coherence, AcidLocale ASCII Fast-Path & AcidAsync Error Guard", new TestCase() {
+        run("36. Audit Batch-3 Perf & Cleanup: Streaming Read/Edit Cap, AdBlock Batched CSS Cache, History Repo Deduplication, AcidLocale ASCII Fast-Path & AcidAsync Error Guard", new TestCase() {
             @Override public void execute() throws Exception { testAuditBatch3PerfAndCleanup(); }
+        });
+
+        // 37. Unlimited SQLite History, Seamless Idempotent Migration, Pagination & One-Way Snapshot
+        run("37. Unlimited History & Migration: >2500 Retention, One-Time Idempotent Migration/Retry, Pagination/Search/LIKE-Escape, Chunked Delete & 1000-Entry Snapshot", new TestCase() {
+            @Override public void execute() throws Exception { testUnlimitedHistorySqliteMigrationAndPagination(); }
         });
 
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
@@ -1246,8 +1251,7 @@ public final class TestRunner {
             HistoryRepository repo = new HistoryRepository(null, new InMemoryPrefs(), histFile);
             repo.recordHistory("https://example.com/1", "Page 1", false);
             repo.clearHistory();
-            JSONArray staleSnapshot = new JSONArray("[{\"title\":\"Stale\",\"url\":\"https://stale.example\",\"time\":1}]");
-            boolean staleSaved = repo.saveHistoryToJsonFile(staleSnapshot, 1L);
+            boolean staleSaved = repo.exportSnapshotToJsonFile(1L);
             assertTrue(!staleSaved, "Stale revision snapshot must be rejected after clearHistory()");
             assertEquals(0, Integer.valueOf(repo.loadHistory().size()), "Cleared history remains empty");
         } finally {
@@ -1710,7 +1714,7 @@ public final class TestRunner {
             InMemoryPrefs prefs = new InMemoryPrefs();
             prefs.edit()
                 .putString(HistoryRepository.PREF_HISTORY, "[{\"title\":\"New\",\"url\":\"https://new.example\",\"time\":200}]")
-                .putBoolean(HistoryRepository.PREF_HISTORY_PENDING_SYNC, true)
+                .putBoolean("history_pending_json_sync", true)
                 .putString(BookmarkRepository.PREF_BOOKMARKS, "[{\"title\":\"NewBm\",\"url\":\"https://new-bm.example\"}]")
                 .putBoolean(BookmarkRepository.PREF_BOOKMARKS_PENDING_SYNC, true)
                 .apply();
@@ -1720,10 +1724,11 @@ public final class TestRunner {
             ds.syncBookmarksJsonFile();
 
             List<BrowserDataStore.EntryItem> hist = ds.loadHistory();
-            assertEquals(1, Integer.valueOf(hist.size()), "Pending-sync history count preserved");
-            assertEquals("https://new.example", hist.get(0).url, "Newer SharedPreferences history must not be clobbered by stale history.json");
-            assertTrue(AcidIo.readFileUtf8(historyFile).contains("https://new.example"), "history.json catches up from pending SharedPreferences");
-            assertTrue(!prefs.getBoolean(HistoryRepository.PREF_HISTORY_PENDING_SYNC, true), "Pending history sync flag cleared once flushed");
+            assertEquals(1, Integer.valueOf(hist.size()), "Migrated history count preserved");
+            assertEquals("https://new.example", hist.get(0).url, "Legacy SharedPreferences history must not be clobbered by stale history.json");
+            assertTrue(AcidIo.readFileUtf8(historyFile).contains("https://new.example"), "One-way history.json snapshot catches up from migrated store");
+            assertTrue(!prefs.contains(HistoryRepository.PREF_HISTORY), "Legacy PREF_HISTORY key cleaned up after migration");
+            assertTrue(!prefs.contains("history_pending_json_sync"), "Legacy pending history sync flag cleaned up after migration");
 
             List<BrowserDataStore.EntryItem> bms = ds.loadBookmarks();
             assertEquals(1, Integer.valueOf(bms.size()), "Pending-sync bookmark count preserved");
@@ -2281,13 +2286,15 @@ public final class TestRunner {
             hOut.write(extHist.toString(2).getBytes(StandardCharsets.UTF_8));
             hOut.close();
 
-            repoPrefs.edit().putBoolean(HistoryRepository.PREF_HISTORY_PENDING_SYNC, true).apply();
-            assertTrue(!repoStore.reloadHistoryFromJsonFile(false),
-                "Non-forced history reload respects PENDING_SYNC");
-            assertTrue(repoStore.reloadHistoryFromJsonFile(true),
-                "Force-overwrite history reload applies external history.json");
-            assertEquals(1, Integer.valueOf(repoStore.loadHistory().size()),
-                "Forced history reload applied updated file");
+            // history.json is a one-way read-only snapshot; external edits must not clobber store
+            repoStore.syncHistoryJsonFile();
+            List<BrowserDataStore.EntryItem> afterSync = repoStore.loadHistory();
+            assertEquals(1, Integer.valueOf(afterSync.size()),
+                "One-way snapshot sync keeps authoritative history intact");
+            assertEquals("https://inmem.hist.test/", afterSync.get(0).url,
+                "External edit to history.json does not overwrite authoritative history");
+            assertTrue(AcidIo.readFileUtf8(hFile).contains("https://inmem.hist.test/"),
+                "syncHistoryJsonFile restores read-only snapshot from authoritative history");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(repoDir);
         }
@@ -4820,9 +4827,9 @@ public final class TestRunner {
             assertEquals(Integer.valueOf(2), Integer.valueOf(remHist.size()), "2 history items remain");
             assertEquals("https://h4.test", remHist.get(0).url, "Newest remaining history entry preserved");
             assertEquals("https://h2.test", remHist.get(1).url, "Older remaining history entry preserved");
-            assertTrue(store.reloadHistoryFromJsonFile(true), "history.json synced cleanly after batch delete");
-            assertEquals(Integer.valueOf(2), Integer.valueOf(store.loadHistory().size()),
-                "history.json matches remaining count");
+            JSONArray syncedHistJson = new JSONArray(AcidIo.readFileUtf8(store.getHistoryJsonFile()));
+            assertEquals(Integer.valueOf(2), Integer.valueOf(syncedHistJson.length()),
+                "history.json snapshot matches remaining count after batch delete");
 
             // 3. Downloads batch delete & shared-filename physical protection
             File keepFile = new File(dlDir, "keep.zip");
@@ -6532,7 +6539,7 @@ public final class TestRunner {
             "Global selectors are batched & deduplicated instead of repeating 107-byte declarations");
         assertTrue(builtCss.contains(".banner-top {"), "Domain-scoped hiding rule preserved");
 
-        // 3. HistoryRepository in-memory cache coherence across mutations & external prefs edit
+        // 3. HistoryRepository deduplication, title update on revisit, pagination & clearHistory
         File histDir = new File("build/test_b3_hist_cache");
         SkillStorageVault.deleteRecursiveSafe(histDir);
         histDir.mkdirs();
@@ -6543,18 +6550,13 @@ public final class TestRunner {
             hRepo.recordHistory("https://two.test", "Two", false);
             hRepo.recordHistory("https://one.test", "One Updated", false);
             List<BrowserDataStore.EntryItem> items = hRepo.loadHistory();
-            assertEquals(Integer.valueOf(2), Integer.valueOf(items.size()), "Cached history deduplicates URLs");
-            assertEquals("One Updated", items.get(0).title, "Most recent entry at index 0");
-            // External prefs mutation must automatically invalidate cached raw string
-            hp.edit().putString(HistoryRepository.PREF_HISTORY,
-                "[{\"title\":\"External\",\"url\":\"https://ext.test\",\"time\":123}]").apply();
-            List<BrowserDataStore.EntryItem> refreshed = hRepo.loadHistory();
-            assertEquals(Integer.valueOf(1), Integer.valueOf(refreshed.size()),
-                "History cache detects external SharedPreferences updates");
-            assertEquals("https://ext.test", refreshed.get(0).url, "External entry loaded cleanly");
+            assertEquals(Integer.valueOf(2), Integer.valueOf(items.size()), "History repository deduplicates URLs");
+            assertEquals("One Updated", items.get(0).title, "Most recent revisited entry promoted to index 0");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(hRepo.loadHistoryPage(1, 1, null).size()),
+                "Paginated history slice returns exact requested page");
             hRepo.clearHistory();
             assertEquals(Integer.valueOf(0), Integer.valueOf(hRepo.loadHistory().size()),
-                "clearHistory updates cache to empty");
+                "clearHistory empties repository cleanly");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(histDir);
         }
@@ -6588,5 +6590,161 @@ public final class TestRunner {
         assertTrue(errLatch.await(3, TimeUnit.SECONDS), "AcidAsync Error callback fires without hanging");
         assertTrue(caughtErr[0] != null && caughtErr[0].getCause() instanceof AssertionError,
             "AcidAsync wraps Error and forwards to callback.onError");
+    }
+
+    static void testUnlimitedHistorySqliteMigrationAndPagination() throws Exception {
+        File dir = new File("build/test_s37_history");
+        SkillStorageVault.deleteRecursiveSafe(dir);
+        dir.mkdirs();
+        try {
+            // 1. Unlimited retention (>2,500 entries) + bounded one-way 1,000-entry history.json snapshot
+            InMemoryPrefs bulkPrefs = new InMemoryPrefs();
+            HistoryRepository bulkRepo = new HistoryRepository(null, bulkPrefs, null);
+            final int totalEntries = 2500;
+            for (int i = 0; i < totalEntries; i++) {
+                bulkRepo.recordHistory("https://site.test/page/" + i, "Page #" + i, false);
+            }
+            assertEquals(Integer.valueOf(totalEntries), Integer.valueOf(bulkRepo.getHistoryCount(null)),
+                "History retains >2,000 entries without artificial truncation");
+            assertEquals(Integer.valueOf(totalEntries), Integer.valueOf(bulkRepo.loadHistory().size()),
+                "loadHistory() returns full unlimited history count");
+
+            File snapshotFile = new File(dir, "history_bulk.json");
+            bulkRepo.setJsonFile(snapshotFile);
+            bulkRepo.syncJsonFile();
+            JSONArray snapArr = new JSONArray(AcidIo.readFileUtf8(snapshotFile));
+            assertEquals(Integer.valueOf(HistoryRepository.HISTORY_JSON_SNAPSHOT_LIMIT),
+                Integer.valueOf(snapArr.length()),
+                "One-way history.json snapshot is capped at 1,000 recent entries");
+            assertEquals("https://site.test/page/" + (totalEntries - 1),
+                snapArr.getJSONObject(0).getString("url"),
+                "Snapshot index 0 is the most recent visit");
+
+            // External tampering with history.json must never corrupt stored history
+            AcidIo.writeFileUtf8Safe(snapshotFile, "[{\"title\":\"Tampered\",\"url\":\"https://evil.test\",\"time\":1}]");
+            bulkRepo.syncJsonFile();
+            assertEquals(Integer.valueOf(totalEntries), Integer.valueOf(bulkRepo.getHistoryCount(null)),
+                "External edit to history.json does not alter authoritative history");
+            assertEquals(Integer.valueOf(HistoryRepository.HISTORY_JSON_SNAPSHOT_LIMIT),
+                Integer.valueOf(new JSONArray(AcidIo.readFileUtf8(snapshotFile)).length()),
+                "syncJsonFile re-exports authoritative snapshot");
+
+            // 2. Seamless one-time migration: failure retry safety + dedup + order preservation + prefs cleanup
+            String legacyJson = "["
+                + "{\"title\":\"Newest Tie\",\"url\":\"https://tie-1.test\",\"time\":5000},"
+                + "{\"title\":\"Second Tie\",\"url\":\"https://tie-2.test\",\"time\":5000},"
+                + "{\"title\":\"Duplicate Older\",\"url\":\"https://tie-1.test\",\"time\":1000},"
+                + "{\"title\":\"Missing URL\",\"url\":\"\",\"time\":999},"
+                + "{\"title\":\"Oldest\",\"url\":\"https://oldest.test\",\"time\":1000}"
+                + "]";
+            InMemoryPrefs migPrefs = new InMemoryPrefs();
+            migPrefs.edit()
+                .putString(HistoryRepository.PREF_HISTORY, legacyJson)
+                .putBoolean("history_pending_json_sync", true)
+                .apply();
+
+            final HistoryStoreBackend failingBackend = new HistoryStoreBackend() {
+                @Override public void upsert(String u, String t, long ts) {}
+                @Override public void upsertBatchIfAbsent(List<BrowserDataStore.EntryItem> e) {
+                    throw new RuntimeException("simulated disk full");
+                }
+                @Override public List<BrowserDataStore.EntryItem> queryPage(int l, int o, String q) { return Collections.emptyList(); }
+                @Override public List<BrowserDataStore.EntryItem> queryAll() { return Collections.emptyList(); }
+                @Override public int count(String q) { return 0; }
+                @Override public Set<String> findExistingUrls(Set<String> c) { return Collections.emptySet(); }
+                @Override public int deleteByUrls(Set<String> u) { return 0; }
+                @Override public void clear() {}
+                @Override public boolean isMigrated() { return false; }
+                @Override public void markMigrated() { throw new AssertionError("must not mark migrated on failure"); }
+                @Override public void close() {}
+            };
+            HistoryRepository failRepo = HistoryRepository.createWithBackend(failingBackend, migPrefs, null);
+            boolean threw = false;
+            try {
+                failRepo.loadHistory();
+            } catch (RuntimeException expected) {
+                threw = true;
+            }
+            assertTrue(threw, "Transient migration error propagates without silently dropping data");
+            assertEquals(legacyJson, migPrefs.getString(HistoryRepository.PREF_HISTORY, null),
+                "Legacy PREF_HISTORY preserved untouched when migration fails");
+
+            HistoryStoreBackend.InMemoryHistoryBackend healthyBackend = new HistoryStoreBackend.InMemoryHistoryBackend();
+            HistoryRepository migRepo = HistoryRepository.createWithBackend(healthyBackend, migPrefs, null);
+            List<BrowserDataStore.EntryItem> migrated = migRepo.loadHistory();
+            assertEquals(Integer.valueOf(3), Integer.valueOf(migrated.size()),
+                "Migration recovers 3 valid unique entries (deduped & skipped empty URL)");
+            assertEquals("https://tie-1.test", migrated.get(0).url, "Equal-timestamp newest entry preserved at index 0");
+            assertEquals("Newest Tie", migrated.get(0).title, "Newest title retained over duplicate older entry");
+            assertEquals("https://tie-2.test", migrated.get(1).url, "Equal-timestamp order preserved at index 1");
+            assertEquals("https://oldest.test", migrated.get(2).url, "Oldest entry at index 2");
+            assertTrue(healthyBackend.isMigrated(), "Backend marked migrated after commit");
+            assertTrue(!migPrefs.contains(HistoryRepository.PREF_HISTORY),
+                "Legacy PREF_HISTORY removed after successful migration");
+            assertTrue(!migPrefs.contains("history_pending_json_sync"),
+                "Legacy pending sync key removed after successful migration");
+
+            // Fallback migration from history.json when legacy SharedPreferences is empty
+            File fallbackFile = new File(dir, "fallback_history.json");
+            AcidIo.writeFileUtf8Safe(fallbackFile,
+                "[{\"title\":\"From File\",\"url\":\"https://file-fallback.test\",\"time\":777}]");
+            HistoryRepository fallbackRepo = new HistoryRepository(null, new InMemoryPrefs(), fallbackFile);
+            List<BrowserDataStore.EntryItem> fbItems = fallbackRepo.loadHistory();
+            assertEquals(Integer.valueOf(1), Integer.valueOf(fbItems.size()),
+                "Empty legacy prefs falls back to existing history.json on one-time migration");
+            assertEquals("https://file-fallback.test", fbItems.get(0).url, "Fallback entry migrated cleanly");
+
+            // 3. Pagination, search, SQL LIKE escaping, findExistingUrls & >500 chunked batch delete
+            assertEquals("100\\%\\_\\\\test", HistoryStoreBackend.SqlUtils.escapeLikePattern("100%_\\test"),
+                "SQL LIKE escape helper escapes %, _, and backslash");
+
+            HistoryRepository pageRepo = new HistoryRepository(null, new InMemoryPrefs(), null);
+            pageRepo.recordHistory("https://alpha.test/100%_raw", "Alpha 100%_Discount", false);
+            pageRepo.recordHistory("https://beta.test/docs", "中文文档指南", false);
+            for (int i = 0; i < 620; i++) {
+                pageRepo.recordHistory("https://bulk.del.test/" + i, "Bulk Item " + i, false);
+            }
+
+            assertEquals(Integer.valueOf(622), Integer.valueOf(pageRepo.getHistoryCount(null)),
+                "Total history count accurate");
+            List<BrowserDataStore.EntryItem> p1 = pageRepo.loadHistoryPage(40, 0, null);
+            List<BrowserDataStore.EntryItem> p2 = pageRepo.loadHistoryPage(40, 40, null);
+            assertEquals(Integer.valueOf(40), Integer.valueOf(p1.size()), "Page 1 returns 40 rows");
+            assertEquals(Integer.valueOf(40), Integer.valueOf(p2.size()), "Page 2 returns 40 rows");
+            assertEquals("https://bulk.del.test/619", p1.get(0).url, "Page 1 starts with newest");
+            assertEquals("https://bulk.del.test/579", p2.get(0).url, "Page 2 starts at exact offset 40");
+            assertEquals(Integer.valueOf(0), Integer.valueOf(pageRepo.loadHistoryPage(40, 1000, null).size()),
+                "Out-of-range offset returns empty list");
+
+            // Case-insensitive search + CJK search + special char search
+            assertEquals(Integer.valueOf(1), Integer.valueOf(pageRepo.getHistoryCount("100%_discount")),
+                "Case-insensitive + special char search count exact");
+            assertEquals("https://alpha.test/100%_raw",
+                pageRepo.loadHistoryPage(10, 0, "100%_discount").get(0).url,
+                "Search returns matching entry");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(pageRepo.getHistoryCount("文档指南")),
+                "CJK search matches title");
+
+            // findExistingUrls + chunked batch delete (>500 URLs)
+            Set<String> probe = new HashSet<String>(Arrays.asList(
+                "https://alpha.test/100%_raw", "https://not-present.test"
+            ));
+            Set<String> existing = pageRepo.findExistingUrls(probe);
+            assertEquals(Integer.valueOf(1), Integer.valueOf(existing.size()), "findExistingUrls filters missing URLs");
+            assertTrue(existing.contains("https://alpha.test/100%_raw"), "findExistingUrls retains live URL");
+
+            Set<String> toDelete = new HashSet<String>();
+            for (int i = 0; i < 620; i++) {
+                toDelete.add("https://bulk.del.test/" + i);
+            }
+            toDelete.add("https://missing.test/none");
+            int deleted = pageRepo.removeHistoryByUrls(toDelete);
+            assertEquals(Integer.valueOf(620), Integer.valueOf(deleted),
+                "Chunked batch delete removes all 620 matching URLs");
+            assertEquals(Integer.valueOf(2), Integer.valueOf(pageRepo.getHistoryCount(null)),
+                "Exactly 2 non-deleted items remain");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(dir);
+        }
     }
 }

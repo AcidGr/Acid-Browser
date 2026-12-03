@@ -204,14 +204,13 @@ public class BrowserDataStore {
     }
 
     public synchronized void startWatchingSettingsFile() {
-        if (mSettingsJsonFile == null && mBookmarksJsonFile == null && mHistoryJsonFile == null) return;
+        if (mSettingsJsonFile == null && mBookmarksJsonFile == null) return;
         if (mFileObserver != null) {
             try { mFileObserver.stopWatching(); } catch (Exception e) {}
             mFileObserver = null;
         }
         try {
-            File targetFile = mSettingsJsonFile != null ? mSettingsJsonFile
-                : (mBookmarksJsonFile != null ? mBookmarksJsonFile : mHistoryJsonFile);
+            File targetFile = mSettingsJsonFile != null ? mSettingsJsonFile : mBookmarksJsonFile;
             File parent = targetFile.getParentFile();
             if (parent != null && parent.exists()) {
                 mFileObserver = new FileObserver(parent.getAbsolutePath(), FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
@@ -223,8 +222,6 @@ public class BrowserDataStore {
                             reloadSettingsFromObserver();
                         } else if ("bookmarks.json".equals(fileName)) {
                             mBookmarkRepo.reloadBookmarksFromObserver();
-                        } else if ("history.json".equals(fileName)) {
-                            mHistoryRepo.reloadHistoryFromObserver();
                         }
                     }
                 };
@@ -946,7 +943,7 @@ public class BrowserDataStore {
         return mBookmarkRepo.reloadBookmarksFromJsonFile(forceOverwritePending);
     }
 
-    public static final int MAX_HISTORY_RETENTION_ENTRIES = HistoryRepository.MAX_HISTORY_RETENTION_ENTRIES;
+    public static final int HISTORY_JSON_SNAPSHOT_LIMIT = HistoryRepository.HISTORY_JSON_SNAPSHOT_LIMIT;
 
     public void addBookmark(String title, String url) {
         mBookmarkRepo.addBookmark(title, url);
@@ -1000,6 +997,18 @@ public class BrowserDataStore {
         return mHistoryRepo.loadHistory();
     }
 
+    public List<EntryItem> loadHistoryPage(int limit, int offset, String searchQuery) {
+        return mHistoryRepo.loadHistoryPage(limit, offset, searchQuery);
+    }
+
+    public int getHistoryCount(String searchQuery) {
+        return mHistoryRepo.getHistoryCount(searchQuery);
+    }
+
+    public Set<String> findExistingHistoryUrls(Set<String> candidateUrls) {
+        return mHistoryRepo.findExistingUrls(candidateUrls);
+    }
+
     public void clearHistory() {
         mHistoryRepo.clearHistory();
         clearTabSession();
@@ -1011,10 +1020,6 @@ public class BrowserDataStore {
 
     public int removeHistoryItems(Set<String> urls) {
         return mHistoryRepo.removeHistoryByUrls(urls);
-    }
-
-    public boolean reloadHistoryFromJsonFile(boolean forceOverwritePending) {
-        return mHistoryRepo.reloadHistoryFromJsonFile(forceOverwritePending);
     }
 
     public void recordHistory(String url, String title, boolean incognitoMode) {

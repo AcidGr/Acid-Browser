@@ -1485,10 +1485,6 @@ public class AcidSandboxTools {
             if (store.reloadBookmarksFromJsonFile(true)) {
                 log("[BOOKMARKS] Live hot-reloaded bookmarks from bookmarks.json");
             }
-        } else if ("history.json".equals(name)) {
-            if (store.reloadHistoryFromJsonFile(true)) {
-                log("[HISTORY] Live hot-reloaded history from history.json");
-            }
         }
     }
 

@@ -112,6 +112,9 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
     private LinearLayout mActiveListContainer = null;
     private boolean mActiveContainerIsBookmarks = false;
     private int mRenderedCount = 0;
+    private int mHistoryTotalCount = 0;
+    private int mHistoryUnfilteredCount = 0;
+    private int mHistoryLoadedOffset = 0;
     private String mLastRenderedSectionKey = null;
     private View mLoadMoreFooterView = null;
     private int mRenderGeneration = 0;
@@ -121,6 +124,7 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
 
     private long mRenderStartOfToday = 0L;
     private long mRenderStartOfYesterday = 0L;
+    private long mRenderStartOfPast7Days = 0L;
     private SimpleDateFormat mTimeOnlyFmt = null;
     private SimpleDateFormat mMonthDayTimeFmt = null;
 
@@ -201,7 +205,7 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
         if (mSuppressStoreCallback || !isShowing() || mActiveTab != TAB_HISTORY) return;
         final int prevRendered = Math.max(INITIAL_BATCH_SIZE, mRenderedCount);
         final int scrollY = getScrollView() != null ? getScrollView().getScrollY() : 0;
-        mCachedTabEntries = mDataStore.loadHistory();
+        mHistoryUnfilteredCount = mDataStore.getHistoryCount(null);
         pruneStaleSelection(false);
         if (mActiveListContainer != null) {
             renderContainerEntries(mActiveListContainer, false, prevRendered);
@@ -235,7 +239,12 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
                 cancelPendingSearch();
                 mMultiSelectBar = null;
                 final boolean isBookmarks = (mActiveTab == TAB_BOOKMARKS);
-                mCachedTabEntries = isBookmarks ? mDataStore.loadBookmarks() : mDataStore.loadHistory();
+                if (isBookmarks) {
+                    mCachedTabEntries = mDataStore.loadBookmarks();
+                } else {
+                    mCachedTabEntries = Collections.emptyList();
+                    mHistoryUnfilteredCount = mDataStore.getHistoryCount(null);
+                }
                 pruneStaleSelection(isBookmarks);
 
                 // 1. Pinned Header: Tabs switcher
@@ -283,7 +292,9 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
                                 if (mPendingSearchRunnable != this || !isShowing()) return;
                                 mPendingSearchRunnable = null;
                                 mSearchQuery = q;
-                                getScrollView().scrollTo(0, 0);
+                                if (getScrollView() != null) {
+                                    getScrollView().scrollTo(0, 0);
+                                }
                                 renderContainerEntries(container, mActiveTab == TAB_BOOKMARKS);
                             }
                         };
@@ -467,12 +478,9 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
 
     private void pruneStaleSelection(boolean isBookmarks) {
         if (!mMultiSelectMode) return;
-        if (mCachedTabEntries == null || mCachedTabEntries.isEmpty()) {
-            resetMultiSelectState();
-            return;
-        }
         if (isBookmarks) {
-            if (mMultiSelectBookmarkSnapshot == null
+            if (mCachedTabEntries == null || mCachedTabEntries.isEmpty()
+                || mMultiSelectBookmarkSnapshot == null
                 || mMultiSelectBookmarkSnapshot.size() != mCachedTabEntries.size()) {
                 resetMultiSelectState();
                 return;
@@ -490,14 +498,14 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
                 }
             }
         } else {
-            Set<String> liveUrls = new LinkedHashSet<String>();
-            for (int i = 0; i < mCachedTabEntries.size(); i++) {
-                BrowserDataStore.EntryItem item = mCachedTabEntries.get(i);
-                if (item != null && !TextUtils.isEmpty(item.url)) {
-                    liveUrls.add(item.url);
-                }
+            if (mHistoryUnfilteredCount <= 0) {
+                resetMultiSelectState();
+                return;
             }
-            mSelectedHistoryUrls.retainAll(liveUrls);
+            if (!mSelectedHistoryUrls.isEmpty()) {
+                Set<String> liveUrls = mDataStore.findExistingHistoryUrls(mSelectedHistoryUrls);
+                mSelectedHistoryUrls.retainAll(liveUrls);
+            }
         }
     }
 
@@ -515,7 +523,7 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
                 }
             });
         } else {
-            if (mCachedTabEntries != null && !mCachedTabEntries.isEmpty()) {
+            if (mHistoryUnfilteredCount > 0) {
                 setAction(AcidIcons.ICON_MENU, "管理 / 清空", 0, new OnClickListener() {
                     @Override
                     public void onClick(View v) {
@@ -606,11 +614,14 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
     }
 
     private void enterMultiSelectMode(int preselectBookmarkIndex, String preselectHistoryUrl) {
-        if (mCachedTabEntries == null || mCachedTabEntries.isEmpty()) {
-            AcidFeedback.info(getContext(), mActiveTab == TAB_BOOKMARKS ? "暂无书签收藏" : "暂无历史浏览记录");
+        final boolean isBookmarks = (mActiveTab == TAB_BOOKMARKS);
+        boolean isEmpty = isBookmarks
+            ? (mCachedTabEntries == null || mCachedTabEntries.isEmpty())
+            : (mHistoryUnfilteredCount <= 0);
+        if (isEmpty) {
+            AcidFeedback.info(getContext(), isBookmarks ? "暂无书签收藏" : "暂无历史浏览记录");
             return;
         }
-        final boolean isBookmarks = (mActiveTab == TAB_BOOKMARKS);
         final int prevRendered = Math.max(INITIAL_BATCH_SIZE, mRenderedCount);
         final int scrollY = getScrollView() != null ? getScrollView().getScrollY() : 0;
 
@@ -998,12 +1009,50 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
         renderContainerEntries(container, isBookmarks, INITIAL_BATCH_SIZE);
     }
 
+    private String historyTimeBucketHeader(long time) {
+        if (time >= mRenderStartOfToday) return "今天";
+        if (time >= mRenderStartOfYesterday) return "昨天";
+        if (time >= mRenderStartOfPast7Days) return "最近 7 天";
+        return "更早以前";
+    }
+
+    private int getTotalDisplayCount() {
+        return mActiveContainerIsBookmarks
+            ? mPreparedEntries.size()
+            : Math.max(mPreparedEntries.size(), mHistoryTotalCount);
+    }
+
+    private int fetchNextHistoryPage(int limit) {
+        if (limit <= 0 || mHistoryLoadedOffset >= mHistoryTotalCount) return 0;
+        List<BrowserDataStore.EntryItem> page = mDataStore.loadHistoryPage(limit, mHistoryLoadedOffset, mSearchQuery);
+        if (page == null || page.isEmpty()) {
+            mHistoryTotalCount = mHistoryLoadedOffset;
+            return 0;
+        }
+        for (int i = 0; i < page.size(); i++) {
+            BrowserDataStore.EntryItem item = page.get(i);
+            if (item == null) continue;
+            mPreparedEntries.add(new PreparedEntry(
+                historyTimeBucketHeader(item.time),
+                item,
+                mHistoryLoadedOffset + i
+            ));
+        }
+        mHistoryLoadedOffset += page.size();
+        if (page.size() < limit && mHistoryLoadedOffset < mHistoryTotalCount) {
+            mHistoryTotalCount = mHistoryLoadedOffset;
+        }
+        return page.size();
+    }
+
     private void renderContainerEntries(LinearLayout container, boolean isBookmarks, int initialBatchSize) {
         final Context ctx = getContext();
         mRenderGeneration++;
         mActiveListContainer = container;
         mActiveContainerIsBookmarks = isBookmarks;
         mRenderedCount = 0;
+        mHistoryTotalCount = 0;
+        mHistoryLoadedOffset = 0;
         mLastRenderedSectionKey = null;
         mLoadMoreFooterView = null;
         mPendingLoadMorePosted = false;
@@ -1014,13 +1063,28 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
         long now = System.currentTimeMillis();
         mRenderStartOfToday = getStartOfDay(now);
         mRenderStartOfYesterday = mRenderStartOfToday - 86400000L;
+        mRenderStartOfPast7Days = mRenderStartOfToday - 6 * 86400000L;
         mTimeOnlyFmt = new SimpleDateFormat("HH:mm", Locale.getDefault());
         mMonthDayTimeFmt = new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault());
 
-        List<BrowserDataStore.EntryItem> rawList = mCachedTabEntries != null
-            ? mCachedTabEntries
-            : Collections.<BrowserDataStore.EntryItem>emptyList();
-        mPreparedEntries = buildPreparedEntries(rawList, isBookmarks, mSearchQuery, isBookmarks ? mActiveFolderFilter : null, now);
+        int firstBatch = Math.max(INITIAL_BATCH_SIZE, initialBatchSize);
+        if (isBookmarks) {
+            List<BrowserDataStore.EntryItem> rawList = mCachedTabEntries != null
+                ? mCachedTabEntries
+                : Collections.<BrowserDataStore.EntryItem>emptyList();
+            mPreparedEntries = buildPreparedEntries(rawList, true, mSearchQuery, mActiveFolderFilter, now);
+        } else {
+            mHistoryTotalCount = mDataStore.getHistoryCount(mSearchQuery);
+            if (mSearchQuery.trim().isEmpty()) {
+                mHistoryUnfilteredCount = mHistoryTotalCount;
+            } else {
+                mHistoryUnfilteredCount = mDataStore.getHistoryCount(null);
+            }
+            mPreparedEntries = new ArrayList<PreparedEntry>();
+            if (mHistoryTotalCount > 0) {
+                fetchNextHistoryPage(firstBatch);
+            }
+        }
 
         // Empty States
         if (mPreparedEntries.isEmpty()) {
@@ -1045,7 +1109,7 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
             return;
         }
 
-        appendNextBatch(Math.max(INITIAL_BATCH_SIZE, initialBatchSize));
+        appendNextBatch(firstBatch);
         if (mMultiSelectMode) {
             updateMultiSelectBarState(isBookmarks);
         }
@@ -1053,7 +1117,7 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
 
     private void scheduleLoadMoreBatch() {
         if (mPendingLoadMorePosted || mAppendingBatch) return;
-        if (mActiveListContainer == null || mRenderedCount >= mPreparedEntries.size()) return;
+        if (mActiveListContainer == null || mRenderedCount >= getTotalDisplayCount()) return;
         mPendingLoadMorePosted = true;
         final int expectedGen = mRenderGeneration;
         post(new Runnable() {
@@ -1069,7 +1133,7 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
 
     private void appendNextBatch(int batchSize) {
         if (mAppendingBatch || mActiveListContainer == null) return;
-        if (mRenderedCount >= mPreparedEntries.size()) return;
+        if (mRenderedCount >= getTotalDisplayCount()) return;
         mAppendingBatch = true;
         try {
             final Context ctx = getContext();
@@ -1077,7 +1141,14 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
                 mActiveListContainer.removeView(mLoadMoreFooterView);
                 mLoadMoreFooterView = null;
             }
-            int targetEnd = Math.min(mPreparedEntries.size(), mRenderedCount + Math.max(1, batchSize));
+            int safeBatch = Math.max(1, batchSize);
+            if (!mActiveContainerIsBookmarks) {
+                int needed = mRenderedCount + safeBatch;
+                if (needed > mPreparedEntries.size() && mHistoryLoadedOffset < mHistoryTotalCount) {
+                    fetchNextHistoryPage(needed - mPreparedEntries.size());
+                }
+            }
+            int targetEnd = Math.min(mPreparedEntries.size(), mRenderedCount + safeBatch);
             for (int i = mRenderedCount; i < targetEnd; i++) {
                 final PreparedEntry entry = mPreparedEntries.get(i);
                 String sectionKey = entry.folderKey != null
@@ -1121,9 +1192,13 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
                 mRenderedCount++;
             }
 
-            if (mRenderedCount < mPreparedEntries.size()) {
-                mLoadMoreFooterView = buildLoadMoreFooter(mRenderedCount, mPreparedEntries.size());
+            int totalDisplay = getTotalDisplayCount();
+            if (mRenderedCount < totalDisplay) {
+                mLoadMoreFooterView = buildLoadMoreFooter(mRenderedCount, totalDisplay);
                 mActiveListContainer.addView(mLoadMoreFooterView);
+            }
+            if (mMultiSelectMode) {
+                updateMultiSelectBarState(mActiveContainerIsBookmarks);
             }
         } finally {
             mAppendingBatch = false;
