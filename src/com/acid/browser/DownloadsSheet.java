@@ -89,6 +89,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
     private final DownloadCoordinator mDownloads;
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private Runnable mProgressPoller = null;
+    private int mPollGeneration = 0;
     /** Interval between download-status polls while the sheet is open. */
     private static final long PROGRESS_POLL_INTERVAL_MS = 500L;
 
@@ -243,9 +244,13 @@ public class DownloadsSheet extends AcidBottomSheetView {
 
     private void startProgressPolling() {
         stopProgressPolling();
+        final int pollGen = mPollGeneration;
         mProgressPoller = new Runnable() {
             @Override
             public void run() {
+                if (pollGen != mPollGeneration) {
+                    return;
+                }
                 if (!isShowing() || !isAttachedToWindow() || mDownloads == null) {
                     stopProgressPolling();
                     return;
@@ -259,7 +264,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
                 mDownloads.syncDownloadStatusAsync(new DownloadCoordinator.DownloadSyncCallback() {
                     @Override
                     public void onDownloadSyncDone(boolean anyActive) {
-                        if (!isShowing() || !isAttachedToWindow()) return;
+                        if (pollGen != mPollGeneration || !isShowing() || !isAttachedToWindow()) return;
                         refreshDownloadProgressInPlace();
                         if (!anyActive) {
                             // Nothing running any more: do one full rebuild so finished rows pick
@@ -301,6 +306,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
     }
 
     private void stopProgressPolling() {
+        mPollGeneration++;
         if (mProgressPoller != null) {
             mMainHandler.removeCallbacks(mProgressPoller);
             mProgressPoller = null;
@@ -929,11 +935,16 @@ public class DownloadsSheet extends AcidBottomSheetView {
                 holder.infoView.setTextColor(downloadSubtitleColor(it));
             }
             if (holder.progressBar != null) {
-                if (it.contentLength > 0) {
-                    holder.progressBar.setIndeterminate(false);
-                    holder.progressBar.setProgress(it.getProgressPercent());
-                } else {
-                    holder.progressBar.setIndeterminate(true);
+                boolean showProgress = it.status == DownloadManager.STATUS_RUNNING
+                    || it.status == DownloadManager.STATUS_PENDING;
+                holder.progressBar.setVisibility(showProgress ? View.VISIBLE : View.GONE);
+                if (showProgress) {
+                    if (it.contentLength > 0) {
+                        holder.progressBar.setIndeterminate(false);
+                        holder.progressBar.setProgress(it.getProgressPercent());
+                    } else {
+                        holder.progressBar.setIndeterminate(true);
+                    }
                 }
             }
             if (holder.iconView != null) {

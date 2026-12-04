@@ -211,18 +211,33 @@ assert.strictEqual(global.acidSloppyGlobalFromRequire, 4242,
     'Legacy sloppy-mode @require assigning undeclared variable must succeed inside runtime_shim.js');
 delete global.acidSloppyGlobalFromRequire;
 
-let unwrapExecCount = 0;
-const unwrapGuardKey = 'unwrap_once_test.user.js';
-const runUnwrapSnippet = () => {
-    window.__acidInjectedUserscripts = window.__acidInjectedUserscripts || {};
-    if (!window.__acidInjectedUserscripts[unwrapGuardKey]) {
-        window.__acidInjectedUserscripts[unwrapGuardKey] = true;
-        unwrapExecCount++;
-    }
-};
-runUnwrapSnippet();
-runUnwrapSnippet();
-assert.strictEqual(unwrapExecCount, 1, '@unwrap injection guard must prevent duplicate execution across onPageStarted/onPageFinished');
+const unwrapGuardKey = JSON.stringify('unwrap_once_test.user.js');
+const unwrapShimBlock = rawShim
+    .replaceAll('/*__GUARD_KEY__*/', unwrapGuardKey)
+    .replaceAll('/*__SAFE_SID__*/""', unwrapGuardKey)
+    .replaceAll('/*__SAFE_SID__*/', unwrapGuardKey)
+    .replaceAll('/*__SAFE_SECRET__*/""', JSON.stringify(''))
+    .replaceAll('/*__GM_INFO__*/{}', '{}');
+const shapedRealUnwrap =
+    'if (!window.__acidInjectedUserscripts || !window.__acidInjectedUserscripts[' + unwrapGuardKey + ']) {\n' +
+    unwrapShimBlock +
+    '\n  try { window.GM_info = GM_info; window.unsafeWindow = window; window.wrappedJSObject = window; } catch(e){}\n' +
+    '} catch(e) { throw e; }\n})();\n' +
+    '/* === @require dependencies === */\n' +
+    'window.__acidUnwrapReqCount = (window.__acidUnwrapReqCount || 0) + 1;\n;\n' +
+    '/* === Script Body (@unwrap: page scope) === */\n' +
+    'window.__acidUnwrapBodyCount = (window.__acidUnwrapBodyCount || 0) + 1;\n' +
+    '}\n';
+delete window.__acidUnwrapReqCount;
+delete window.__acidUnwrapBodyCount;
+eval(shapedRealUnwrap);
+eval(shapedRealUnwrap);
+assert.strictEqual(window.__acidUnwrapReqCount, 1,
+    '@unwrap guard using runtime_shim.js must prevent duplicate @require execution across repeated injections');
+assert.strictEqual(window.__acidUnwrapBodyCount, 1,
+    '@unwrap guard using runtime_shim.js must prevent duplicate script body execution across repeated injections');
+delete window.__acidUnwrapReqCount;
+delete window.__acidUnwrapBodyCount;
 console.log('✓ Case 5: runtime_shim.js non-strict @require compatibility & @unwrap idempotency guard');
 
 // Case 6: paginated observe(offset>0) resets stale refMap when viewportOnly changes
@@ -784,18 +799,22 @@ console.log('✓ Case 18: Inherited cursor:pointer descendants suppressed & zero
     }
     bodyEl.children = giantChildren;
     try {
-        const t0 = Date.now();
         const obs = bridge.observe({ includeSom: false, maxNodes: 400 });
-        const elapsedMs = Date.now() - t0;
         assert.strictEqual(obs.ok, true);
         assert.strictEqual(obs.budgetTruncated, true, 'Observe sets budgetTruncated=true when node budget exceeded');
         assert.ok(obs.compactText.includes('[SCAN_BUDGET_REACHED]'), 'compactText reports SCAN_BUDGET_REACHED notice');
-        assert.ok(elapsedMs < 50, 'Budget-capped observe finishes fast (<50ms, actual ' + elapsedMs + 'ms)');
+        const match = obs.compactText.match(/DOM scan capped \((\d+) nodes\)/);
+        assert.ok(match, 'SCAN_BUDGET_REACHED reports capped visitedNodes count');
+        const visitedCount = Number(match[1]);
+        assert.ok(visitedCount >= 400 && visitedCount <= 401,
+            'Scan halts deterministically right at maxNodes budget (actual: ' + visitedCount + ')');
+        assert.ok(obs.collapsed.total <= 400,
+            'Total collected elements stay within maxNodes budget (actual: ' + obs.collapsed.total + ')');
     } finally {
         bodyEl.children = [];
     }
 }
-console.log('✓ Case 19: observe() scan budget halts giant 5000-node tree cleanly in <50ms');
+console.log('✓ Case 19: observe() scan budget halts giant 5000-node tree deterministically at maxNodes cap');
 
 // Case 20: Explicit observe() cancels pending post-action SoM refresh timer (no duplicate rescan)
 {

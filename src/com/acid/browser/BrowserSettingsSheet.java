@@ -59,10 +59,6 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
         setRootPage(buildMainPage());
     }
 
-    public boolean isDarkMode() {
-        return mIsDarkMode;
-    }
-
     public void setMcpRunning(boolean running) {
         mIsMcpRunning = running;
     }
@@ -896,8 +892,13 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
             new AcidDialogs.InputSubmitListener() {
                 @Override
                 public boolean onSubmit(String input) {
+                    String trimmed = input != null ? input.trim() : "";
+                    if (!AcidHttp.isAllowedHttpUrl(trimmed.replace("%s", "test"))) {
+                        AcidFeedback.warn(ctx, "请输入有效的 http:// 或 https:// URL");
+                        return false;
+                    }
                     mDataStore.setSearchEngineIndex(BrowserDataStore.SEARCH_CUSTOM);
-                    mDataStore.setCustomSearchEngineUrl(input);
+                    mDataStore.setCustomSearchEngineUrl(trimmed);
                     refreshActivePage();
                     AcidFeedback.ok(ctx, "已保存自定义搜索引擎");
                     return true;
@@ -942,10 +943,17 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
             new AcidDialogs.InputSubmitListener() {
                 @Override
                 public boolean onSubmit(String input) {
+                    String trimmed = input != null ? input.trim() : "";
+                    boolean isBlank = "about:blank".equalsIgnoreCase(trimmed);
+                    if (!isBlank && !AcidHttp.isAllowedHttpUrl(trimmed)) {
+                        AcidFeedback.warn(ctx, "请输入有效的 http:// 或 https:// URL");
+                        return false;
+                    }
+                    String safeUrl = isBlank ? "about:blank" : trimmed;
                     mDataStore.setHomeType(BrowserDataStore.HOME_CUSTOM);
-                    mDataStore.setCustomHomeUrl(input);
+                    mDataStore.setCustomHomeUrl(safeUrl);
                     refreshActivePage();
-                    if (mListener != null) mListener.onHomeUrlChanged(BrowserDataStore.HOME_CUSTOM, input);
+                    if (mListener != null) mListener.onHomeUrlChanged(BrowserDataStore.HOME_CUSTOM, safeUrl);
                     AcidFeedback.ok(ctx, "已保存自定义主页");
                     return true;
                 }

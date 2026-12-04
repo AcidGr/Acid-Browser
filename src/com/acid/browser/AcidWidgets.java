@@ -550,14 +550,9 @@ public final class AcidWidgets {
         private View.OnLongClickListener mOnLongClick = null;
 
         // Exposed subviews after build() for in-place updates (e.g., download progress, script switch)
-        public LinearLayout rootCard;
         public AcidIcons.SvgIconView iconView;
         public TextView titleView;
         public TextView subtitleView;
-
-        public ListRow leadingIcon(int iconId, int iconColor) {
-            return leadingIcon(iconId, iconColor, 18);
-        }
 
         public ListRow leadingIcon(int iconId, int iconColor, int sizeDp) {
             mIconId = iconId;
@@ -568,18 +563,6 @@ public final class AcidWidgets {
 
         public ListRow leadingCustomView(View view) {
             mLeadingCustomView = view;
-            return this;
-        }
-
-        public ListRow leadingAvatar(Context ctx, String title, String url) {
-            mLeadingCustomView = AcidIcons.createLetterAvatar(
-                ctx, title, url, 34, AcidTheme.avatarColor(title), Color.WHITE
-            );
-            return this;
-        }
-
-        public ListRow leadingFavicon(Context ctx, boolean dark, android.graphics.Bitmap favicon, String title, String url) {
-            mLeadingCustomView = createFaviconAvatar(ctx, dark, favicon, title, url);
             return this;
         }
 
@@ -656,7 +639,6 @@ public final class AcidWidgets {
 
         public LinearLayout build(Context ctx, boolean dark) {
             LinearLayout card = listItemCard(ctx, dark, mSelected, mSelectedBorderColor);
-            rootCard = card;
 
             LinearLayout mainRow;
             if (mBottomView != null) {

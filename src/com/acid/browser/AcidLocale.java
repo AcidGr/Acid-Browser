@@ -221,7 +221,6 @@ public final class AcidLocale {
                 String tail = s.substring(open); // " (N)"
                 if ("全部会话".equals(prefix)) return "All Chats" + tail;
                 if ("已装载供应商".equals(prefix)) return "Configured Providers" + tail;
-                if ("默认供应商目录".equals(prefix)) return "Preset Providers" + tail;
                 if ("预设供应商".equals(prefix)) return "Preset Providers" + tail;
                 if ("全部书签".equals(prefix)) return "All Bookmarks" + tail;
                 if ("未分类".equals(prefix)) return "Uncategorized" + tail;
@@ -284,28 +283,34 @@ public final class AcidLocale {
         if (s.startsWith("加载技能 · ")) {
             return "Load skill · " + s.substring(7);
         }
-        if (s.startsWith("生成参数中 (") && s.endsWith(" 字符)")) {
-            String count = s.substring(7, s.length() - 4).trim();
-            return "Streaming args (" + count + " chars)";
+        String count = extractBetween(s, "生成参数中 (", " 字符)");
+        if (count != null) {
+            return "Streaming args (" + count.trim() + " chars)";
         }
         int streamGenIdx = s.indexOf(" · 生成参数中 (");
         if (streamGenIdx > 0 && s.endsWith(" 字符)")) {
-            String toolPrefix = s.substring(0, streamGenIdx);
-            String count = s.substring(streamGenIdx + 10, s.length() - 4).trim();
-            return toolPrefix + " · Streaming args (" + count + " chars)";
+            String streamCount = extractBetween(s.substring(streamGenIdx), " · 生成参数中 (", " 字符)");
+            if (streamCount != null) {
+                String toolPrefix = s.substring(0, streamGenIdx);
+                return toolPrefix + " · Streaming args (" + streamCount.trim() + " chars)";
+            }
         }
         if (s.endsWith(" · 正在准备参数...")) {
             return s.substring(0, s.length() - 12) + " · Preparing arguments...";
         }
-        if (s.startsWith("当前供应商 [") && s.contains("] 尚未配置 API Key！")) {
-            int close = s.indexOf("] 尚未配置 API Key！");
-            String pName = s.substring(7, close);
-            return "Provider [" + pName + "] has no API Key configured! Please set it in [Menu -> Model Configuration] or switch to another configured model.";
+        if (s.startsWith("当前供应商 [")) {
+            int close = s.indexOf("] 尚未配置 API Key！", 7);
+            if (close >= 7) {
+                String pName = s.substring(7, close);
+                return "Provider [" + pName + "] has no API Key configured! Please set it in [Menu -> Model Configuration] or switch to another configured model.";
+            }
         }
-        if (s.startsWith("已达到单次任务最大自主执行步数上限 (") && s.contains(" 步)")) {
-            int close = s.indexOf(" 步)");
-            String steps = s.substring(19, close);
-            return "Reached maximum autonomous step limit (" + steps + " steps). Agent paused to prevent infinite loops. Send a new message to continue.";
+        if (s.startsWith("已达到单次任务最大自主执行步数上限 (")) {
+            int close = s.indexOf(" 步)", 19);
+            if (close >= 19) {
+                String steps = s.substring(19, close);
+                return "Reached maximum autonomous step limit (" + steps + " steps). Agent paused to prevent infinite loops. Send a new message to continue.";
+            }
         }
         if (s.startsWith("请求异常: ")) {
             return "Request error: " + s.substring(6);
@@ -318,8 +323,9 @@ public final class AcidLocale {
             String mapped = EN_MAP.get(r);
             return "Human Takeover: " + (mapped != null ? mapped : r);
         }
-        if (s.startsWith("已拦截 ") && s.endsWith(" 次")) {
-            return "Blocked " + s.substring(4, s.length() - 2).trim() + " times";
+        String blockedTimes = extractBetween(s, "已拦截 ", " 次");
+        if (blockedTimes != null) {
+            return "Blocked " + blockedTimes.trim() + " times";
         }
         if (s.endsWith(" 次") && Character.isDigit(s.charAt(0))) {
             return s.substring(0, s.length() - 2).trim() + " times";
@@ -327,8 +333,9 @@ public final class AcidLocale {
         if (s.endsWith(" 条") && Character.isDigit(s.charAt(0))) {
             return s.substring(0, s.length() - 2).trim() + " rules";
         }
-        if (s.startsWith("已拦截 App 唤端跳转 (共 ") && s.endsWith(" 次)")) {
-            return "Blocked external app launch (" + s.substring(16, s.length() - 3).trim() + " total)";
+        String appHijackCount = extractBetween(s, "已拦截 App 唤端跳转 (共 ", " 次)");
+        if (appHijackCount != null) {
+            return "Blocked external app launch (" + appHijackCount.trim() + " total)";
         }
         if (s.startsWith("当前网页请求唤起外部应用「")) {
             return s.replace("当前网页请求唤起外部应用「", "This page wants to open external app \"")
@@ -344,15 +351,17 @@ public final class AcidLocale {
             return s.replace("上下文窗口: ", "Context Window: ")
                     .replace("提示词缓存命中: ", "Prompt Cache Hit: ");
         }
-        if (s.startsWith("已折叠 ") && s.endsWith(" 条更早历史记录 · 点击加载更多")) {
-            String n = s.substring(4, s.length() - 17).trim();
-            return n + " earlier messages folded · Tap to load more";
+        String foldedCount = extractBetween(s, "已折叠 ", " 条更早历史记录 · 点击加载更多");
+        if (foldedCount != null) {
+            return foldedCount.trim() + " earlier messages folded · Tap to load more";
         }
         if (s.endsWith(" 条消息") && s.contains(" · ")) {
             int idx = s.lastIndexOf(" · ");
-            String timePart = translateYesterdayPrefix(s.substring(0, idx));
-            String countPart = s.substring(idx + 3, s.length() - 4).trim();
-            return timePart + " · " + countPart + " msgs";
+            if (idx > 0 && idx + 3 <= s.length() - 4) {
+                String timePart = translateYesterdayPrefix(s.substring(0, idx));
+                String countPart = s.substring(idx + 3, s.length() - 4).trim();
+                return timePart + " · " + countPart + " msgs";
+            }
         }
         if (s.startsWith("昨天 ")) {
             return "Yesterday " + s.substring(3);
@@ -362,10 +371,10 @@ public final class AcidLocale {
             if ("新对话".equals(base)) base = "New Chat";
             return base + " (Current)";
         }
-        if (s.startsWith("确定删除对话「") && s.endsWith("」吗？删除后无法恢复。")) {
-            String name = s.substring(7, s.length() - 11);
-            if ("新对话".equals(name)) name = "New Chat";
-            return "Delete chat \"" + name + "\"? This cannot be undone.";
+        String delChatName = extractBetween(s, "确定删除对话「", "」吗？删除后无法恢复。");
+        if (delChatName != null) {
+            if ("新对话".equals(delChatName)) delChatName = "New Chat";
+            return "Delete chat \"" + delChatName + "\"? This cannot be undone.";
         }
         if (s.startsWith("默认搜索引擎已切换为: ")) {
             return "Default search engine switched to: " + tr(s.substring(12).trim());
@@ -399,15 +408,12 @@ public final class AcidLocale {
         if (s.startsWith("接口: ")) {
             return "Endpoint: " + s.substring(4).replace("(默认地址)", "(Default)");
         }
-        if (s.startsWith("已装载 ") && s.contains(" 个模型: ")) {
-            return s.replace("已装载 ", "Loaded ").replace(" 个模型: ", " models: ").replace(" 等", " etc.");
-        }
         if (s.contains(" 个模型: ") && Character.isDigit(s.charAt(0))) {
             return s.replace(" 个模型: ", " models: ").replace(" 等", " etc.");
         }
-        if (s.startsWith("连接成功！服务端返回 ") && s.endsWith(" 个可用模型")) {
-            String n = s.substring(11, s.length() - 6).trim();
-            return "Connected! Server returned " + n + " available models";
+        String connModelCount = extractBetween(s, "连接成功！服务端返回 ", " 个可用模型");
+        if (connModelCount != null) {
+            return "Connected! Server returned " + connModelCount.trim() + " available models";
         }
         if (s.startsWith("连接测试失败: ")) {
             return "Connection test failed: " + s.substring(8);
@@ -434,54 +440,58 @@ public final class AcidLocale {
         if (s.startsWith("配置 ")) {
             return "Configure " + s.substring(3);
         }
-        if (s.startsWith("选择要装载的模型 (共 ") && s.endsWith(" 个)")) {
-            String n = s.substring(12, s.length() - 3).trim();
-            return "Select models to load (" + n + " found)";
+        String foundModelCount = extractBetween(s, "选择要装载的模型 (共 ", " 个)");
+        if (foundModelCount != null) {
+            return "Select models to load (" + foundModelCount.trim() + " found)";
         }
-        if (s.startsWith("已添加 ") && s.endsWith(" 个模型")) {
-            String n = s.substring(4, s.length() - 4).trim();
-            return "Added " + n + " models";
+        String addedModelCount = extractBetween(s, "已添加 ", " 个模型");
+        if (addedModelCount != null) {
+            return "Added " + addedModelCount.trim() + " models";
         }
-        if (s.startsWith("未找到与 \"") && s.endsWith("\" 相关的记录")) {
-            return "No records matching \"" + s.substring(6, s.length() - 7) + "\"";
+        String notFoundQuery = extractBetween(s, "未找到与 \"", "\" 相关的记录");
+        if (notFoundQuery != null) {
+            return "No records matching \"" + notFoundQuery + "\"";
         }
-        if (s.startsWith("确定要删除书签「") && s.endsWith("」吗？")) {
-            return "Delete bookmark \"" + s.substring(8, s.length() - 3) + "\"?";
+        String delBmTitle = extractBetween(s, "确定要删除书签「", "」吗？");
+        if (delBmTitle != null) {
+            return "Delete bookmark \"" + delBmTitle + "\"?";
         }
-        if (s.startsWith("已导入 ") && s.contains(" 条书签")) {
+        if (s.startsWith("已导入 ")) {
             String rest = s.substring(4);
             int idx = rest.indexOf(" 条书签");
-            String added = rest.substring(0, idx).trim();
-            String tail = rest.substring(idx + 4);
-            if (tail.startsWith("（跳过 ") && tail.endsWith(" 条重复）")) {
-                String skipped = tail.substring(4, tail.length() - 5).trim();
-                return "Imported " + added + " bookmarks (" + skipped + " duplicates skipped)";
+            if (idx >= 0) {
+                String added = rest.substring(0, idx).trim();
+                String tail = rest.substring(idx + 4);
+                String skipped = extractBetween(tail, "（跳过 ", " 条重复）");
+                if (skipped != null) {
+                    return "Imported " + added + " bookmarks (" + skipped.trim() + " duplicates skipped)";
+                }
+                return "Imported " + added + " bookmarks";
             }
-            return "Imported " + added + " bookmarks";
         }
-        if (s.startsWith("没有新增书签（") && s.endsWith(" 条与现有书签重复）")) {
-            String skipped = s.substring(7, s.length() - 10).trim();
-            return "No new bookmarks (" + skipped + " duplicates skipped)";
+        String noNewBmSkipped = extractBetween(s, "没有新增书签（", " 条与现有书签重复）");
+        if (noNewBmSkipped != null) {
+            return "No new bookmarks (" + noNewBmSkipped.trim() + " duplicates skipped)";
         }
-        if (s.startsWith("已重命名文件夹 (") && s.endsWith(" 条书签)")) {
-            String count = s.substring(9, s.length() - 5).trim();
-            return "Renamed folder (" + count + " bookmarks)";
+        String renamedFolderCount = extractBetween(s, "已重命名文件夹 (", " 条书签)");
+        if (renamedFolderCount != null) {
+            return "Renamed folder (" + renamedFolderCount.trim() + " bookmarks)";
         }
-        if (s.startsWith("已解散文件夹 (") && s.endsWith(" 条书签)")) {
-            String count = s.substring(8, s.length() - 5).trim();
-            return "Dissolved folder (" + count + " bookmarks)";
+        String dissolvedFolderCount = extractBetween(s, "已解散文件夹 (", " 条书签)");
+        if (dissolvedFolderCount != null) {
+            return "Dissolved folder (" + dissolvedFolderCount.trim() + " bookmarks)";
         }
-        if (s.startsWith("已删除文件夹及 ") && s.endsWith(" 条书签")) {
-            String count = s.substring(8, s.length() - 4).trim();
-            return "Deleted folder and " + count + " bookmarks";
+        String deletedFolderCount = extractBetween(s, "已删除文件夹及 ", " 条书签");
+        if (deletedFolderCount != null) {
+            return "Deleted folder and " + deletedFolderCount.trim() + " bookmarks";
         }
-        if (s.startsWith("解散「") && s.endsWith("」后，书签将移至未分类。")) {
-            String name = s.substring(3, s.length() - 12);
-            return "Dissolving \"" + name + "\" moves its bookmarks to Uncategorized.";
+        String dissolveName = extractBetween(s, "解散「", "」后，书签将移至未分类。");
+        if (dissolveName != null) {
+            return "Dissolving \"" + dissolveName + "\" moves its bookmarks to Uncategorized.";
         }
-        if (s.startsWith("确定要删除文件夹「") && s.endsWith("」及其中的全部书签吗？此操作无法撤销。")) {
-            String name = s.substring(9, s.length() - 20);
-            return "Delete folder \"" + name + "\" and all bookmarks inside? This cannot be undone.";
+        String delFolderName = extractBetween(s, "确定要删除文件夹「", "」及其中的全部书签吗？此操作无法撤销。");
+        if (delFolderName != null) {
+            return "Delete folder \"" + delFolderName + "\" and all bookmarks inside? This cannot be undone.";
         }
         if (s.startsWith("导入书签失败: ")) {
             return "Failed to import bookmarks: " + s.substring(8);
@@ -501,47 +511,59 @@ public final class AcidLocale {
         if (s.startsWith("来源: ")) {
             return "Source: " + s.substring(4);
         }
-        if (s.startsWith("确定移除下载记录「") && s.endsWith("」吗？")) {
-            return "Remove download record \"" + s.substring(9, s.length() - 3) + "\"?";
+        String rmDlName = extractBetween(s, "确定移除下载记录「", "」吗？");
+        if (rmDlName != null) {
+            return "Remove download record \"" + rmDlName + "\"?";
         }
-        if (s.startsWith("已选择 ") && s.endsWith(" 项")) {
-            return "Selected " + s.substring(4, s.length() - 2).trim() + " items";
+        String selectedCount = extractBetween(s, "已选择 ", " 项");
+        if (selectedCount != null) {
+            return "Selected " + selectedCount.trim() + " items";
         }
-        if (s.startsWith("确定要删除选中的 ") && s.endsWith(" 条书签吗？此操作无法撤销。")) {
-            return "Delete " + s.substring(9, s.length() - 14).trim() + " selected bookmarks? This cannot be undone.";
+        String delSelBm = extractBetween(s, "确定要删除选中的 ", " 条书签吗？此操作无法撤销。");
+        if (delSelBm != null) {
+            return "Delete " + delSelBm.trim() + " selected bookmarks? This cannot be undone.";
         }
-        if (s.startsWith("已删除 ") && s.endsWith(" 条书签")) {
-            return "Deleted " + s.substring(4, s.length() - 4).trim() + " bookmarks";
+        String delBmCount = extractBetween(s, "已删除 ", " 条书签");
+        if (delBmCount != null) {
+            return "Deleted " + delBmCount.trim() + " bookmarks";
         }
-        if (s.startsWith("已将 ") && s.endsWith(" 条书签移至未分类")) {
-            return "Moved " + s.substring(3, s.length() - 9).trim() + " bookmarks to Uncategorized";
+        String movedUncatCount = extractBetween(s, "已将 ", " 条书签移至未分类");
+        if (movedUncatCount != null) {
+            return "Moved " + movedUncatCount.trim() + " bookmarks to Uncategorized";
         }
-        if (s.startsWith("已将 ") && s.contains(" 条书签移至「") && s.endsWith("」")) {
-            int idx = s.indexOf(" 条书签移至「");
-            String n = s.substring(3, idx).trim();
-            String folder = s.substring(idx + 7, s.length() - 1);
-            return "Moved " + n + " bookmarks to \"" + folder + "\"";
+        if (s.startsWith("已将 ") && s.endsWith("」")) {
+            int idx = s.indexOf(" 条书签移至「", 3);
+            if (idx >= 3 && idx + 7 <= s.length() - 1) {
+                String n = s.substring(3, idx).trim();
+                String folder = s.substring(idx + 7, s.length() - 1);
+                return "Moved " + n + " bookmarks to \"" + folder + "\"";
+            }
         }
-        if (s.startsWith("确定要删除选中的 ") && s.endsWith(" 条历史浏览记录吗？")) {
-            return "Delete " + s.substring(9, s.length() - 10).trim() + " selected history items?";
+        String delSelHist = extractBetween(s, "确定要删除选中的 ", " 条历史浏览记录吗？");
+        if (delSelHist != null) {
+            return "Delete " + delSelHist.trim() + " selected history items?";
         }
-        if (s.startsWith("已删除 ") && s.endsWith(" 条历史记录")) {
-            return "Deleted " + s.substring(4, s.length() - 6).trim() + " history items";
+        String delHistCount = extractBetween(s, "已删除 ", " 条历史记录");
+        if (delHistCount != null) {
+            return "Deleted " + delHistCount.trim() + " history items";
         }
-        if (s.startsWith("确定移除选中的 ") && s.endsWith(" 个下载任务吗？")) {
-            return "Remove " + s.substring(8, s.length() - 8).trim() + " selected download tasks?";
+        String rmSelDl = extractBetween(s, "确定移除选中的 ", " 个下载任务吗？");
+        if (rmSelDl != null) {
+            return "Remove " + rmSelDl.trim() + " selected download tasks?";
         }
-        if (s.startsWith("已删除 ") && s.endsWith(" 个任务及本地源文件")) {
-            return "Deleted " + s.substring(4, s.length() - 10).trim() + " tasks and local files";
+        String delTaskFiles = extractBetween(s, "已删除 ", " 个任务及本地源文件");
+        if (delTaskFiles != null) {
+            return "Deleted " + delTaskFiles.trim() + " tasks and local files";
         }
-        if (s.startsWith("已移除 ") && s.endsWith(" 个下载任务记录")) {
-            return "Removed " + s.substring(4, s.length() - 8).trim() + " download records";
+        String rmTaskRecords = extractBetween(s, "已移除 ", " 个下载任务记录");
+        if (rmTaskRecords != null) {
+            return "Removed " + rmTaskRecords.trim() + " download records";
         }
-        if (s.startsWith("云端上传完成（") && s.endsWith(" 条书签）")) {
-            String count = s.substring(7, s.length() - 5).trim();
-            return "Cloud upload complete (" + count + " bookmarks)";
+        String cloudUpCount = extractBetween(s, "云端上传完成（", " 条书签）");
+        if (cloudUpCount != null) {
+            return "Cloud upload complete (" + cloudUpCount.trim() + " bookmarks)";
         }
-        if (s.startsWith("已恢复 ") && s.contains(" 项模块数据")) {
+        if (s.startsWith("已恢复 ")) {
             boolean partialArchiveNote = false;
             String core = s;
             String noteSuffix = "（云端暂无完整包，仅恢复书签）";
@@ -549,42 +571,37 @@ public final class AcidLocale {
                 partialArchiveNote = true;
                 core = core.substring(0, core.length() - noteSuffix.length());
             }
-            int modEnd = core.indexOf(" 项模块数据");
-            String modCount = core.substring(4, modEnd).trim();
-            String tail = core.substring(modEnd + 6);
-            StringBuilder en = new StringBuilder("Restored ").append(modCount).append(" modules");
-            if (tail.startsWith(" · 新增书签 ")) {
-                en.append(" · ").append(tail.substring(8).trim()).append(" new bookmarks");
-            } else if (tail.startsWith(" · 书签 ")) {
-                en.append(" · ").append(tail.substring(6).trim()).append(" bookmarks");
+            int modEnd = core.indexOf(" 项模块数据", 4);
+            if (modEnd >= 4) {
+                String modCount = core.substring(4, modEnd).trim();
+                String tail = core.substring(modEnd + 6);
+                StringBuilder en = new StringBuilder("Restored ").append(modCount).append(" modules");
+                if (tail.startsWith(" · 新增书签 ")) {
+                    en.append(" · ").append(tail.substring(8).trim()).append(" new bookmarks");
+                } else if (tail.startsWith(" · 书签 ")) {
+                    en.append(" · ").append(tail.substring(6).trim()).append(" bookmarks");
+                }
+                if (partialArchiveNote) {
+                    en.append(" (bookmarks.html only; no full archive on server)");
+                }
+                return en.toString();
             }
-            if (partialArchiveNote) {
-                en.append(" (bookmarks.html only; no full archive on server)");
-            }
-            return en.toString();
         }
-        final String authFailPrefix = "认证失败（HTTP ";
-        final String authFailSuffix = "），请检查用户名或应用专用密码";
-        if (s.startsWith(authFailPrefix) && s.endsWith(authFailSuffix)) {
-            String code = s.substring(authFailPrefix.length(), s.length() - authFailSuffix.length()).trim();
-            return "Authentication failed (HTTP " + code + "). Check username or app password.";
+        String authCode = extractBetween(s, "认证失败（HTTP ", "），请检查用户名或应用专用密码");
+        if (authCode != null) {
+            return "Authentication failed (HTTP " + authCode.trim() + "). Check username or app password.";
         }
-        final String davDirErrPrefix = "云端目录尚未创建或服务权限不足（HTTP ";
-        final String davErrSuffix = "）";
-        if (s.startsWith(davDirErrPrefix) && s.endsWith(davErrSuffix)) {
-            String code = s.substring(davDirErrPrefix.length(), s.length() - davErrSuffix.length()).trim();
-            return "Remote folder missing or insufficient permissions (HTTP " + code + ")";
+        String davDirCode = extractBetween(s, "云端目录尚未创建或服务权限不足（HTTP ", "）");
+        if (davDirCode != null) {
+            return "Remote folder missing or insufficient permissions (HTTP " + davDirCode.trim() + ")";
         }
-        final String davSpaceErrPrefix = "云端存储空间不足或单文件超出限制（HTTP ";
-        if (s.startsWith(davSpaceErrPrefix) && s.endsWith(davErrSuffix)) {
-            String code = s.substring(davSpaceErrPrefix.length(), s.length() - davErrSuffix.length()).trim();
-            return "Insufficient cloud storage or file too large (HTTP " + code + ")";
+        String davSpaceCode = extractBetween(s, "云端存储空间不足或单文件超出限制（HTTP ", "）");
+        if (davSpaceCode != null) {
+            return "Insufficient cloud storage or file too large (HTTP " + davSpaceCode.trim() + ")";
         }
-        final String sizeLimitPrefix = "文件体积超过安全限制（最大 ";
-        final String sizeLimitSuffix = " MB）";
-        if (s.startsWith(sizeLimitPrefix) && s.endsWith(sizeLimitSuffix)) {
-            String mb = s.substring(sizeLimitPrefix.length(), s.length() - sizeLimitSuffix.length()).trim();
-            return "File exceeds size limit (max " + mb + " MB)";
+        String sizeLimitMb = extractBetween(s, "文件体积超过安全限制（最大 ", " MB）");
+        if (sizeLimitMb != null) {
+            return "File exceeds size limit (max " + sizeLimitMb.trim() + " MB)";
         }
         final String exportZipPrefix = "已导出至 Download/";
         if (s.startsWith(exportZipPrefix)) {
@@ -606,12 +623,14 @@ public final class AcidLocale {
             }
             return "Last activity: " + rest;
         }
-        if (s.startsWith("[") && s.contains("] ")) {
-            int close = s.indexOf("] ");
-            String rawCat = s.substring(1, close);
-            if (isDownloadCategoryLabel(rawCat)) {
-                String cat = tr(rawCat);
-                return "[" + cat + "] " + translateDownloadStatusRest(s.substring(close + 2));
+        if (s.startsWith("[")) {
+            int close = s.indexOf("] ", 1);
+            if (close >= 1) {
+                String rawCat = s.substring(1, close);
+                if (isDownloadCategoryLabel(rawCat)) {
+                    String cat = tr(rawCat);
+                    return "[" + cat + "] " + translateDownloadStatusRest(s.substring(close + 2));
+                }
             }
         }
         int firstDownloadSep = s.indexOf(" · ");
@@ -693,62 +712,77 @@ public final class AcidLocale {
         if (s.startsWith("选择打开方式: ")) {
             return "Open with: " + s.substring(8);
         }
-        if (s.startsWith("规则更新成功！当前活跃规则共 ") && s.endsWith(" 条")) {
-            String n = s.substring(15, s.length() - 2).trim();
-            return "Rules updated! " + n + " active rules loaded";
+        String rulesUpdatedCount = extractBetween(s, "规则更新成功！当前活跃规则共 ", " 条");
+        if (rulesUpdatedCount != null) {
+            return "Rules updated! " + rulesUpdatedCount.trim() + " active rules loaded";
         }
-        if (s.startsWith("已启用「") && s.endsWith("」")) {
-            return "Enabled \"" + s.substring(4, s.length() - 1) + "\"";
+        String enabledName = extractBetween(s, "已启用「", "」");
+        if (enabledName != null) {
+            return "Enabled \"" + enabledName + "\"";
         }
-        if (s.startsWith("已停用「") && s.endsWith("」")) {
-            return "Disabled \"" + s.substring(4, s.length() - 1) + "\"";
+        String disabledName = extractBetween(s, "已停用「", "」");
+        if (disabledName != null) {
+            return "Disabled \"" + disabledName + "\"";
         }
-        if (s.startsWith("已执行「") && s.endsWith("」")) {
-            return "Executed \"" + s.substring(4, s.length() - 1) + "\"";
+        String executedName = extractBetween(s, "已执行「", "」");
+        if (executedName != null) {
+            return "Executed \"" + executedName + "\"";
         }
-        if (s.startsWith("已保存「") && s.endsWith("」")) {
-            return "Saved \"" + s.substring(4, s.length() - 1) + "\"";
+        String savedName = extractBetween(s, "已保存「", "」");
+        if (savedName != null) {
+            return "Saved \"" + savedName + "\"";
         }
-        if (s.startsWith("已删除「") && s.endsWith("」")) {
-            return "Deleted \"" + s.substring(4, s.length() - 1) + "\"";
+        String deletedName = extractBetween(s, "已删除「", "」");
+        if (deletedName != null) {
+            return "Deleted \"" + deletedName + "\"";
         }
-        if (s.startsWith("已成功安装脚本「") && s.endsWith("」")) {
-            return "Installed userscript \"" + s.substring(8, s.length() - 1) + "\"";
+        String installedScriptName = extractBetween(s, "已成功安装脚本「", "」");
+        if (installedScriptName != null) {
+            return "Installed userscript \"" + installedScriptName + "\"";
         }
-        if (s.startsWith("编辑「") && s.endsWith("」")) {
-            return "Edit \"" + s.substring(3, s.length() - 1) + "\"";
+        String editName = extractBetween(s, "编辑「", "」");
+        if (editName != null) {
+            return "Edit \"" + editName + "\"";
         }
-        if (s.startsWith("「") && s.contains("」v") && s.endsWith("，是否更新？")) {
-            return "Update \"" + s.substring(1, s.length() - 6).replace("」v", "\" v") + "?";
+        String updatePromptInner = extractBetween(s, "「", "，是否更新？");
+        if (updatePromptInner != null && updatePromptInner.contains("」v")) {
+            return "Update \"" + updatePromptInner.replace("」v", "\" v") + "?";
         }
-        if (s.startsWith("「") && s.contains("」不适用于当前页面 (") && s.endsWith(")")) {
-            int idx = s.indexOf("」不适用于当前页面 (");
-            String name = s.substring(1, idx);
-            String scope = tr(s.substring(idx + 11, s.length() - 1));
-            return "\"" + name + "\" does not match current page (" + scope + ")";
+        if (s.startsWith("「") && s.endsWith(")")) {
+            int idx = s.indexOf("」不适用于当前页面 (", 1);
+            if (idx >= 1 && idx + 11 <= s.length() - 1) {
+                String name = s.substring(1, idx);
+                String scope = tr(s.substring(idx + 11, s.length() - 1));
+                return "\"" + name + "\" does not match current page (" + scope + ")";
+            }
         }
         if (s.startsWith("确定删除用户脚本「")) {
             return s.replace("确定删除用户脚本「", "Delete userscript \"").replace("」(", "\" (").replace(") 吗？", ")?");
         }
-        if (s.startsWith("已启用技能「") && s.endsWith("」")) {
-            return "Enabled skill \"" + s.substring(6, s.length() - 1) + "\"";
+        String enabledSkill = extractBetween(s, "已启用技能「", "」");
+        if (enabledSkill != null) {
+            return "Enabled skill \"" + enabledSkill + "\"";
         }
-        if (s.startsWith("已停用技能「") && s.endsWith("」")) {
-            return "Disabled skill \"" + s.substring(6, s.length() - 1) + "\"";
+        String disabledSkill = extractBetween(s, "已停用技能「", "」");
+        if (disabledSkill != null) {
+            return "Disabled skill \"" + disabledSkill + "\"";
         }
-        if (s.startsWith("已删除技能「") && s.endsWith("」")) {
-            return "Deleted skill \"" + s.substring(6, s.length() - 1) + "\"";
+        String deletedSkill = extractBetween(s, "已删除技能「", "」");
+        if (deletedSkill != null) {
+            return "Deleted skill \"" + deletedSkill + "\"";
         }
         if (s.startsWith("已导入技能包「") && s.endsWith(" 个文件)")) {
             return s.replace("已导入技能包「", "Imported skill package \"")
                     .replace("」(共 ", "\" (")
                     .replace(" 个文件)", " files)");
         }
-        if (s.startsWith("已导入技能「") && s.endsWith("」")) {
-            return "Imported skill \"" + s.substring(6, s.length() - 1) + "\"";
+        String importedSkill = extractBetween(s, "已导入技能「", "」");
+        if (importedSkill != null) {
+            return "Imported skill \"" + importedSkill + "\"";
         }
-        if (s.startsWith("技能「") && s.endsWith("」已保存")) {
-            return "Skill \"" + s.substring(3, s.length() - 4) + "\" saved";
+        String savedSkill = extractBetween(s, "技能「", "」已保存");
+        if (savedSkill != null) {
+            return "Skill \"" + savedSkill + "\" saved";
         }
         if (s.startsWith("已更新 ")) {
             return "Updated " + s.substring(4);
@@ -760,8 +794,9 @@ public final class AcidLocale {
                     .replace("」(", "\" (")
                     .replace(") 吗？", ")?");
         }
-        if (s.startsWith("确定将「") && s.endsWith("」恢复为初始官方版本吗？你所做的自定义修改将被覆盖。")) {
-            return "Reset \"" + s.substring(4, s.length() - 26) + "\" to default? Custom edits will be overwritten.";
+        String resetSkillName = extractBetween(s, "确定将「", "」恢复为初始官方版本吗？你所做的自定义修改将被覆盖。");
+        if (resetSkillName != null) {
+            return "Reset \"" + resetSkillName + "\" to default? Custom edits will be overwritten.";
         }
         if (s.startsWith("已清除 ") && s.contains(" 类数据")) {
             return s.replace("已清除 ", "Cleared ")
@@ -771,12 +806,13 @@ public final class AcidLocale {
                     .replace("工作区无临时残留", "no temp files")
                     .replace("，配置与脚本已保留)", ", configs & scripts kept)");
         }
-        if (s.startsWith("已清理 AI 工作区 (") && s.endsWith(" 个临时项，settings.json 与脚本已保留)")) {
-            String n = s.substring(12, s.length() - 27).trim();
-            return "Cleaned AI workspace (" + n + " temp items removed, configs & scripts kept)";
+        String cleanedWsCount = extractBetween(s, "已清理 AI 工作区 (", " 个临时项，settings.json 与脚本已保留)");
+        if (cleanedWsCount != null) {
+            return "Cleaned AI workspace (" + cleanedWsCount.trim() + " temp items removed, configs & scripts kept)";
         }
-        if (s.startsWith("已清除所选浏览数据 (") && s.endsWith(" 类)")) {
-            return "Cleared selected browsing data (" + s.substring(11, s.length() - 3) + " types)";
+        String clearedTypes = extractBetween(s, "已清除所选浏览数据 (", " 类)");
+        if (clearedTypes != null) {
+            return "Cleared selected browsing data (" + clearedTypes + " types)";
         }
         if (s.startsWith("确定关闭除当前页")) {
             return s.replace("确定关闭除当前页及运行中的 AI 标签页以外的其余 ", "Close ")
@@ -797,6 +833,25 @@ public final class AcidLocale {
             return "Copied to clipboard";
         }
         return s;
+    }
+
+    /**
+     * Safely extracts the substring strictly between {@code prefix} and {@code suffix},
+     * guarding against overlapping prefix/suffix matches that would otherwise cause
+     * {@link StringIndexOutOfBoundsException}.
+     */
+    private static String extractBetween(String s, String prefix, String suffix) {
+        if (s == null || prefix == null || suffix == null) {
+            return null;
+        }
+        int minLen = prefix.length() + suffix.length();
+        if (s.length() < minLen) {
+            return null;
+        }
+        if (!s.startsWith(prefix) || !s.endsWith(suffix)) {
+            return null;
+        }
+        return s.substring(prefix.length(), s.length() - suffix.length());
     }
 
     private static String translateDownloadStatusRest(String rest) {

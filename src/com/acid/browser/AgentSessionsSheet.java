@@ -19,12 +19,34 @@ public class AgentSessionsSheet extends AcidBottomSheetView {
 
     private final AcidAgentLoop mAgentLoop;
     private final OnSessionActionListener mListener;
+    private AcidAsync.Handle mLoadSessionsHandle = null;
+    private int mLoadGeneration = 0;
 
     public AgentSessionsSheet(Context context, AcidAgentLoop agentLoop, OnSessionActionListener listener) {
         super(context);
         mAgentLoop = agentLoop;
         mListener = listener;
         setRootPage(buildSessionsPage());
+    }
+
+    private void cancelSessionsLoad() {
+        mLoadGeneration++;
+        if (mLoadSessionsHandle != null) {
+            mLoadSessionsHandle.cancel();
+            mLoadSessionsHandle = null;
+        }
+    }
+
+    @Override
+    public void dismiss() {
+        cancelSessionsLoad();
+        super.dismiss();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelSessionsLoad();
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -43,54 +65,35 @@ public class AgentSessionsSheet extends AcidBottomSheetView {
     private SheetPage buildSessionsPage() {
         return new SheetPage("历史会话", new PageRenderer() {
             @Override
-            public void render(LinearLayout pinned, LinearLayout container) {
+            public void render(LinearLayout pinned, final LinearLayout container) {
                 if (mAgentLoop == null || mAgentLoop.getSessionStore() == null) return;
 
-                final Context ctx = getContext();
-                final List<AcidSessionStore.SessionMeta> sessions = mAgentLoop.getSessionStore().listSessions();
-                final AcidSessionStore.AgentSession active = mAgentLoop.getActiveSession();
+                final AcidSessionStore store = mAgentLoop.getSessionStore();
+                cancelSessionsLoad();
+                final int expectedGen = mLoadGeneration;
 
-                if (sessions.isEmpty()) {
-                    container.addView(AcidWidgets.emptyState(
-                        ctx, mIsDarkMode, AcidIcons.ICON_CHAT_LIST, "暂无历史对话"
-                    ));
-                    return;
-                }
+                mLoadSessionsHandle = AcidAsync.run(new AcidAsync.Task<List<AcidSessionStore.SessionMeta>>() {
+                    @Override
+                    public List<AcidSessionStore.SessionMeta> execute() {
+                        return store.listSessions();
+                    }
+                }, new AcidAsync.Callback<List<AcidSessionStore.SessionMeta>>() {
+                    @Override
+                    public void onSuccess(List<AcidSessionStore.SessionMeta> sessions) {
+                        if (expectedGen != mLoadGeneration) return;
+                        mLoadSessionsHandle = null;
+                        if (!isShowing() || !isAttachedToWindow()) return;
+                        container.removeAllViews();
+                        renderSessionList(container, sessions);
+                    }
 
-                container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "全部会话 (" + sessions.size() + ")"));
-                int accent = AcidTheme.accent(mIsDarkMode);
-
-                for (int i = 0; i < sessions.size(); i++) {
-                    final AcidSessionStore.SessionMeta meta = sessions.get(i);
-                    boolean isCurrent = (active != null && active.id.equals(meta.id));
-
-                    String baseTitle = "新对话".equals(meta.title) ? AcidLocale.tr("新对话") : meta.title;
-                    String displayTitle = baseTitle + (isCurrent ? (AcidLocale.isEn() ? " (Current)" : " (当前)") : "");
-                    LinearLayout row = new AcidWidgets.ListRow()
-                        .leadingIcon(AcidIcons.ICON_CHAT_LIST, accent, 18)
-                        .title(displayTitle)
-                        .subtitle(meta.getFormattedTime() + " · " + meta.messageCount + " 条消息")
-                        .selected(isCurrent, accent)
-                        .trailingIconAction(ctx, mIsDarkMode, AcidIcons.ICON_TRASH, AcidTheme.muted(mIsDarkMode), new OnClickListener() {
-                            @Override
-                            public void onClick(View v) {
-                                confirmDeleteSession(meta);
-                            }
-                        })
-                        .onClick(new OnClickListener() {
-                            @Override
-                            public void onClick(View v) {
-                                closeEntireModalFlow();
-                                mAgentLoop.switchSession(meta.id);
-                                if (mListener != null) {
-                                    mListener.onSessionSwitched(meta.id);
-                                }
-                            }
-                        })
-                        .build(ctx, mIsDarkMode);
-
-                    container.addView(row);
-                }
+                    @Override
+                    public void onError(Exception error) {
+                        if (expectedGen == mLoadGeneration) {
+                            mLoadSessionsHandle = null;
+                        }
+                    }
+                });
             }
         }).withAction(AcidIcons.ICON_PLUS, "新建对话", new OnClickListener() {
             @Override
@@ -104,6 +107,54 @@ public class AgentSessionsSheet extends AcidBottomSheetView {
                 }
             }
         });
+    }
+
+    private void renderSessionList(LinearLayout container, List<AcidSessionStore.SessionMeta> sessions) {
+        if (mAgentLoop == null) return;
+        final Context ctx = getContext();
+        final AcidSessionStore.AgentSession active = mAgentLoop.getActiveSession();
+
+        if (sessions == null || sessions.isEmpty()) {
+            container.addView(AcidWidgets.emptyState(
+                ctx, mIsDarkMode, AcidIcons.ICON_CHAT_LIST, "暂无历史对话"
+            ));
+            return;
+        }
+
+        container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "全部会话 (" + sessions.size() + ")"));
+        int accent = AcidTheme.accent(mIsDarkMode);
+
+        for (int i = 0; i < sessions.size(); i++) {
+            final AcidSessionStore.SessionMeta meta = sessions.get(i);
+            boolean isCurrent = (active != null && active.id.equals(meta.id));
+
+            String baseTitle = "新对话".equals(meta.title) ? AcidLocale.tr("新对话") : meta.title;
+            String displayTitle = baseTitle + (isCurrent ? (AcidLocale.isEn() ? " (Current)" : " (当前)") : "");
+            LinearLayout row = new AcidWidgets.ListRow()
+                .leadingIcon(AcidIcons.ICON_CHAT_LIST, accent, 18)
+                .title(displayTitle)
+                .subtitle(meta.getFormattedTime() + " · " + meta.messageCount + " 条消息")
+                .selected(isCurrent, accent)
+                .trailingIconAction(ctx, mIsDarkMode, AcidIcons.ICON_TRASH, AcidTheme.muted(mIsDarkMode), new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        confirmDeleteSession(meta);
+                    }
+                })
+                .onClick(new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        closeEntireModalFlow();
+                        mAgentLoop.switchSession(meta.id);
+                        if (mListener != null) {
+                            mListener.onSessionSwitched(meta.id);
+                        }
+                    }
+                })
+                .build(ctx, mIsDarkMode);
+
+            container.addView(row);
+        }
     }
 
     private void confirmDeleteSession(final AcidSessionStore.SessionMeta meta) {

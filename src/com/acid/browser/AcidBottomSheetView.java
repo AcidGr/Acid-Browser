@@ -41,9 +41,7 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
     private static final float FALLBACK_SLOT_RESERVE_DP = 52f;
     private static final float MIN_SCROLL_CEILING_DP = 180f;
 
-    public interface OnDismissListener {
-        void onDismiss();
-    }
+    private static final float MAX_HEIGHT_RATIO = 0.75f;
 
     public interface LifecycleObserver {
         void onSheetShown(AcidBottomSheetView sheet);
@@ -224,11 +222,9 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
 
     private final List<SheetPage> mPageStack = new ArrayList<SheetPage>();
     private final List<LifecycleObserver> mObservers = new ArrayList<LifecycleObserver>();
-    private OnDismissListener mDismissListener;
     private Runnable mParentBackHandler = null;
 
     protected boolean mIsDarkMode = false;
-    private float mMaxHeightRatio = 0.75f;
     private boolean mNeedsRenderOnShow = false;
 
     public AcidBottomSheetView(Context context) {
@@ -443,7 +439,7 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
         chromeReserve += resolveSlotHeightPx(mPinnedFooterContainer, cardContentWidthPx);
         return computeScrollCeilingPx(
             hostHeightPx,
-            mMaxHeightRatio,
+            MAX_HEIGHT_RATIO,
             chromeReserve,
             AcidTheme.dp(getContext(), MIN_SCROLL_CEILING_DP)
         );
@@ -474,21 +470,12 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
         );
     }
 
-    public void setMaxHeightRatio(float ratio) {
-        mMaxHeightRatio = Math.max(0.4f, Math.min(0.92f, ratio));
-        updateScrollCeiling();
-    }
-
     public void setMinContentHeightDp(float minDp) {
         mScrollView.setMinContentHeightPx(minDp > 0 ? AcidTheme.dp(getContext(), minDp) : 0);
     }
 
     public void setWrapContentHeight() {
         mScrollView.setMinContentHeightPx(0);
-    }
-
-    public void setOnDismissListener(OnDismissListener listener) {
-        mDismissListener = listener;
     }
 
     public void addLifecycleObserver(LifecycleObserver observer) {
@@ -781,9 +768,6 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
             notifyTopPagePaused();
             AcidTheme.hideKeyboard(this);
             setVisibility(View.GONE);
-            if (mDismissListener != null) {
-                mDismissListener.onDismiss();
-            }
             for (LifecycleObserver obs : mObservers) {
                 obs.onSheetDismissed(this);
             }

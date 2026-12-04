@@ -427,16 +427,21 @@ public class AboutSheet extends AcidBottomSheetView {
                 @Override
                 public boolean onAction(Dialog dialog) {
                     if (mListener != null) {
-                        String lowerUrl = info.downloadUrl != null ? info.downloadUrl.toLowerCase() : "";
+                        String rawUrl = info.downloadUrl != null ? info.downloadUrl.trim() : "";
+                        String lowerUrl = rawUrl.toLowerCase(java.util.Locale.ROOT);
+                        if (!lowerUrl.startsWith("https://") || !AcidHttp.isAllowedHttpUrl(rawUrl)) {
+                            mListener.onNavigateToUrl(AppUpdateChecker.GITHUB_RELEASES_PAGE_URL);
+                            return true;
+                        }
                         int qIdx = lowerUrl.indexOf('?');
                         String pathPart = (qIdx >= 0) ? lowerUrl.substring(0, qIdx) : lowerUrl;
                         if (pathPart.endsWith(".apk")) {
                             mListener.onStartApkDownload(
-                                info.downloadUrl,
+                                rawUrl,
                                 "Acid-browser-v" + info.remoteVersionName + ".apk"
                             );
                         } else {
-                            mListener.onNavigateToUrl(info.downloadUrl);
+                            mListener.onNavigateToUrl(rawUrl);
                         }
                     }
                     return true;

@@ -18,6 +18,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -1309,6 +1310,41 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
         container.addView(row);
     }
 
+    private static final class WeakFaviconCallback implements FaviconManager.FaviconCallback {
+        private final WeakReference<BookmarksHistorySheet> mSheetRef;
+        private final WeakReference<FrameLayout> mAvatarRef;
+        private final int mGen;
+        private final String mTitle;
+        private final String mUrl;
+
+        WeakFaviconCallback(
+            BookmarksHistorySheet sheet,
+            FrameLayout avatar,
+            int gen,
+            String title,
+            String url
+        ) {
+            mSheetRef = new WeakReference<BookmarksHistorySheet>(sheet);
+            mAvatarRef = new WeakReference<FrameLayout>(avatar);
+            mGen = gen;
+            mTitle = title;
+            mUrl = url;
+        }
+
+        @Override
+        public void onFaviconLoaded(String host, Bitmap bitmap) {
+            BookmarksHistorySheet sheet = mSheetRef.get();
+            FrameLayout avatar = mAvatarRef.get();
+            if (sheet == null || avatar == null) return;
+            if (mGen == sheet.mRenderGeneration && sheet.isShowing()
+                    && bitmap != null && !bitmap.isRecycled()) {
+                AcidWidgets.updateFaviconAvatarView(
+                    avatar, sheet.getContext(), sheet.mIsDarkMode, bitmap, mTitle, mUrl
+                );
+            }
+        }
+    }
+
     private void bindRowFavicon(
         final Context ctx,
         AcidWidgets.ListRow rowBuilder,
@@ -1323,17 +1359,9 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
         rowBuilder.leadingCustomView(avatar);
 
         if (memBmp == null) {
-            final int gen = mRenderGeneration;
-            FaviconManager.FaviconCallback cb = new FaviconManager.FaviconCallback() {
-                @Override
-                public void onFaviconLoaded(String host, Bitmap bitmap) {
-                    if (gen == mRenderGeneration && isShowing() && bitmap != null && !bitmap.isRecycled()) {
-                        AcidWidgets.updateFaviconAvatarView(
-                            avatar, ctx, mIsDarkMode, bitmap, item.title, item.url
-                        );
-                    }
-                }
-            };
+            FaviconManager.FaviconCallback cb = new WeakFaviconCallback(
+                this, avatar, mRenderGeneration, item.title, item.url
+            );
             if (allowNetworkProbe) {
                 fm.loadFaviconAsync(item.url, cb);
             } else {

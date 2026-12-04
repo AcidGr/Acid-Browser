@@ -37,14 +37,6 @@ public class AgentLockChromeOverlay extends View {
             this.bottom = bottom;
         }
 
-        public float width() {
-            return right - left;
-        }
-
-        public float height() {
-            return bottom - top;
-        }
-
         public boolean isValid() {
             return right > left && bottom > top;
         }
@@ -433,10 +425,6 @@ public class AgentLockChromeOverlay extends View {
         mGeometryDirty = true;
     }
 
-    private float dp(float v) {
-        return v * getResources().getDisplayMetrics().density;
-    }
-
     private Bounds measureBoundsInOverlay(View target) {
         if (target == null || mCoordRoot == null || target.getVisibility() != VISIBLE
                 || target.getWidth() <= 0 || target.getHeight() <= 0) {
@@ -463,8 +451,8 @@ public class AgentLockChromeOverlay extends View {
             measureBoundsInOverlay(mBottomBarView),
             measureBoundsInOverlay(mTabsBtnView),
             strokeW,
-            dp(9.0f),
-            dp(6.0f)
+            AcidTheme.dp(getContext(), 9.0f),
+            AcidTheme.dp(getContext(), 6.0f)
         );
         if (geom == null || geom.vertexCount() < 4) {
             mHasValidPath = false;
@@ -490,7 +478,7 @@ public class AgentLockChromeOverlay extends View {
         super.onDraw(canvas);
         if (!mActive) return;
 
-        float strokeW = dp(3.0f);
+        float strokeW = AcidTheme.dp(getContext(), 3.0f);
         if (mGeometryDirty) {
             rebuildCachedPath(strokeW);
         }

@@ -88,7 +88,6 @@ public final class AcidDialog {
 
     private DialogInterface.OnCancelListener mCancelListener = null;
     private DialogInterface.OnDismissListener mDismissListener = null;
-    private boolean mCancelable = true;
 
     public AcidDialog(Context context, boolean dark) {
         mContext = context;
@@ -157,11 +156,6 @@ public final class AcidDialog {
         return this;
     }
 
-    public AcidDialog setCancelable(boolean cancelable) {
-        mCancelable = cancelable;
-        return this;
-    }
-
     public AcidDialog setOnCancelListener(DialogInterface.OnCancelListener listener) {
         mCancelListener = listener;
         return this;
@@ -175,8 +169,8 @@ public final class AcidDialog {
     public Dialog show() {
         final Dialog dialog = new Dialog(mContext);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        dialog.setCancelable(mCancelable);
-        dialog.setCanceledOnTouchOutside(mCancelable);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
         if (mCancelListener != null) {
             dialog.setOnCancelListener(mCancelListener);
         }

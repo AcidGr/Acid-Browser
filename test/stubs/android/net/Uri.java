@@ -1,7 +1,6 @@
 package android.net;
 
 import java.net.URI;
-import java.net.URLDecoder;
 
 public abstract class Uri {
 

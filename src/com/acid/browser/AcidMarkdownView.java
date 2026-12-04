@@ -41,7 +41,9 @@ import java.util.regex.Pattern;
  *  - Blockquotes (>)
  *  - Inline bold (**text**) and inline code (`code`)
  */
-public class AcidMarkdownView extends LinearLayout {
+public class AcidMarkdownView {
+
+    private AcidMarkdownView() {}
 
     private static final Pattern BOLD_PATTERN = Pattern.compile("\\*\\*(.+?)\\*\\*");
     private static final Pattern CODE_PATTERN = Pattern.compile("`([^`]+)`");
@@ -186,7 +188,7 @@ public class AcidMarkdownView extends LinearLayout {
         float d
     ) {
         LinearLayout card = new LinearLayout(ctx);
-        card.setOrientation(VERTICAL);
+        card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bgColor);
         gd.setCornerRadius(8 * d);
@@ -332,7 +334,7 @@ public class AcidMarkdownView extends LinearLayout {
         int altRowBg = AcidTheme.markdownTableAltRowBg(darkTheme);
 
         LinearLayout card = new LinearLayout(ctx);
-        card.setOrientation(VERTICAL);
+        card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable cardGd = new GradientDrawable();
         cardGd.setColor(tableBg);
         cardGd.setCornerRadius(8 * d);
@@ -669,9 +671,5 @@ public class AcidMarkdownView extends LinearLayout {
             p.setStyle(style);
             p.setColor(color);
         }
-    }
-
-    public AcidMarkdownView(Context context) {
-        super(context);
     }
 }

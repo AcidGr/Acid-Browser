@@ -152,8 +152,10 @@ public class DownloadConfirmSheet extends AcidBottomSheetView {
                 infoCard.addView(pathRow);
 
                 // Engine info row
-                int curEngine = (mDownloads != null) ? mDownloads.getDownloaderEngine() : 0;
-                String engineName = (curEngine == 1) ? "系统下载器" : "内置下载器";
+                int curEngine = (mDownloads != null)
+                    ? mDownloads.getDownloaderEngine()
+                    : AcidSettings.DOWNLOADER_BUILTIN;
+                String engineName = (curEngine == AcidSettings.DOWNLOADER_SYSTEM) ? "系统下载器" : "内置下载器";
                 TextView tvEngine = new TextView(ctx);
                 tvEngine.setText(AcidLocale.tr("下载引擎: " + engineName));
                 tvEngine.setTextColor(muted);

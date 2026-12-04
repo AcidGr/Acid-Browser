@@ -372,10 +372,21 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         }
     }
 
+    private static final class TileObserverBinding {
+        final StateSource.BoolState source;
+        final StateSource.Observer observer;
+
+        TileObserverBinding(StateSource.BoolState source, StateSource.Observer observer) {
+            this.source = source;
+            this.observer = observer;
+        }
+    }
+
     private final List<TileSpec> mSpecs = new ArrayList<TileSpec>();
     private final List<MenuCardItem> mTileViews = new ArrayList<MenuCardItem>();
     private final List<LinearLayout> mPageContainers = new ArrayList<LinearLayout>();
     private final List<View> mDots = new ArrayList<View>();
+    private final List<TileObserverBinding> mTileBindings = new ArrayList<TileObserverBinding>();
 
     private final PagingHorizontalScrollView mHorizontalPager;
     private final LinearLayout mPagesRow;
@@ -384,6 +395,12 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
 
     // Fallback states when constructed via legacy MenuActionListener
     private int mThemeMode = AcidSettings.THEME_SYSTEM;
+    private final BrowserDataStore mDataStore;
+    private AcidSettings.KeyObserver<Integer> mThemeObserver = null;
+    private AcidSettings.KeyObserver<Boolean> mFullscreenObserver = null;
+    private AcidSettings.KeyObserver<Boolean> mAdBlockObserver = null;
+    private boolean mDataStoreObserversBound = false;
+    private boolean mTileObserversBound = false;
     private final StateSource.MutableBoolState mIncognitoState;
     private final StateSource.MutableBoolState mDesktopState;
     private final StateSource.MutableBoolState mFullscreenState;
@@ -400,6 +417,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         BrowserDataStore dataStore
     ) {
         super(context);
+        mDataStore = dataStore;
         setTitle("功能");
         getScrollView().setVisibility(View.GONE);
 
@@ -415,25 +433,26 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         mMcpState = new StateSource.MutableBoolState(false);
 
         if (dataStore != null) {
-            dataStore.observe(AcidSettings.THEME_MODE, new AcidSettings.KeyObserver<Integer>() {
+            mThemeObserver = new AcidSettings.KeyObserver<Integer>() {
                 @Override
                 public void onSettingChanged(Integer newValue) {
                     mThemeMode = AcidSettings.THEME_MODE.sanitize(newValue).intValue();
                     refreshTileVisuals();
                 }
-            });
-            dataStore.observe(AcidSettings.FULLSCREEN_ENABLED, new AcidSettings.KeyObserver<Boolean>() {
+            };
+            mFullscreenObserver = new AcidSettings.KeyObserver<Boolean>() {
                 @Override
                 public void onSettingChanged(Boolean newValue) {
                     mFullscreenState.syncExternal(newValue != null && newValue.booleanValue());
                 }
-            });
-            dataStore.observe(AcidSettings.ADBLOCK_ENABLED, new AcidSettings.KeyObserver<Boolean>() {
+            };
+            mAdBlockObserver = new AcidSettings.KeyObserver<Boolean>() {
                 @Override
                 public void onSettingChanged(Boolean newValue) {
                     mAdBlockState.syncExternal(newValue != null && newValue.booleanValue());
                 }
-            });
+            };
+            bindDataStoreObservers();
         }
 
         LinearLayout host = getPinnedHeaderContainer();
@@ -465,6 +484,70 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         setTiles(buildDefaultTiles(listener));
     }
 
+    private void bindDataStoreObservers() {
+        if (mDataStore == null || mDataStoreObserversBound) return;
+        mDataStoreObserversBound = true;
+        if (mThemeObserver != null) {
+            mDataStore.observe(AcidSettings.THEME_MODE, mThemeObserver);
+        }
+        if (mFullscreenObserver != null) {
+            mDataStore.observe(AcidSettings.FULLSCREEN_ENABLED, mFullscreenObserver);
+        }
+        if (mAdBlockObserver != null) {
+            mDataStore.observe(AcidSettings.ADBLOCK_ENABLED, mAdBlockObserver);
+        }
+    }
+
+    private void unbindDataStoreObservers() {
+        if (mDataStore == null || !mDataStoreObserversBound) return;
+        mDataStoreObserversBound = false;
+        if (mThemeObserver != null) {
+            mDataStore.unobserve(AcidSettings.THEME_MODE, mThemeObserver);
+        }
+        if (mFullscreenObserver != null) {
+            mDataStore.unobserve(AcidSettings.FULLSCREEN_ENABLED, mFullscreenObserver);
+        }
+        if (mAdBlockObserver != null) {
+            mDataStore.unobserve(AcidSettings.ADBLOCK_ENABLED, mAdBlockObserver);
+        }
+    }
+
+    private void bindTileObservers() {
+        if (mTileObserversBound) return;
+        mTileObserversBound = true;
+        for (int i = 0; i < mTileBindings.size(); i++) {
+            TileObserverBinding binding = mTileBindings.get(i);
+            binding.source.observe(binding.observer);
+        }
+    }
+
+    private void unbindTileObservers(boolean clearBindings) {
+        if (mTileObserversBound) {
+            mTileObserversBound = false;
+            for (int i = 0; i < mTileBindings.size(); i++) {
+                TileObserverBinding binding = mTileBindings.get(i);
+                binding.source.unobserve(binding.observer);
+            }
+        }
+        if (clearBindings) {
+            mTileBindings.clear();
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        bindDataStoreObservers();
+        bindTileObservers();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        unbindDataStoreObservers();
+        unbindTileObservers(false);
+        super.onDetachedFromWindow();
+    }
+
     private List<TileSpec> buildDefaultTiles(final MenuActionListener listener) {
         List<TileSpec> list = new ArrayList<TileSpec>();
 
@@ -492,7 +575,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
             }
         ));
         list.add(new TileSpec(
-            AcidIcons.ICON_INCOGNITO, AcidIcons.ICON_INCOGNITO_OFF, "无痕模式", "无痕模式", false, mIncognitoState,
+            AcidIcons.ICON_INCOGNITO, AcidIcons.ICON_INCOGNITO, "无痕模式", "无痕模式", false, mIncognitoState,
             new Runnable() {
                 @Override public void run() { if (listener != null) listener.onToggleIncognitoMode(); }
             }
@@ -556,6 +639,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
      * automatically builds the required {@code 4x2} pages and indicator dots.
      */
     public void setTiles(List<TileSpec> specs) {
+        unbindTileObservers(true);
         mSpecs.clear();
         mTileViews.clear();
         mPageContainers.clear();
@@ -589,12 +673,13 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
                         cols[c] = tile;
 
                         if (spec.stateSource != null) {
-                            spec.stateSource.observe(new StateSource.Observer() {
+                            StateSource.Observer obs = new StateSource.Observer() {
                                 @Override
                                 public void onChanged(boolean value) {
                                     refreshSingleTile(spec, tile);
                                 }
-                            });
+                            };
+                            mTileBindings.add(new TileObserverBinding(spec.stateSource, obs));
                         }
                     } else {
                         cols[c] = new Space(ctx);
@@ -607,6 +692,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
             mPageContainers.add(pageLayout);
             mPagesRow.addView(pageLayout);
         }
+        bindTileObservers();
 
         // Dynamic N-page indicator dots
         int dotSize = AcidTheme.dp(ctx, 7);

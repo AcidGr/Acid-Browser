@@ -56,11 +56,28 @@ public final class TestRunner {
     private static int sFailed = 0;
 
     public static void main(String[] args) throws Exception {
+        boolean apkOnly = false;
+        if (args != null) {
+            for (String arg : args) {
+                if ("--apk-only".equals(arg)) {
+                    apkOnly = true;
+                }
+            }
+        }
+        if (apkOnly) {
+            System.out.println("[AcidTests] Running APK-only packaging & signature verification...");
+            run("1. Packaging & Assets: APK structure, DEX size, runtime assets and signature integrity", new TestCase() {
+                @Override public void execute() throws Exception { testPackagingAndAssetsIntegrity(true); }
+            });
+            System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
+            System.exit(sFailed > 0 ? 1 : 0);
+        }
+
         System.out.println("[AcidTests] Executing refactored core regression suite...");
 
         // 1. Packaging & Assets Integrity
         run("1. Packaging & Assets: APK structure, DEX size, runtime assets and signature integrity", new TestCase() {
-            @Override public void execute() throws Exception { testPackagingAndAssetsIntegrity(); }
+            @Override public void execute() throws Exception { testPackagingAndAssetsIntegrity(false); }
         });
 
         // 2. BuildInfo & Single Source of Truth
@@ -306,7 +323,7 @@ public final class TestRunner {
         "assets/skills/cloud_drive_download.md"
     };
 
-    private static void testPackagingAndAssetsIntegrity() throws Exception {
+    private static void testPackagingAndAssetsIntegrity(boolean requireApk) throws Exception {
         // A. Verify source assets existence and non-empty size
         for (String assetRelPath : REQUIRED_RUNTIME_ASSETS) {
             File f = new File(assetRelPath);
@@ -326,7 +343,8 @@ public final class TestRunner {
         assertTrue(bridgeContent.contains("window.__acidBridge"), "agent_bridge.js must declare window.__acidBridge");
         assertTrue(bridgeContent.length() > 30000, "agent_bridge.js must contain complete implementation (>30KB)");
 
-        // D. Inspect built APK if present (post-build.sh verification)
+        // D. Inspect built APK if present (or required via REQUIRE_APK=1 / --apk-only)
+        boolean mustHaveApk = requireApk || "1".equals(System.getenv("REQUIRE_APK"));
         File apkFile = new File("build/Acid-browser.apk");
         if (apkFile.exists() && apkFile.length() > 0) {
             assertTrue(apkFile.length() > 300 * 1024, "Built APK must be >= 300KB (actual: " + (apkFile.length() / 1024) + "KB)");
@@ -365,6 +383,9 @@ public final class TestRunner {
             } finally {
                 zip.close();
             }
+        } else if (mustHaveApk) {
+            assertTrue(false, "Built APK missing or empty at " + apkFile.getPath()
+                + " (required when REQUIRE_APK=1 or --apk-only)");
         }
     }
 
@@ -1994,9 +2015,23 @@ public final class TestRunner {
             "// ==UserScript==\n// @name UnwrapNoGrant\n// @unwrap\n// ==/UserScript==\nwindow.__u=1;"
         );
         assertTrue(!unwrapNoGrant.isGranted("GM_setValue"), "@unwrap without @grant must not auto-grant GM_setValue");
-        String shapedUnwrap = UserscriptShaper.shape(unwrapNoGrant, null, "unwrap_secret_tok");
+        String shapedUnwrap = UserscriptShaper.shape(
+            unwrapNoGrant,
+            Arrays.asList("window.__acidUnwrapReq = (window.__acidUnwrapReq || 0) + 1;"),
+            "unwrap_secret_tok"
+        );
         assertTrue(!shapedUnwrap.contains("unwrap_secret_tok"), "@unwrap without @grant must not embed native secret");
         assertTrue(shapedUnwrap.contains("window.__acidInjectedUserscripts"), "@unwrap output includes re-entrance guard");
+        String guardHeader = "if (!window.__acidInjectedUserscripts || !window.__acidInjectedUserscripts[\"unwrap_plain.user.js\"]) {";
+        assertTrue(shapedUnwrap.startsWith(guardHeader), "@unwrap output starts with idempotency guard");
+        int guardStartIdx = shapedUnwrap.indexOf(guardHeader);
+        int shimMarkIdx = shapedUnwrap.indexOf("window.__acidInjectedUserscripts[", guardHeader.length());
+        int reqMarkerIdx = shapedUnwrap.indexOf("/* === @require dependencies === */");
+        int bodyMarkerIdx = shapedUnwrap.indexOf("/* === Script Body (@unwrap: page scope) === */");
+        int closingBraceIdx = shapedUnwrap.lastIndexOf("}");
+        assertTrue(guardStartIdx == 0 && shimMarkIdx > guardStartIdx
+                && reqMarkerIdx > shimMarkIdx && bodyMarkerIdx > reqMarkerIdx && closingBraceIdx > bodyMarkerIdx,
+            "@unwrap wraps runtime shim guard, @require dependencies, and script body inside single idempotent block");
 
         UserscriptMeta unwrapExplicit = UserscriptMeta.parse(
             "unwrap_grant.user.js",
@@ -3318,11 +3353,15 @@ public final class TestRunner {
 
             // Optional symlink protection check (when FS permits symlinks)
             File symLeak = new File(wsDir, "sym_settings.txt");
+            boolean symCreated = false;
             try {
                 java.nio.file.Files.createSymbolicLink(symLeak.toPath(), new File(wsDir, "settings.json").toPath());
+                symCreated = true;
+            } catch (UnsupportedOperationException | IOException | SecurityException ignored) {}
+            if (symCreated) {
                 assertTrue(!AgentUploadManager.resolveUploadFiles(wsDir, java.util.Arrays.asList("sym_settings.txt")).ok,
                     "Symlink pointing to protected workspace file denied");
-            } catch (Throwable ignored) {}
+            }
 
             // 4. Parity with BrowserDataStore.clearWorkspaceTempFiles
             BrowserDataStore store = new BrowserDataStore(
@@ -4133,7 +4172,7 @@ public final class TestRunner {
             "Clamps corner radius safely for narrow segments (" + narrow.cornerRadius + ")");
     }
 
-    static void testTakeoverResumeAndRunningSteering() {
+    static void testTakeoverResumeAndRunningSteering() throws Exception {
         String fallback = "我已完成手动操作，请观察当前最新页面并继续完成任务。";
 
         // 1. Takeover resume must preserve custom user instructions instead of forcing fallback prompt
@@ -4204,7 +4243,7 @@ public final class TestRunner {
             "Focused URL bar moves in-app toast to top clear of IME");
     }
 
-    static void testGpuScreenshotCaptureAndMasking() {
+    static void testGpuScreenshotCaptureAndMasking() throws Exception {
         // 1. Hardware PixelCopy eligibility checks
         assertTrue(WindowPixelCopyCapturer.isHardwareCaptureEligible(
             26, true, false, true, false, true, true, 1080, 2000, 1080, 2400),
@@ -4512,14 +4551,12 @@ public final class TestRunner {
             AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
         }
 
-        try {
-            org.json.JSONObject takeoverArgs = new org.json.JSONObject();
-            takeoverArgs.put("action", "request_takeover");
-            takeoverArgs.put("reason", "需要完成图形验证码");
-            assertEquals("request_takeover · 需要完成图形验证码",
-                AcidAgentLoop.summarizeToolArgs("browser", takeoverArgs),
-                "request_takeover tool summary includes reason");
-        } catch (org.json.JSONException ignored) {}
+        org.json.JSONObject takeoverArgs = new org.json.JSONObject();
+        takeoverArgs.put("action", "request_takeover");
+        takeoverArgs.put("reason", "需要完成图形验证码");
+        assertEquals("request_takeover · 需要完成图形验证码",
+            AcidAgentLoop.summarizeToolArgs("browser", takeoverArgs),
+            "request_takeover tool summary includes reason");
     }
 
     static void testNetscapeBookmarkImportExportAndFolders() throws Exception {
@@ -5492,6 +5529,18 @@ public final class TestRunner {
                     AcidLocale.tr(WebDavClient.formatHttpError(405, "test")), "405 error dynamic EN");
                 assertEquals("Insufficient cloud storage or file too large (HTTP 507)",
                     AcidLocale.tr(WebDavClient.formatHttpError(507, "test")), "507 error dynamic EN");
+                assertEquals("Delete folder \"a\" and all bookmarks inside? This cannot be undone.",
+                    AcidLocale.tr("确定要删除文件夹「a」及其中的全部书签吗？此操作无法撤销。"),
+                    "Single-char folder delete prompt EN");
+                assertEquals("Delete folder \"\" and all bookmarks inside? This cannot be undone.",
+                    AcidLocale.tr("确定要删除文件夹「」及其中的全部书签吗？此操作无法撤销。"),
+                    "Empty folder delete prompt EN");
+                assertEquals("Imported 3 bookmarks (2 duplicates skipped)",
+                    AcidLocale.tr("已导入 3 条书签（跳过 2 条重复）"), "Bookmark import with duplicates EN");
+                assertEquals("已导入 条书签",
+                    AcidLocale.tr("已导入 条书签"), "Malformed bookmark import overlap does not throw");
+                assertEquals("已拦截 次",
+                    AcidLocale.tr("已拦截 次"), "Malformed blocked-times overlap does not throw");
             } finally {
                 AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
             }

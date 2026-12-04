@@ -10,7 +10,6 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
-import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -63,7 +62,6 @@ public class AcidIcons {
     public static final int ICON_MODEL = 37;
     public static final int ICON_EDIT = 38;
     public static final int ICON_INFO = 39;
-    public static final int ICON_INCOGNITO_OFF = 40;
 
     // File-type glyphs for the download list (all stroked, 24x24 viewBox).
     public static final int ICON_FILE_APK = 41;       // package / install box
@@ -404,7 +402,6 @@ public class AcidIcons {
                 break;
 
             case ICON_INCOGNITO:
-            case ICON_INCOGNITO_OFF:
                 // Fully scaled Fedora hat & sunglasses without redundant internal cuts (consistent visual weight)
                 p.addPath(parseSvgPath(
                     "M 2 10.5 C 5.5 9.2 18.5 9.2 22 10.5 " +

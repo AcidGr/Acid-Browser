@@ -121,10 +121,6 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
         mTipFootPaint.setTextAlign(Paint.Align.CENTER);
     }
 
-    private float dp(float v) {
-        return v * getResources().getDisplayMetrics().density;
-    }
-
     public void setControlMode(int mode) {
         if (mControlMode != mode) {
             mControlMode = mode;
@@ -277,37 +273,39 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
             return; // Never draw HUD overlay over tabs overview!
         }
 
+        Context ctx = getContext();
         // 1. Draw dim filter & centered guidance prompt card when tip is not dismissed
         if (mControlMode == MODE_AGENT && isCurrentTabDriven && !mDismissedTip) {
             // A. Dark translucent filter
             canvas.drawRect(0, 0, w, h, mDimFilterPaint);
 
             // B. Centered prompt card
-            float cardW = Math.min(w - dp(40), dp(320));
-            float cardH = dp(160);
+            float cardW = Math.min(w - AcidTheme.dp(ctx, 40), AcidTheme.dp(ctx, 320));
+            float cardH = AcidTheme.dp(ctx, 160);
             float cardLeft = (w - cardW) / 2f;
             float cardTop = (h - cardH) / 2f;
             mTipCardRect.set(cardLeft, cardTop, cardLeft + cardW, cardTop + cardH);
 
             // Card background & rounded border
-            canvas.drawRoundRect(mTipCardRect, dp(14), dp(14), mTipCardBgPaint);
-            mTipCardBorderPaint.setStrokeWidth(dp(1.5f));
-            canvas.drawRoundRect(mTipCardRect, dp(14), dp(14), mTipCardBorderPaint);
+            float tipRadius = AcidTheme.dp(ctx, 14);
+            canvas.drawRoundRect(mTipCardRect, tipRadius, tipRadius, mTipCardBgPaint);
+            mTipCardBorderPaint.setStrokeWidth(AcidTheme.dp(ctx, 1.5f));
+            canvas.drawRoundRect(mTipCardRect, tipRadius, tipRadius, mTipCardBorderPaint);
 
             float centerX = w / 2f;
-            float startY = cardTop + dp(32);
+            float startY = cardTop + AcidTheme.dp(ctx, 32);
 
             // Title
             canvas.drawText(AcidLocale.tr("Agent正在操作此页面"), centerX, startY, mTipTitlePaint);
 
             // Description lines
-            startY += dp(26);
+            startY += AcidTheme.dp(ctx, 26);
             canvas.drawText(AcidLocale.tr("请保持浏览器在前台或小窗。"), centerX, startY, mTipBodyPaint);
-            startY += dp(22);
+            startY += AcidTheme.dp(ctx, 22);
             canvas.drawText(AcidLocale.tr("切换标签页不影响Agent继续运行。"), centerX, startY, mTipBodyPaint);
 
             // Dismiss footnote
-            startY += dp(32);
+            startY += AcidTheme.dp(ctx, 32);
             canvas.drawText(AcidLocale.tr("● 点击关闭遮罩提示 ●"), centerX, startY, mTipFootPaint);
         }
 
@@ -323,7 +321,7 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
 
             int alpha = Math.min(255, Math.max(40, (int) (220 * alphaFactor)));
             mBorderPaint.setColor(Color.argb(alpha, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)));
-            float strokeW = dp(3.0f);
+            float strokeW = AcidTheme.dp(ctx, 3.0f);
             mBorderPaint.setStrokeWidth(strokeW);
             float half = strokeW / 2f;
             mBorderRect.set(half, half, w - half, h - half);
@@ -344,25 +342,29 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
             int alpha = (int) (255 * (1f - progress));
 
             // Outer expanding ring
-            float radius1 = dp(8) + dp(34) * progress;
-            mPulsePaint.setStrokeWidth(dp(2.5f));
+            float radius1 = AcidTheme.dp(ctx, 8) + AcidTheme.dp(ctx, 34) * progress;
+            mPulsePaint.setStrokeWidth(AcidTheme.dp(ctx, 2.5f));
             mPulsePaint.setColor(Color.argb(alpha, 0, 255, 136));
             canvas.drawCircle(p.x, p.y, radius1, mPulsePaint);
 
             // Inner crosshair dot
-            mPulsePaint.setStrokeWidth(dp(1.5f));
+            mPulsePaint.setStrokeWidth(AcidTheme.dp(ctx, 1.5f));
             mPulsePaint.setColor(Color.argb(alpha, 0, 229, 255));
-            canvas.drawCircle(p.x, p.y, dp(5), mPulsePaint);
+            canvas.drawCircle(p.x, p.y, AcidTheme.dp(ctx, 5), mPulsePaint);
 
             if (p.label != null && !p.label.isEmpty()) {
                 float textW = mLabelTextPaint.measureText(p.label);
-                float bx = Math.min(Math.max(dp(6), p.x - textW / 2f - dp(6)), w - textW - dp(16));
-                float by = Math.max(dp(24), p.y - dp(18));
-                mLabelRect.set(bx, by - dp(14), bx + textW + dp(12), by + dp(4));
+                float bx = Math.min(
+                    Math.max(AcidTheme.dp(ctx, 6), p.x - textW / 2f - AcidTheme.dp(ctx, 6)),
+                    w - textW - AcidTheme.dp(ctx, 16)
+                );
+                float by = Math.max(AcidTheme.dp(ctx, 24), p.y - AcidTheme.dp(ctx, 18));
+                mLabelRect.set(bx, by - AcidTheme.dp(ctx, 14), bx + textW + AcidTheme.dp(ctx, 12), by + AcidTheme.dp(ctx, 4));
                 mLabelBgPaint.setAlpha(alpha);
                 mLabelTextPaint.setAlpha(alpha);
-                canvas.drawRoundRect(mLabelRect, dp(4), dp(4), mLabelBgPaint);
-                canvas.drawText(p.label, bx + dp(6), by - dp(1), mLabelTextPaint);
+                float badgeRadius = AcidTheme.dp(ctx, 4);
+                canvas.drawRoundRect(mLabelRect, badgeRadius, badgeRadius, mLabelBgPaint);
+                canvas.drawText(p.label, bx + AcidTheme.dp(ctx, 6), by - AcidTheme.dp(ctx, 1), mLabelTextPaint);
             }
         }
 

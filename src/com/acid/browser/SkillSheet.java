@@ -53,9 +53,6 @@ public class SkillSheet extends AcidBottomSheetView {
                 });
             }
         };
-        if (mManager != null) {
-            mManager.addListener(mSkillsListener);
-        }
         setRootPage(buildSkillsListPage());
     }
 
@@ -539,25 +536,31 @@ public class SkillSheet extends AcidBottomSheetView {
                 public boolean onSubmit(final String url) {
                     if (mManager == null) return true;
                     AcidFeedback.info(ctx, "正在从远程拉取技能及附属文件...");
-                    AcidAsync.run(new Runnable() {
+                    AcidAsync.run(new AcidAsync.Task<SkillManager.ImportResult>() {
                         @Override
-                        public void run() {
-                            final SkillManager.ImportResult res = mManager.importSkillFromUrl(url);
-                            post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    if (!isAttachedToWindow() || !isShowing()) return;
-                                    if (res.success) {
-                                        String msg = res.fileCount > 1
-                                            ? "已导入技能包「" + res.title + "」(共 " + res.fileCount + " 个文件)"
-                                            : "已导入技能「" + res.title + "」";
-                                        AcidFeedback.ok(ctx, msg);
-                                        setRootPage(buildSkillsListPage());
-                                    } else {
-                                        AcidFeedback.error(ctx, res.errorMessage);
-                                    }
+                        public SkillManager.ImportResult execute() {
+                            return mManager.importSkillFromUrl(url);
+                        }
+                    }, new AcidAsync.Callback<SkillManager.ImportResult>() {
+                        @Override
+                        public void onSuccess(SkillManager.ImportResult res) {
+                            if (res == null) return;
+                            if (res.success) {
+                                String msg = res.fileCount > 1
+                                    ? "已导入技能包「" + res.title + "」(共 " + res.fileCount + " 个文件)"
+                                    : "已导入技能「" + res.title + "」";
+                                AcidFeedback.ok(ctx, msg);
+                                if (isAttachedToWindow() && isShowing()) {
+                                    setRootPage(buildSkillsListPage());
                                 }
-                            });
+                            } else {
+                                AcidFeedback.error(ctx, res.errorMessage);
+                            }
+                        }
+
+                        @Override
+                        public void onError(Exception error) {
+                            AcidFeedback.error(ctx, "导入失败: " + (error != null ? error.getMessage() : ""));
                         }
                     });
                     return true;
