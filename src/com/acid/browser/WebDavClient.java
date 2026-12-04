@@ -2,6 +2,7 @@ package com.acid.browser;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Base64;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -66,9 +67,6 @@ public final class WebDavClient {
     private static final String PROPFIND_BODY =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         + "<D:propfind xmlns:D=\"DAV:\"><D:prop><D:resourcetype/></D:prop></D:propfind>";
-
-    private static final char[] BASE64_TABLE =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
 
     private WebDavClient() {}
 
@@ -409,21 +407,7 @@ public final class WebDavClient {
     static String encodeBase64Utf8(String input) {
         byte[] data = (input != null ? input : "").getBytes(StandardCharsets.UTF_8);
         if (data.length == 0) return "";
-        StringBuilder out = new StringBuilder(((data.length + 2) / 3) * 4);
-        int i = 0;
-        while (i < data.length) {
-            int b0 = data[i++] & 0xFF;
-            boolean has1 = i < data.length;
-            int b1 = has1 ? (data[i++] & 0xFF) : 0;
-            boolean has2 = i < data.length;
-            int b2 = has2 ? (data[i++] & 0xFF) : 0;
-
-            out.append(BASE64_TABLE[b0 >> 2]);
-            out.append(BASE64_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]);
-            out.append(has1 ? BASE64_TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)] : '=');
-            out.append(has2 ? BASE64_TABLE[b2 & 0x3F] : '=');
-        }
-        return out.toString();
+        return Base64.encodeToString(data, Base64.NO_WRAP);
     }
 
     private static Map<String, String> buildAuthHeaders(WebDavConfig cfg) {
@@ -505,6 +489,7 @@ public final class WebDavClient {
             if (subResp.statusCode >= 200 && subResp.statusCode < 300) {
                 return "连接成功，云端同步目录已就绪";
             }
+            throw new WebDavException(subResp.statusCode, formatHttpError(subResp.statusCode, "访问同步目录"));
         }
         return "连接成功，WebDAV 服务可用";
     }
@@ -720,21 +705,19 @@ public final class WebDavClient {
         Socket socket = null;
         try {
             Socket plain = new Socket();
+            socket = plain;
             plain.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
             plain.setSoTimeout(READ_TIMEOUT_MS);
             if (isHttps) {
                 SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
                 SSLSocket ssl = (SSLSocket) factory.createSocket(plain, host, port, true);
+                socket = ssl;
                 ssl.setSoTimeout(READ_TIMEOUT_MS);
                 ssl.startHandshake();
                 HostnameVerifier hv = HttpsURLConnection.getDefaultHostnameVerifier();
                 if (!hv.verify(host, ssl.getSession())) {
-                    AcidIo.closeQuietly(ssl);
                     throw new IOException("TLS 主机名校验失败：" + host);
                 }
-                socket = ssl;
-            } else {
-                socket = plain;
             }
 
             String rawPath = url.getFile();
@@ -882,7 +865,7 @@ public final class WebDavClient {
         }
         String te = headers.get("transfer-encoding");
         if (te != null && te.toLowerCase(Locale.ROOT).contains("chunked")) {
-            return readChunkedBody(in, MAX_METADATA_BYTES);
+            return AcidHttp.readChunkedBody(in, MAX_METADATA_BYTES);
         }
         String clStr = headers.get("content-length");
         if (clStr != null) {
@@ -916,55 +899,5 @@ public final class WebDavClient {
             if (bos.size() >= MAX_METADATA_BYTES) break;
         }
         return bos.toByteArray();
-    }
-
-    private static byte[] readChunkedBody(BufferedInputStream in, int maxBytes) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        while (true) {
-            String sizeLine = readLineCrlf(in);
-            if (sizeLine == null) break;
-            int semi = sizeLine.indexOf(';');
-            String hex = (semi >= 0 ? sizeLine.substring(0, semi) : sizeLine).trim();
-            if (hex.isEmpty()) continue;
-            int chunkSize;
-            try {
-                chunkSize = Integer.parseInt(hex, 16);
-            } catch (NumberFormatException e) {
-                throw new IOException("Invalid chunked size: " + sizeLine, e);
-            }
-            if (chunkSize == 0) {
-                // Consume optional trailer headers until blank line
-                while (true) {
-                    String trailer = readLineCrlf(in);
-                    if (trailer == null || trailer.isEmpty()) break;
-                }
-                break;
-            }
-            byte[] buf = new byte[4096];
-            int remaining = chunkSize;
-            while (remaining > 0) {
-                int n = in.read(buf, 0, Math.min(buf.length, remaining));
-                if (n == -1) throw new EOFException("Unexpected EOF inside HTTP chunk");
-                int allow = Math.min(n, maxBytes - out.size());
-                if (allow > 0) out.write(buf, 0, allow);
-                remaining -= n;
-            }
-            readLineCrlf(in); // trailing CRLF after chunk data
-        }
-        return out.toByteArray();
-    }
-
-    private static String readLineCrlf(BufferedInputStream in) throws IOException {
-        ByteArrayOutputStream line = new ByteArrayOutputStream(64);
-        int b;
-        boolean seenAny = false;
-        while ((b = in.read()) != -1) {
-            seenAny = true;
-            if (b == '\n') break;
-            if (b != '\r') line.write(b);
-            if (line.size() > 8192) throw new IOException("Chunk header line too long");
-        }
-        if (!seenAny && b == -1) return null;
-        return new String(line.toByteArray(), StandardCharsets.ISO_8859_1);
     }
 }

@@ -2,6 +2,8 @@ package com.acid.browser.download;
 
 import android.app.DownloadManager;
 
+import com.acid.browser.AcidIo;
+
 import java.util.Locale;
 
 /**
@@ -73,10 +75,6 @@ public class DownloadItem {
         this.timestamp = timestamp > 0 ? timestamp : System.currentTimeMillis();
     }
 
-    public DownloadItem(String url, String mimeType, long contentLength) {
-        this(0, "download", url, mimeType, contentLength, 0, 0, System.currentTimeMillis());
-    }
-
     public String getFormattedSpeed() {
         return formattedSpeed != null ? formattedSpeed : "";
     }
@@ -86,11 +84,8 @@ public class DownloadItem {
     }
 
     public static String formatSize(long bytes) {
-        if (bytes <= 0) return "未知大小";
-        if (bytes < 1024) return bytes + " B";
-        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
-        if (bytes < 1024 * 1024 * 1024) return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
-        return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+        if (bytes <= 0L) return "未知大小";
+        return AcidIo.formatFileSize(bytes);
     }
 
     private static boolean matches(String name, String[] exts) {

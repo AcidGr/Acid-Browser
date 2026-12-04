@@ -21,6 +21,7 @@ public final class NetscapeBookmarkCodec {
 
     public static final int MAX_IMPORT_BYTES = 16 * 1024 * 1024;
     public static final int MAX_FOLDER_LENGTH = 160;
+    private static final int MAX_FOLDER_DEPTH = 160;
 
     private static final long WEBKIT_EPOCH_OFFSET_US = 11644473600000000L;
 
@@ -246,8 +247,15 @@ public final class NetscapeBookmarkCodec {
         while (i < len) {
             char c = s.charAt(i);
             if (c == '&') {
-                int semi = s.indexOf(';', i + 1);
-                if (semi > i + 1 && semi - i <= 12) {
+                int limit = Math.min(len, i + 13);
+                int semi = -1;
+                for (int j = i + 1; j < limit; j++) {
+                    if (s.charAt(j) == ';') {
+                        semi = j;
+                        break;
+                    }
+                }
+                if (semi > i + 1) {
                     String entity = s.substring(i + 1, semi);
                     String decoded = decodeSingleEntity(entity);
                     if (decoded != null) {
@@ -457,6 +465,7 @@ public final class NetscapeBookmarkCodec {
         List<BrowserDataStore.EntryItem> results = new ArrayList<BrowserDataStore.EntryItem>();
         List<Boolean> dlPushedFolder = new ArrayList<Boolean>();
         List<String> folderStack = new ArrayList<String>();
+        String cachedFolderPath = "";
         String pendingFolder = null;
 
         int len = html.length();
@@ -502,12 +511,14 @@ public final class NetscapeBookmarkCodec {
             if (matchesTagPrefix(html, lt, "dl")) {
                 int tagClose = findTagEndQuoteAware(html, lt + 3);
                 if (tagClose < 0) break;
-                if (pendingFolder != null && !pendingFolder.isEmpty()) {
+                if (pendingFolder != null && !pendingFolder.isEmpty() && folderStack.size() < MAX_FOLDER_DEPTH) {
                     folderStack.add(pendingFolder);
                     dlPushedFolder.add(Boolean.TRUE);
+                    cachedFolderPath = null;
                     pendingFolder = null;
                 } else {
                     dlPushedFolder.add(Boolean.FALSE);
+                    pendingFolder = null;
                 }
                 pos = tagClose + 1;
                 continue;
@@ -515,14 +526,16 @@ public final class NetscapeBookmarkCodec {
 
             if (matchesTagPrefix(html, lt, "/dl")) {
                 int tagClose = findTagEndQuoteAware(html, lt + 4);
+                if (tagClose < 0) break;
                 pendingFolder = null;
                 if (!dlPushedFolder.isEmpty()) {
                     boolean pushed = dlPushedFolder.remove(dlPushedFolder.size() - 1).booleanValue();
                     if (pushed && !folderStack.isEmpty()) {
                         folderStack.remove(folderStack.size() - 1);
+                        cachedFolderPath = null;
                     }
                 }
-                pos = tagClose >= 0 ? tagClose + 1 : lt + 4;
+                pos = tagClose + 1;
                 continue;
             }
 
@@ -556,8 +569,10 @@ public final class NetscapeBookmarkCodec {
                         String title = collapseSpaces(decodeHtmlEntities(stripInlineTags(rawTitle)));
                         if (title.isEmpty()) title = href;
                         long timeMs = parseAddDateToMillis(attrs.get("add_date"));
-                        String folder = joinFolderStack(folderStack);
-                        results.add(new BrowserDataStore.EntryItem(title, href, timeMs, folder));
+                        if (cachedFolderPath == null) {
+                            cachedFolderPath = joinFolderStack(folderStack);
+                        }
+                        results.add(new BrowserDataStore.EntryItem(title, href, timeMs, cachedFolderPath));
                     }
                 }
                 pos = nextPos;

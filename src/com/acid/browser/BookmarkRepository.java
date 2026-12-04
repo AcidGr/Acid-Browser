@@ -266,10 +266,6 @@ public class BookmarkRepository {
         return saveBookmarksToJsonFile(null, 0);
     }
 
-    public boolean saveBookmarksToJsonFile(JSONArray cachedArr) {
-        return saveBookmarksToJsonFile(cachedArr, 0);
-    }
-
     public boolean saveBookmarksToJsonFile(JSONArray cachedArr, long expectedRevision) {
         File file = mBookmarksJsonFile;
         if (file == null) return false;
@@ -491,10 +487,6 @@ public class BookmarkRepository {
         }
         dispatchFlush(flush, true);
         return matched;
-    }
-
-    public boolean updateBookmark(int index, String title, String url) {
-        return updateBookmarkInternal(index, title, url, null, false);
     }
 
     public boolean updateBookmark(int index, String title, String url, String folder) {

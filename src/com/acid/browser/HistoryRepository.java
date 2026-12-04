@@ -326,14 +326,6 @@ public class HistoryRepository {
         }
     }
 
-    /**
-     * Writes the most recent {@link #HISTORY_JSON_SNAPSHOT_LIMIT} entries as a read-only
-     * JSON snapshot to {@code history.json}. Never reads back external edits.
-     */
-    public boolean exportSnapshotToJsonFile() {
-        return exportSnapshotToJsonFile(0L);
-    }
-
     boolean exportSnapshotToJsonFile(long expectedRevision) {
         File file = mHistoryJsonFile;
         if (file == null) return false;

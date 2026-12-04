@@ -559,10 +559,6 @@ public class BrowserDataStore {
         return changed ? new ChangedKeyEntry<T>(key, nextVal) : null;
     }
 
-    public boolean reloadFromJsonFile() {
-        return reloadFromJsonFile(false);
-    }
-
     public boolean reloadFromJsonFile(boolean forceOverwritePending) {
         return reloadSettingsInternal(forceOverwritePending, false);
     }
@@ -728,6 +724,17 @@ public class BrowserDataStore {
     public String getCustomSearchEngineUrl() { return get(AcidSettings.SEARCH_ENGINE_CUSTOM_URL); }
     public void setCustomSearchEngineUrl(String url) { set(AcidSettings.SEARCH_ENGINE_CUSTOM_URL, url); }
 
+    private static boolean isValidSearchTemplate(String template) {
+        if (template == null) return false;
+        String trimmed = template.trim();
+        if (trimmed.isEmpty()) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c < 0x20 || c == 0x7F) return false;
+        }
+        return AcidHttp.isAllowedHttpUrl(trimmed.replace("%s", "q"));
+    }
+
     public String buildSearchUrl(String query) {
         if (query == null) query = "";
         int idx = getSearchEngineIndex();
@@ -736,8 +743,8 @@ public class BrowserDataStore {
             template = SEARCH_ENGINE_URLS[idx];
         } else if (idx == SEARCH_CUSTOM) {
             String custom = getCustomSearchEngineUrl();
-            if (!TextUtils.isEmpty(custom)) {
-                template = custom;
+            if (isValidSearchTemplate(custom)) {
+                template = custom.trim();
             }
         }
         if (TextUtils.isEmpty(template)) {
@@ -746,13 +753,15 @@ public class BrowserDataStore {
 
         try {
             String encoded = java.net.URLEncoder.encode(query, "UTF-8");
-            if (template.contains("%s")) {
-                return template.replace("%s", encoded);
-            } else {
-                return template + encoded;
+            String result = template.contains("%s")
+                ? template.replace("%s", encoded)
+                : (template + encoded);
+            if (AcidHttp.isAllowedHttpUrl(result)) {
+                return result;
             }
+            return "https://www.google.com/search?q=" + encoded;
         } catch (Exception e) {
-            return "https://www.google.com/search?q=" + query;
+            return SEARCH_ENGINE_URLS[SEARCH_BING].replace("%s", "");
         }
     }
 
@@ -771,19 +780,50 @@ public class BrowserDataStore {
     public String getCustomHomeUrl() { return get(AcidSettings.HOME_CUSTOM_URL); }
     public void setCustomHomeUrl(String url) { set(AcidSettings.HOME_CUSTOM_URL, url); }
 
+    private String sanitizeCustomHomeUrl(String raw) {
+        if (TextUtils.isEmpty(raw)) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c < 0x20 || c == 0x7F) return null;
+        }
+        if ("about:blank".equalsIgnoreCase(trimmed)) {
+            return "about:blank";
+        }
+        if (BrowserController.isTrustedLocalHomepageFileUrl(trimmed, mWorkspaceDir)) {
+            return trimmed;
+        }
+        if (AcidHttp.isAllowedHttpUrl(trimmed)) {
+            return trimmed;
+        }
+        if (trimmed.indexOf(' ') >= 0 || trimmed.contains("://")) {
+            return null;
+        }
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("javascript:")
+            || lower.startsWith("vbscript:")
+            || lower.startsWith("data:")
+            || lower.startsWith("blob:")
+            || lower.startsWith("content:")
+            || lower.startsWith("intent:")
+            || lower.startsWith("file:")
+            || lower.startsWith("about:")) {
+            return null;
+        }
+        String candidate = "https://" + trimmed;
+        return AcidHttp.isAllowedHttpUrl(candidate) ? candidate : null;
+    }
+
     public String getEffectiveHomeUrl() {
         int type = getHomeType();
         if (type == HOME_BLANK) {
             return "about:blank";
         }
         if (type == HOME_CUSTOM) {
-            String custom = getCustomHomeUrl();
-            if (!TextUtils.isEmpty(custom)) {
-                custom = custom.trim();
-                if (!custom.startsWith("http://") && !custom.startsWith("https://") && !custom.startsWith("file://") && !custom.startsWith("about:")) {
-                    custom = "https://" + custom;
-                }
-                return custom;
+            String safeCustom = sanitizeCustomHomeUrl(getCustomHomeUrl());
+            if (safeCustom != null) {
+                return safeCustom;
             }
         }
         if (mWorkspaceDir != null) {
@@ -837,19 +877,6 @@ public class BrowserDataStore {
     // Workspace & Browsing Data Cleanup Service
     // =========================================================================
 
-    private static void deleteDirRecursively(File dir) {
-        if (dir == null || !dir.exists()) return;
-        if (dir.isDirectory()) {
-            File[] children = dir.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    deleteDirRecursively(child);
-                }
-            }
-        }
-        dir.delete();
-    }
-
     /**
      * Removes temporary workspace files while strictly preserving user configuration,
      * userscripts, adblock rules, and bundled skills.
@@ -866,7 +893,7 @@ public class BrowserDataStore {
                 continue;
             }
             if (f.isDirectory()) {
-                deleteDirRecursively(f);
+                AcidIo.deleteRecursively(f);
                 deletedCount++;
             } else if (f.delete()) {
                 deletedCount++;
@@ -897,10 +924,10 @@ public class BrowserDataStore {
                 Log.w(TAG, "Failed to clear favicon cache", e);
             }
             try {
-                deleteDirRecursively(mContext.getCacheDir());
+                AcidIo.deleteChildrenRecursively(mContext.getCacheDir());
                 if (android.os.Build.VERSION.SDK_INT >= 21) {
                     File codeCache = mContext.getCodeCacheDir();
-                    if (codeCache != null) deleteDirRecursively(codeCache);
+                    if (codeCache != null) AcidIo.deleteChildrenRecursively(codeCache);
                 }
                 android.webkit.WebViewDatabase.getInstance(mContext).clearFormData();
                 android.webkit.WebViewDatabase.getInstance(mContext).clearHttpAuthUsernamePassword();
@@ -1048,6 +1075,11 @@ public class BrowserDataStore {
         return mHistoryRepo.removeHistoryByUrls(urls);
     }
 
+    public void close() {
+        stopWatchingSettingsFile();
+        mHistoryRepo.close();
+    }
+
     public void recordHistory(String url, String title, boolean incognitoMode) {
         mHistoryRepo.recordHistory(url, title, incognitoMode);
     }
@@ -1113,15 +1145,6 @@ public class BrowserDataStore {
             prefs()
                 .edit()
                 .putString(PREF_DOWNLOADS, arr.toString())
-                .apply();
-        }
-    }
-
-    public void clearDownloads() {
-        synchronized (mDownloadsLock) {
-            prefs()
-                .edit()
-                .putString(PREF_DOWNLOADS, "[]")
                 .apply();
         }
     }

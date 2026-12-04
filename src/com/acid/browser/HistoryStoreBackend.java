@@ -100,7 +100,7 @@ interface HistoryStoreBackend {
 
         private static final String TAG = "AcidHistorySqlite";
         static final String DB_NAME = "acid_history.db";
-        private static final int DB_VERSION = 1;
+        private static final int DB_VERSION = 2;
 
         private static final String TABLE_HISTORY = "history";
         private static final String COL_URL = "url";
@@ -149,6 +149,10 @@ interface HistoryStoreBackend {
                     + TABLE_HISTORY + "(" + COL_LAST_VISIT_TIME + " DESC)"
             );
             db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_history_top_sites ON "
+                    + TABLE_HISTORY + "(" + COL_VISIT_COUNT + " DESC, " + COL_LAST_VISIT_TIME + " DESC)"
+            );
+            db.execSQL(
                 "CREATE TABLE IF NOT EXISTS " + TABLE_META + " ("
                     + COL_KEY + " TEXT PRIMARY KEY, "
                     + COL_VAL + " TEXT NOT NULL"
@@ -158,7 +162,12 @@ interface HistoryStoreBackend {
 
         @Override
         public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-            // Schema v1; future migrations will alter tables incrementally here without data loss.
+            if (oldVersion < 2) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS idx_history_top_sites ON "
+                        + TABLE_HISTORY + "(" + COL_VISIT_COUNT + " DESC, " + COL_LAST_VISIT_TIME + " DESC)"
+                );
+            }
             onCreate(db);
         }
 

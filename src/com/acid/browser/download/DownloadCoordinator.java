@@ -27,13 +27,14 @@ import org.json.JSONObject;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -118,15 +119,6 @@ public class DownloadCoordinator {
         mDownloader.removeListener(mDownloaderListener);
     }
 
-    public void setDataStore(BrowserDataStore dataStore) {
-        mDataStore = dataStore;
-        reloadSavedDownloads();
-    }
-
-    public BrowserDataStore getDataStore() {
-        return mDataStore;
-    }
-
     public int getDownloaderEngine() {
         return (mDataStore != null) ? mDataStore.getDownloaderEngine() : AcidSettings.DOWNLOADER_BUILTIN;
     }
@@ -148,13 +140,15 @@ public class DownloadCoordinator {
                     changed = true;
                 }
             }
+            Future<?> persistFuture = null;
             synchronized (mDownloads) {
                 mDownloads.clear();
                 mDownloads.addAll(saved);
                 if (changed) {
-                    mDataStore.saveDownloads(mDownloads);
+                    persistFuture = schedulePersistDownloadsLocked();
                 }
             }
+            awaitPersistIfOffMainThread(persistFuture);
         }
     }
 
@@ -463,7 +457,7 @@ public class DownloadCoordinator {
         return resolveUniqueFileName(destDir, rawFileName, null);
     }
 
-    public synchronized String generateUniqueFileName(File destDir, final String rawFileName) {
+    public String generateUniqueFileName(File destDir, final String rawFileName) {
         if (destDir == null) {
             destDir = getDownloadDestinationDir();
         }
@@ -482,14 +476,10 @@ public class DownloadCoordinator {
         }
     }
 
-    public AcidDownloader getDownloader() {
-        return mDownloader;
-    }
-
     /** Must be called while holding {@code mDownloads} lock. */
-    private void schedulePersistDownloadsLocked() {
+    private Future<?> schedulePersistDownloadsLocked() {
         final BrowserDataStore store = mDataStore;
-        if (store == null) return;
+        if (store == null) return null;
         final List<DownloadItem> snapshot = new ArrayList<DownloadItem>(mDownloads.size());
         for (int i = 0; i < mDownloads.size(); i++) {
             DownloadItem src = mDownloads.get(i);
@@ -508,23 +498,28 @@ public class DownloadCoordinator {
             snapshot.add(copy);
         }
         final long seq = mPersistSeq.incrementAndGet();
-        if (AcidAsync.isMainThread()) {
-            AcidAsync.runSerialized(new Runnable() {
-                @Override
-                public void run() {
-                    if (seq < mPersistSeq.get()) return;
-                    store.saveDownloads(snapshot);
-                }
-            });
-        } else {
-            store.saveDownloads(snapshot);
-        }
+        return AcidAsync.runSerialized(new Runnable() {
+            @Override
+            public void run() {
+                if (seq < mPersistSeq.get()) return;
+                store.saveDownloads(snapshot);
+            }
+        });
+    }
+
+    private static void awaitPersistIfOffMainThread(Future<?> future) {
+        if (future == null || AcidAsync.isMainThread()) return;
+        if (Thread.currentThread().getName().startsWith("AcidAsync-SerialIO")) return;
+        try {
+            future.get(3000L, TimeUnit.MILLISECONDS);
+        } catch (Exception ignored) {}
     }
 
     private void updateDownloadItemFromTask(DownloadTask task, boolean forcePersist) {
         if (task == null) return;
         boolean changed = false;
         boolean statusChanged = false;
+        Future<?> persistFuture = null;
         synchronized (mDownloads) {
             for (DownloadItem it : mDownloads) {
                 if (it.downloadId == task.id) {
@@ -552,10 +547,11 @@ public class DownloadCoordinator {
                 long now = System.currentTimeMillis();
                 if (forcePersist || statusChanged || (now - mLastPersistTimeMs >= PERSIST_THROTTLE_MS)) {
                     mLastPersistTimeMs = now;
-                    schedulePersistDownloadsLocked();
+                    persistFuture = schedulePersistDownloadsLocked();
                 }
             }
         }
+        awaitPersistIfOffMainThread(persistFuture);
     }
 
     public static final String UA_BAIDU_NETDISK =
@@ -741,6 +737,7 @@ public class DownloadCoordinator {
         long now = System.currentTimeMillis();
 
         DownloadItem savedItem = null;
+        Future<?> persistFuture = null;
         synchronized (mDownloads) {
             // If an unstarted/failed entry with the same URL already exists, update and promote it
             for (int i = 0; i < mDownloads.size(); i++) {
@@ -775,9 +772,10 @@ public class DownloadCoordinator {
             }
             mDownloads.add(0, savedItem);
             if (mDataStore != null) {
-                schedulePersistDownloadsLocked();
+                persistFuture = schedulePersistDownloadsLocked();
             }
         }
+        awaitPersistIfOffMainThread(persistFuture);
 
         Log.i(TAG, "[DOWNLOAD] Saved for later: " + fileName + " (id=" + savedItem.downloadId + ")");
         AcidFeedback.info(mContext, "已暂存至下载管理: " + fileName + "\n可在「下载管理」中随时点击下载");
@@ -894,23 +892,27 @@ public class DownloadCoordinator {
                 now
             );
 
+            Future<?> persistFuture = null;
             synchronized (mDownloads) {
                 mDownloads.add(0, item);
                 if (mDataStore != null) {
-                    schedulePersistDownloadsLocked();
+                    persistFuture = schedulePersistDownloadsLocked();
                 }
             }
+            awaitPersistIfOffMainThread(persistFuture);
 
             final DownloadTask task;
             try {
                 task = mDownloader.enqueue(taskId, url, safeFileName, effectiveMime, destDir, headers);
             } catch (Exception enqueueErr) {
+                Future<?> rollbackFuture = null;
                 synchronized (mDownloads) {
                     mDownloads.remove(item);
                     if (mDataStore != null) {
-                        schedulePersistDownloadsLocked();
+                        rollbackFuture = schedulePersistDownloadsLocked();
                     }
                 }
+                awaitPersistIfOffMainThread(rollbackFuture);
                 throw enqueueErr;
             }
 
@@ -989,12 +991,14 @@ public class DownloadCoordinator {
             );
             item.isSystemDownload = true;
 
+            Future<?> persistFuture = null;
             synchronized (mDownloads) {
                 mDownloads.add(0, item);
                 if (mDataStore != null) {
-                    mDataStore.saveDownloads(mDownloads);
+                    persistFuture = schedulePersistDownloadsLocked();
                 }
             }
+            awaitPersistIfOffMainThread(persistFuture);
 
             Log.i(TAG, "[DOWNLOAD] Enqueued system task: " + safeFileName + " (id=" + downloadId + ") -> /Download/");
             AcidFeedback.ok(mContext, "已通过系统下载器开始下载: " + safeFileName);
@@ -1046,21 +1050,7 @@ public class DownloadCoordinator {
     public boolean resumeDownload(long downloadId) {
         DownloadTask task = mDownloader.getTask(downloadId);
         if (task != null) {
-            if (task.status == DownloadTask.STATUS_FAILED) {
-                // If range is supported and checkpoint exists, resume without redownloading from 0%
-                if (task.supportsRange && task.checkpointFile != null && task.checkpointFile.exists()) {
-                    return mDownloader.resume(downloadId);
-                }
-                // Non-range download or missing checkpoint: cancel stale task without deleting physical files
-                String retryUrl = task.url;
-                String retryFileName = task.fileName;
-                String retryMime = task.mimeType;
-                long retryContentLength = task.contentLength;
-                mDownloader.cancel(downloadId, false);
-                startDownload(retryUrl, retryFileName, null, null, retryMime, retryContentLength);
-                return true;
-            }
-            return mDownloader.resume(downloadId);
+            return resumeLiveTask(downloadId, task);
         }
 
         int sysStatus = querySystemDownloadStatus(downloadId);
@@ -1078,14 +1068,51 @@ public class DownloadCoordinator {
             removeSystemDownloadQuietly(downloadId);
         }
 
+        DownloadItem savedTarget = null;
+        DownloadTask racedTask = null;
         synchronized (mDownloads) {
-            for (DownloadItem it : mDownloads) {
-                if (it.downloadId == downloadId) {
-                    return resumeSavedDownload(it);
+            racedTask = mDownloader.getTask(downloadId);
+            if (racedTask == null) {
+                for (DownloadItem it : mDownloads) {
+                    if (it.downloadId == downloadId) {
+                        if (it.status == DownloadTask.STATUS_RUNNING
+                            || it.status == DownloadTask.STATUS_PENDING
+                            || it.status == DownloadTask.STATUS_SUCCESSFUL
+                            || it.status == DownloadManager.STATUS_SUCCESSFUL) {
+                            return false;
+                        }
+                        savedTarget = it;
+                        break;
+                    }
                 }
             }
         }
+        if (racedTask != null) {
+            return resumeLiveTask(downloadId, racedTask);
+        }
+        if (savedTarget != null) {
+            return resumeSavedDownload(savedTarget);
+        }
         return false;
+    }
+
+    private boolean resumeLiveTask(long downloadId, DownloadTask task) {
+        if (task == null) return false;
+        if (task.status == DownloadTask.STATUS_FAILED) {
+            // If range is supported and checkpoint exists, resume without redownloading from 0%
+            if (task.supportsRange && task.checkpointFile != null && task.checkpointFile.exists()) {
+                return mDownloader.resume(downloadId);
+            }
+            // Non-range download or missing checkpoint: cancel stale task without deleting physical files
+            String retryUrl = task.url;
+            String retryFileName = task.fileName;
+            String retryMime = task.mimeType;
+            long retryContentLength = task.contentLength;
+            mDownloader.cancel(downloadId, false);
+            startDownload(retryUrl, retryFileName, null, null, retryMime, retryContentLength);
+            return true;
+        }
+        return mDownloader.resume(downloadId);
     }
 
     public static boolean isCheckpointMatchingUrl(File checkpointFile, String expectedUrl) {
@@ -1134,15 +1161,26 @@ public class DownloadCoordinator {
             }
 
             Map<String, String> headers = buildCloudDriveAwareHeaders(it.url, null);
-            final boolean prevSystemDownload = it.isSystemDownload;
-            final int prevStatus = it.status;
+            final boolean prevSystemDownload;
+            final int prevStatus;
+            Future<?> persistFuture = null;
             synchronized (mDownloads) {
+                if (it.status == DownloadTask.STATUS_RUNNING
+                    || it.status == DownloadTask.STATUS_PENDING
+                    || it.status == DownloadTask.STATUS_SUCCESSFUL
+                    || it.status == DownloadManager.STATUS_SUCCESSFUL
+                    || mDownloader.getTask(it.downloadId) != null) {
+                    return false;
+                }
+                prevSystemDownload = it.isSystemDownload;
+                prevStatus = it.status;
                 it.isSystemDownload = false;
                 it.status = DownloadTask.STATUS_RUNNING;
                 if (mDataStore != null) {
-                    mDataStore.saveDownloads(mDownloads);
+                    persistFuture = schedulePersistDownloadsLocked();
                 }
             }
+            awaitPersistIfOffMainThread(persistFuture);
             try {
                 mDownloader.enqueue(
                     it.downloadId,
@@ -1153,13 +1191,17 @@ public class DownloadCoordinator {
                     headers
                 );
             } catch (Exception enqueueErr) {
+                Future<?> rollbackFuture = null;
                 synchronized (mDownloads) {
-                    it.isSystemDownload = prevSystemDownload;
-                    it.status = prevStatus;
-                    if (mDataStore != null) {
-                        mDataStore.saveDownloads(mDownloads);
+                    if (mDownloader.getTask(it.downloadId) == null) {
+                        it.isSystemDownload = prevSystemDownload;
+                        it.status = prevStatus;
+                        if (mDataStore != null) {
+                            rollbackFuture = schedulePersistDownloadsLocked();
+                        }
                     }
                 }
+                awaitPersistIfOffMainThread(rollbackFuture);
                 throw enqueueErr;
             }
             return true;
@@ -1175,6 +1217,7 @@ public class DownloadCoordinator {
      */
     public void redownload(long downloadId) {
         DownloadItem target = null;
+        Future<?> persistFuture = null;
         synchronized (mDownloads) {
             for (int i = 0; i < mDownloads.size(); i++) {
                 DownloadItem it = mDownloads.get(i);
@@ -1184,10 +1227,11 @@ public class DownloadCoordinator {
                     break;
                 }
             }
-            if (mDataStore != null) {
-                mDataStore.saveDownloads(mDownloads);
+            if (target != null && mDataStore != null) {
+                persistFuture = schedulePersistDownloadsLocked();
             }
         }
+        awaitPersistIfOffMainThread(persistFuture);
         if (target == null) return;
 
         // 1. Inspect task & checkpoint ownership before cancelling (cancel removes task & deletes .part.cfg)
@@ -1323,11 +1367,7 @@ public class DownloadCoordinator {
                     continue;
                 }
 
-                boolean activeStatus = it.status == DownloadManager.STATUS_RUNNING
-                    || it.status == DownloadManager.STATUS_PENDING
-                    || it.status == DownloadManager.STATUS_PAUSED;
-                boolean isPausedBuiltinTask = !it.isSystemDownload && it.status == DownloadTask.STATUS_PAUSED;
-                if (dm == null || (!it.isSystemDownload && !activeStatus) || isPausedBuiltinTask) {
+                if (dm == null || !it.isSystemDownload) {
                     continue;
                 }
                 sysIdsToQuery.add(Long.valueOf(it.downloadId));
@@ -1377,6 +1417,7 @@ public class DownloadCoordinator {
         }
 
         // Phase 3: Apply batched system download results and persist if changed
+        Future<?> persistFuture = null;
         synchronized (mDownloads) {
             if (querySucceeded && snapshots != null) {
                 Set<Long> queriedSet = new HashSet<Long>(sysIdsToQuery);
@@ -1403,9 +1444,7 @@ public class DownloadCoordinator {
                         boolean activeStatus = it.status == DownloadManager.STATUS_RUNNING
                             || it.status == DownloadManager.STATUS_PENDING
                             || it.status == DownloadManager.STATUS_PAUSED;
-                        if ((it.isSystemDownload && activeStatus)
-                            || it.status == DownloadManager.STATUS_RUNNING
-                            || it.status == DownloadManager.STATUS_PENDING) {
+                        if (it.isSystemDownload && activeStatus) {
                             it.status = DownloadManager.STATUS_FAILED;
                             changed = true;
                         }
@@ -1419,9 +1458,10 @@ public class DownloadCoordinator {
             }
 
             if (changed && mDataStore != null) {
-                mDataStore.saveDownloads(mDownloads);
+                persistFuture = schedulePersistDownloadsLocked();
             }
         }
+        awaitPersistIfOffMainThread(persistFuture);
 
         return anyActive;
     }
@@ -1560,10 +1600,6 @@ public class DownloadCoordinator {
         return file;
     }
 
-    public boolean deleteDownload(long downloadId, boolean deletePhysicalFile) {
-        return deleteDownloads(Collections.singletonList(Long.valueOf(downloadId)), deletePhysicalFile) > 0;
-    }
-
     /**
      * Deletes multiple download records in one batch lock/persist transaction, optionally removing
      * physical files that are no longer referenced by any surviving record.
@@ -1588,6 +1624,7 @@ public class DownloadCoordinator {
         }
 
         List<DownloadItem> removedItems = new ArrayList<DownloadItem>();
+        Future<?> persistFuture = null;
         synchronized (mDownloads) {
             List<DownloadItem> remaining = new ArrayList<DownloadItem>(mDownloads.size());
             for (int i = 0; i < mDownloads.size(); i++) {
@@ -1603,6 +1640,9 @@ public class DownloadCoordinator {
             }
             mDownloads.clear();
             mDownloads.addAll(remaining);
+            if (mDataStore != null) {
+                persistFuture = schedulePersistDownloadsLocked();
+            }
         }
 
         for (int i = 0; i < removedItems.size(); i++) {
@@ -1665,67 +1705,7 @@ public class DownloadCoordinator {
             }
         }
 
-        synchronized (mDownloads) {
-            if (mDataStore != null) {
-                mDataStore.saveDownloads(mDownloads);
-            }
-        }
+        awaitPersistIfOffMainThread(persistFuture);
         return removedItems.size();
-    }
-
-    public void clearDownloads() {
-        final List<DownloadItem> snapshot;
-        synchronized (mDownloads) {
-            snapshot = new ArrayList<DownloadItem>(mDownloads);
-            mDownloads.clear();
-        }
-        if (mDataStore != null) {
-            mDataStore.clearDownloads();
-        }
-        if (!snapshot.isEmpty()) {
-            AcidAsync.run(new Runnable() {
-                @Override
-                public void run() {
-                    DownloadManager dm = null;
-                    try {
-                        if (mContext != null) {
-                            dm = (DownloadManager) mContext.getSystemService(Context.DOWNLOAD_SERVICE);
-                        }
-                    } catch (Exception ignored) {}
-                    File destDir = getDownloadDestinationDir();
-                    for (DownloadItem it : snapshot) {
-                        if (it == null || it.downloadId <= 0) continue;
-                        DownloadTask t = mDownloader.getTask(it.downloadId);
-                        if (t != null) {
-                            boolean unfinished = t.status != DownloadTask.STATUS_SUCCESSFUL;
-                            mDownloader.cancel(it.downloadId, unfinished);
-                        } else {
-                            if (!it.isSystemDownload
-                                && it.status != DownloadManager.STATUS_SUCCESSFUL
-                                && it.status != DownloadItem.STATUS_SAVED
-                                && destDir != null && it.fileName != null && !it.fileName.isEmpty()) {
-                                String cleanName = sanitizeDownloadFileName(it.fileName);
-                                File cfg = new File(destDir, cleanName + ".part.cfg");
-                                if (cfg.exists() && isCheckpointMatchingUrl(cfg, it.url)) {
-                                    try { cfg.delete(); } catch (Exception ignored) {}
-                                    File partial = new File(destDir, cleanName);
-                                    if (partial.exists()) {
-                                        try { partial.delete(); } catch (Exception ignored) {}
-                                    }
-                                }
-                            }
-                            if (dm != null
-                                && it.status != DownloadManager.STATUS_SUCCESSFUL
-                                && it.status != DownloadItem.STATUS_SAVED
-                                && (it.isSystemDownload || querySystemDownloadStatus(it.downloadId) != -1)) {
-                                try {
-                                    dm.remove(it.downloadId);
-                                } catch (Exception ignored) {}
-                            }
-                        }
-                    }
-                }
-            });
-        }
     }
 }

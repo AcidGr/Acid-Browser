@@ -8,7 +8,6 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -26,7 +25,6 @@ public final class HttpProbe {
         public final long contentLength;
         public final boolean supportsRange;
         public final String mimeType;
-        public final String suggestedFileName;
         public final int responseCode;
         public final String eTag;
         public final String lastModified;
@@ -35,16 +33,6 @@ public final class HttpProbe {
                            long contentLength,
                            boolean supportsRange,
                            String mimeType,
-                           String suggestedFileName,
-                           int responseCode) {
-            this(finalUrl, contentLength, supportsRange, mimeType, suggestedFileName, responseCode, null, null);
-        }
-
-        public ProbeResult(String finalUrl,
-                           long contentLength,
-                           boolean supportsRange,
-                           String mimeType,
-                           String suggestedFileName,
                            int responseCode,
                            String eTag,
                            String lastModified) {
@@ -52,7 +40,6 @@ public final class HttpProbe {
             this.contentLength = contentLength;
             this.supportsRange = supportsRange;
             this.mimeType = mimeType;
-            this.suggestedFileName = suggestedFileName;
             this.responseCode = responseCode;
             this.eTag = eTag;
             this.lastModified = lastModified;
@@ -150,8 +137,6 @@ public final class HttpProbe {
             }
 
             String mimeType = (code >= 200 && code < 300) ? conn.getContentType() : null;
-            String disposition = (code >= 200 && code < 300) ? conn.getHeaderField("Content-Disposition") : null;
-            String fileName = parseFileNameFromDisposition(disposition);
             String eTag = (code >= 200 && code < 300) ? conn.getHeaderField("ETag") : null;
             String lastModified = (code >= 200 && code < 300) ? conn.getHeaderField("Last-Modified") : null;
 
@@ -160,7 +145,7 @@ public final class HttpProbe {
             } catch (Exception ignored) {}
             AcidIo.closeQuietly(is);
 
-            return new ProbeResult(finalUrl, totalLength, supportsRange, mimeType, fileName, code, eTag, lastModified);
+            return new ProbeResult(finalUrl, totalLength, supportsRange, mimeType, code, eTag, lastModified);
         } finally {
             AcidIo.closeQuietly(is);
             if (task != null) {
@@ -205,11 +190,6 @@ public final class HttpProbe {
         while (searchFrom < disposition.length()) {
             int fn = indexOfIgnoreCase(disposition, "filename=", searchFrom);
             if (fn < 0) break;
-            // Ensure we didn't match the tail of "filename*="
-            if (fn > 0 && disposition.charAt(fn - 1) == '*') {
-                searchFrom = fn + 9;
-                continue;
-            }
             String val = disposition.substring(fn + 9).trim();
             if (val.startsWith("\"")) {
                 int endQuote = val.indexOf('"', 1);
@@ -333,9 +313,5 @@ public final class HttpProbe {
      */
     public static boolean shouldRetainCredentialsOnRedirect(URL fromUrl, URL toUrl) {
         return AcidHttp.shouldRetainDownloadCredentials(fromUrl, toUrl);
-    }
-
-    public static void stripSensitiveHeaders(Map<String, String> headers) {
-        AcidHttp.stripSensitiveHeaders(headers);
     }
 }

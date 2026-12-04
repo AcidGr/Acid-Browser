@@ -1,17 +1,10 @@
 package com.acid.browser.download;
 
-import android.os.Handler;
-import android.os.Looper;
-
 import com.acid.browser.AcidAsync;
-import com.acid.browser.AcidIo;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -81,17 +74,8 @@ public class AcidDownloader {
             return t;
         }
     });
-    private Handler mMainHandler;
 
-    public AcidDownloader() {
-        try {
-            if (Looper.getMainLooper() != null) {
-                mMainHandler = new Handler(Looper.getMainLooper());
-            }
-        } catch (Exception ignored) {
-            mMainHandler = null; // Stubs/test runner fallback
-        }
-    }
+    public AcidDownloader() {}
 
     public void addListener(DownloaderListener listener) {
         if (listener != null && !mListeners.contains(listener)) {
@@ -105,10 +89,6 @@ public class AcidDownloader {
 
     public DownloadTask getTask(long id) {
         return mTasks.get(id);
-    }
-
-    public List<DownloadTask> getAllTasks() {
-        return new ArrayList<DownloadTask>(mTasks.values());
     }
 
     /**
@@ -154,7 +134,18 @@ public class AcidDownloader {
             } while (!mNextId.compareAndSet(cur, specificId));
         }
         final DownloadTask task = new DownloadTask(id, url, fileName, mimeType, destinationDir, headers);
-        mTasks.put(id, task);
+        synchronized (this) {
+            DownloadTask existing = mTasks.get(id);
+            if (existing != null) {
+                synchronized (existing) {
+                    if (existing.status == DownloadTask.STATUS_PENDING
+                        || existing.status == DownloadTask.STATUS_RUNNING) {
+                        throw new IllegalStateException("Download task already active for id=" + id);
+                    }
+                }
+            }
+            mTasks.put(id, task);
+        }
 
         startTaskAsync(task);
         return task;
@@ -249,24 +240,21 @@ public class AcidDownloader {
         if (task == null) return false;
 
         final List<HttpURLConnection> connsToAbort;
+        final int cancelGen;
         synchronized (task) {
             task.isCanceled = true;
             task.isPaused = true;
-            task.nextGeneration();
+            cancelGen = task.nextGeneration();
             connsToAbort = task.drainActiveConnections();
             mTasks.remove(taskId);
-            // Unlink tiny .part.cfg synchronously after advancing generation so subsequent delete/redownload sees a clean state.
-            task.cleanCheckpointFile();
         }
         AcidAsync.runSerialized(new Runnable() {
             @Override
             public void run() {
                 DownloadTask.disconnectConnections(connsToAbort);
                 task.cleanCheckpointFile();
-                if (deleteFile && task.destinationFile != null && task.destinationFile.exists()) {
-                    try {
-                        task.destinationFile.delete();
-                    } catch (Exception ignored) {}
+                if (deleteFile) {
+                    task.deleteDestinationForCancel(cancelGen);
                 }
             }
         });
@@ -360,7 +348,6 @@ public class AcidDownloader {
                     throw new IOException("HTTP " + probe.responseCode + " from pre-flight probe");
                 }
 
-                File preAllocFile = null;
                 long preAllocLen = -1L;
                 String initialCpJson = null;
                 synchronized (task) {
@@ -389,7 +376,6 @@ public class AcidDownloader {
                     }
 
                     if (task.contentLength > 0) {
-                        preAllocFile = task.destinationFile;
                         preAllocLen = task.contentLength;
                     }
 
@@ -405,16 +391,10 @@ public class AcidDownloader {
                 }
 
                 // Perform blocking disk pre-allocation & checkpoint fsync OUTSIDE synchronized (task)
-                // so main-thread pause()/cancel() calls never block waiting for disk I/O.
-                if (preAllocFile != null && preAllocLen > 0) {
-                    RandomAccessFile raf = null;
-                    try {
-                        raf = new RandomAccessFile(preAllocFile, "rw");
-                        raf.setLength(preAllocLen);
-                    } catch (Exception ignored) {
-                    } finally {
-                        AcidIo.closeQuietly(raf);
-                    }
+                // under mIoLock with generation check so main-thread pause()/cancel() calls never block
+                // and cancelled tasks never recreate deleted files.
+                if (preAllocLen > 0) {
+                    task.preallocateDestination(preAllocLen, runGen);
                 }
                 if (initialCpJson != null) {
                     task.writeActiveCheckpointJson(initialCpJson, runGen);
@@ -526,33 +506,21 @@ public class AcidDownloader {
             if (t.supportsRange) {
                 cpJson = t.buildCheckpointJson();
                 saveCp = true;
-            } else {
-                // Non-range downloads cannot resume; purge dirty partial file and checkpoint
-                t.cleanCheckpointFile();
-                if (t.destinationFile != null && t.destinationFile.exists()) {
-                    try {
-                        t.destinationFile.delete();
-                    } catch (Exception ignored) {}
-                }
             }
         }
         DownloadTask.disconnectConnections(connsToAbort);
         if (saveCp && cpJson != null) {
             t.writeSnapshotCheckpointForState(cpJson, failGen, DownloadTask.STATUS_FAILED);
+        } else if (!saveCp && t.getGeneration() == failGen && t.status == DownloadTask.STATUS_FAILED) {
+            // Non-range downloads cannot resume; purge dirty partial file and checkpoint under mIoLock
+            t.cleanCheckpointFile();
+            t.deleteDestinationForFailure(failGen);
         }
         dispatchFailed(t, t.errorMessage);
     }
 
-    private void runOnMain(Runnable r) {
-        if (mMainHandler != null) {
-            mMainHandler.post(r);
-        } else {
-            r.run();
-        }
-    }
-
     private void dispatchStarted(final DownloadTask task) {
-        runOnMain(new Runnable() {
+        AcidAsync.postToMain(new Runnable() {
             @Override
             public void run() {
                 for (DownloaderListener l : mListeners) {
@@ -563,7 +531,7 @@ public class AcidDownloader {
     }
 
     private void dispatchProgress(final DownloadTask task) {
-        runOnMain(new Runnable() {
+        AcidAsync.postToMain(new Runnable() {
             @Override
             public void run() {
                 for (DownloaderListener l : mListeners) {
@@ -574,7 +542,7 @@ public class AcidDownloader {
     }
 
     private void dispatchPaused(final DownloadTask task) {
-        runOnMain(new Runnable() {
+        AcidAsync.postToMain(new Runnable() {
             @Override
             public void run() {
                 for (DownloaderListener l : mListeners) {
@@ -585,7 +553,7 @@ public class AcidDownloader {
     }
 
     private void dispatchCompleted(final DownloadTask task) {
-        runOnMain(new Runnable() {
+        AcidAsync.postToMain(new Runnable() {
             @Override
             public void run() {
                 for (DownloaderListener l : mListeners) {
@@ -596,7 +564,7 @@ public class AcidDownloader {
     }
 
     private void dispatchFailed(final DownloadTask task, final String error) {
-        runOnMain(new Runnable() {
+        AcidAsync.postToMain(new Runnable() {
             @Override
             public void run() {
                 for (DownloaderListener l : mListeners) {

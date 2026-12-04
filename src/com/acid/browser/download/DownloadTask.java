@@ -47,7 +47,6 @@ public class DownloadTask {
     public volatile String eTag = null;
     public volatile String lastModified = null;
 
-    public final long createdAt;
     public volatile long completedAt = 0;
 
     public final List<DownloadChunk> chunks = new ArrayList<DownloadChunk>();
@@ -143,7 +142,6 @@ public class DownloadTask {
         this.destinationFile = resolveInside(destinationDir, this.fileName);
         this.checkpointFile = resolveInside(destinationDir, this.fileName + ".part.cfg");
         this.requestHeaders = headers != null ? new HashMap<String, String>(headers) : new HashMap<String, String>();
-        this.createdAt = System.currentTimeMillis();
     }
 
     /**
@@ -208,6 +206,67 @@ public class DownloadTask {
                     AcidIo.closeQuietly(raf);
                 }
             }
+        }
+    }
+
+    /**
+     * Pre-allocates {@link #destinationFile} to {@code length} bytes under {@code mIoLock}
+     * only while the task is still active for {@code expectedGen}, so cancelled/paused tasks
+     * never recreate deleted files.
+     */
+    public void preallocateDestination(long length, int expectedGen) {
+        if (length <= 0 || destinationFile == null) return;
+        synchronized (mIoLock) {
+            if (isPaused || isCanceled || getGeneration() != expectedGen) {
+                return;
+            }
+            File parent = destinationFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            RandomAccessFile raf = null;
+            try {
+                raf = new RandomAccessFile(destinationFile, "rw");
+                raf.setLength(length);
+            } catch (Exception ignored) {
+            } finally {
+                AcidIo.closeQuietly(raf);
+            }
+        }
+    }
+
+    /**
+     * Deletes {@link #destinationFile} under {@code mIoLock} when cancelled at {@code expectedGen},
+     * preventing races with concurrent pre-allocation or chunk writes.
+     */
+    public void deleteDestinationForCancel(int expectedGen) {
+        synchronized (mIoLock) {
+            if (!isCanceled || getGeneration() != expectedGen || destinationFile == null) {
+                return;
+            }
+            try {
+                if (destinationFile.exists()) {
+                    destinationFile.delete();
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * Deletes partial {@link #destinationFile} under {@code mIoLock} for non-range failure
+     * at {@code expectedGen}.
+     */
+    public void deleteDestinationForFailure(int expectedGen) {
+        synchronized (mIoLock) {
+            if (isCanceled || status != STATUS_FAILED || supportsRange
+                || getGeneration() != expectedGen || destinationFile == null) {
+                return;
+            }
+            try {
+                if (destinationFile.exists()) {
+                    destinationFile.delete();
+                }
+            } catch (Exception ignored) {}
         }
     }
 
@@ -308,15 +367,6 @@ public class DownloadTask {
             mLastSpeedSampleTime = now;
             mLastSpeedSampleBytes = downloadedBytes;
         }
-    }
-
-    public int getProgressPercent() {
-        if (status == STATUS_SUCCESSFUL) return 100;
-        if (contentLength > 0 && downloadedBytes > 0) {
-            int p = (int) ((downloadedBytes * 100L) / contentLength);
-            return Math.max(0, Math.min(100, p));
-        }
-        return status == STATUS_RUNNING ? 5 : 0;
     }
 
     public String getFormattedSpeed() {
@@ -517,9 +567,21 @@ public class DownloadTask {
                     if (checkpointFile.exists()) {
                         checkpointFile.delete();
                     }
-                    File tmp = new File(checkpointFile.getAbsolutePath() + ".tmp");
-                    if (tmp.exists()) {
-                        tmp.delete();
+                    File parent = checkpointFile.getParentFile();
+                    String baseName = checkpointFile.getName();
+                    String tmpPrefix = baseName + ".tmp_";
+                    String bakPrefix = baseName + ".bak_";
+                    String legacyTmp = baseName + ".tmp";
+                    if (parent != null && parent.isDirectory()) {
+                        File[] siblings = parent.listFiles();
+                        if (siblings != null) {
+                            for (File f : siblings) {
+                                String n = f.getName();
+                                if (n.startsWith(tmpPrefix) || n.startsWith(bakPrefix) || n.equals(legacyTmp)) {
+                                    f.delete();
+                                }
+                            }
+                        }
                     }
                 }
             } catch (Exception ignored) {}
