@@ -24,7 +24,6 @@ public final class AppUpdateChecker {
 
     public static final class UpdateInfo {
         public final boolean hasUpdate;
-        public final int remoteVersionCode;
         public final String remoteVersionName;
         public final String currentVersionName;
         public final String downloadUrl;
@@ -33,7 +32,6 @@ public final class AppUpdateChecker {
 
         UpdateInfo(
             boolean hasUpdate,
-            int remoteVersionCode,
             String remoteVersionName,
             String currentVersionName,
             String downloadUrl,
@@ -41,7 +39,6 @@ public final class AppUpdateChecker {
             String changelog
         ) {
             this.hasUpdate = hasUpdate;
-            this.remoteVersionCode = remoteVersionCode;
             this.remoteVersionName = remoteVersionName;
             this.currentVersionName = currentVersionName;
             this.downloadUrl = downloadUrl;
@@ -99,35 +96,38 @@ public final class AppUpdateChecker {
                 downloadUrl = bestAsset.optString("browser_download_url", downloadUrl);
                 long sizeBytes = bestAsset.optLong("size", 0L);
                 if (sizeBytes > 0) {
-                    apkSize = formatBytes(sizeBytes);
+                    apkSize = AcidIo.formatFileSize(sizeBytes);
                 }
             }
         }
         if (downloadUrl.isEmpty()) {
             downloadUrl = obj.optString("html_url", GITHUB_RELEASES_PAGE_URL);
         }
+        downloadUrl = sanitizeHttpsDownloadUrl(downloadUrl);
 
         // 4. Determine whether remote release is newer than current version
         int explicitCode = obj.optInt("versionCode", 0);
-        boolean hasUpdate;
-        int remoteCode;
-        if (explicitCode > 0) {
-            remoteCode = explicitCode;
-            hasUpdate = remoteCode > currentVersionCode;
-        } else {
-            remoteCode = semVerToSyntheticCode(remoteName);
-            hasUpdate = compareSemVer(remoteName, cleanCurrent) > 0;
-        }
+        boolean hasUpdate = (explicitCode > 0)
+            ? (explicitCode > currentVersionCode)
+            : (compareSemVer(remoteName, cleanCurrent) > 0);
 
         return new UpdateInfo(
             hasUpdate,
-            remoteCode,
             remoteName,
             cleanCurrent,
             downloadUrl,
             apkSize,
             changelog
         );
+    }
+
+    private static String sanitizeHttpsDownloadUrl(String rawUrl) {
+        if (rawUrl == null) return GITHUB_RELEASES_PAGE_URL;
+        String trimmed = rawUrl.trim();
+        if (trimmed.toLowerCase(Locale.ROOT).startsWith("https://") && AcidHttp.isAllowedHttpUrl(trimmed)) {
+            return trimmed;
+        }
+        return GITHUB_RELEASES_PAGE_URL;
     }
 
     /**
@@ -174,22 +174,6 @@ public final class AppUpdateChecker {
             }
         }
         return res;
-    }
-
-    private static int semVerToSyntheticCode(String v) {
-        int[] p = parseVersionParts(v);
-        int major = p.length > 0 ? p[0] : 0;
-        int minor = p.length > 1 ? p[1] : 0;
-        int patch = p.length > 2 ? p[2] : 0;
-        return major * 10000 + minor * 100 + patch;
-    }
-
-    private static String formatBytes(long bytes) {
-        if (bytes < 1024L) return bytes + " B";
-        if (bytes < 1024L * 1024L) {
-            return ((bytes + 512L) / 1024L) + " KB";
-        }
-        return String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0));
     }
 
     public static AcidAsync.Handle checkAsync(final Context context, final Callback callback) {

@@ -88,13 +88,21 @@ public final class AcidAsync {
         }
     });
 
+    private static final Object MAIN_HANDLER_LOCK = new Object();
     private static volatile Handler sMainHandler;
+    private static volatile Looper sMainHandlerLooper;
 
     private static Handler getMainHandler(Looper main) {
         Handler h = sMainHandler;
-        if (h == null || h.getLooper() != main) {
-            h = new Handler(main);
-            sMainHandler = h;
+        if (h == null || sMainHandlerLooper != main) {
+            synchronized (MAIN_HANDLER_LOCK) {
+                h = sMainHandler;
+                if (h == null || sMainHandlerLooper != main) {
+                    h = new Handler(main);
+                    sMainHandlerLooper = main;
+                    sMainHandler = h;
+                }
+            }
         }
         return h;
     }
@@ -173,18 +181,31 @@ public final class AcidAsync {
 
     public static void postToMain(Runnable action) {
         if (action == null) return;
+        Looper main = null;
+        Looper current = null;
+        Handler handler = null;
         try {
-            Looper main = Looper.getMainLooper();
+            main = Looper.getMainLooper();
             if (main != null) {
-                if (Looper.myLooper() == main) {
-                    action.run();
-                } else {
-                    getMainHandler(main).post(action);
+                current = Looper.myLooper();
+                if (current != main) {
+                    handler = getMainHandler(main);
                 }
-                return;
             }
         } catch (Throwable ignored) {
-            // JVM unit test environment where Looper is stubbed
+            // JVM unit test environment where Looper/Handler is stubbed
+            main = null;
+            handler = null;
+        }
+        if (main != null) {
+            if (current == main) {
+                action.run();
+            } else if (handler != null) {
+                handler.post(action);
+            } else {
+                action.run();
+            }
+            return;
         }
         action.run();
     }

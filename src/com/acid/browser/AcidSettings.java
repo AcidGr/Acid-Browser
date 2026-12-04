@@ -46,7 +46,7 @@ public final class AcidSettings {
         public abstract String schemaTypeDescription();
 
         public boolean hasValueInJson(JSONObject json) {
-            return json != null && json.has(jsonKey);
+            return json != null && jsonKey != null && json.has(jsonKey);
         }
 
         public T parseFromJsonObject(JSONObject json) throws JSONException {
@@ -404,8 +404,9 @@ public final class AcidSettings {
         "do_not_track", "do_not_track", false, "不跟踪 (DNT)", true, false
     ));
 
+    // Security-sensitive flag: persisted locally in SharedPreferences only (not exported to settings.json)
     public static final BoolKey WEB_DEBUGGING = register(new BoolKey(
-        "web_debugging", "web_debugging", false, "网页远程调试", true, false
+        "web_debugging", null, false, "网页远程调试", false, false
     ));
 
     public static final BoolKey CLEAR_ON_EXIT = register(new BoolKey(
@@ -512,16 +513,17 @@ public final class AcidSettings {
         new String[]{"deny", "block", "prompt", "ask", "permit", "allow"}
     ));
 
+    // Security-sensitive / internal persisted state (not exported to settings.json)
     public static final BoolKey MCP_ENABLED = register(new BoolKey(
-        "mcp_server_enabled", "mcp_server_enabled", false, "本地 MCP 服务", true, true
+        "mcp_server_enabled", null, false, "本地 MCP 服务", false, true
     ));
 
     public static final BoolKey MCP_AUTH_ENABLED = register(new BoolKey(
-        "mcp_auth_enabled", "mcp_auth_enabled", true, "MCP 令牌认证", true, false
+        "mcp_auth_enabled", null, true, "MCP 令牌认证", false, false
     ));
 
     public static final BoolKey MCP_LAN_ENABLED = register(new BoolKey(
-        "mcp_lan_enabled", "mcp_lan_enabled", false, "MCP 允许局域网连接", true, false
+        "mcp_lan_enabled", null, false, "MCP 允许局域网连接", false, false
     ));
 
     // Internal persisted state (not exported to settings.json)

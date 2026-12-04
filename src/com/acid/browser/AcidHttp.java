@@ -32,7 +32,9 @@ public final class AcidHttp {
     public static final int DEFAULT_CONNECT_TIMEOUT_MS = 8000;
     public static final int DEFAULT_READ_TIMEOUT_MS = 15000;
     public static final int DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
-    public static final int MAX_REDIRECTS = 5;
+    public static final int DEFAULT_MAX_REDIRECTS = 5;
+    public static final int MAX_REDIRECTS = DEFAULT_MAX_REDIRECTS;
+    public static final int MAX_HEADER_BYTES = 64 * 1024;
 
     public interface UrlValidator {
         void validate(URL url) throws IOException;
@@ -561,10 +563,6 @@ public final class AcidHttp {
         return parent;
     }
 
-    public static String fetchText(String urlStr) throws IOException {
-        return fetchText(urlStr, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS, DEFAULT_MAX_BYTES);
-    }
-
     public static String fetchText(
         String urlStr,
         int connectTimeoutMs,
@@ -573,6 +571,131 @@ public final class AcidHttp {
     ) throws IOException {
         byte[] bytes = fetchBytes(urlStr, connectTimeoutMs, readTimeoutMs, maxBytes, true);
         return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    /** Returns true if {@code url} is a syntactically valid {@code http://} or {@code https://} URI with a non-empty host. */
+    public static boolean isAllowedHttpUrl(String url) {
+        if (url == null) return false;
+        String trimmed = url.trim();
+        if (trimmed.isEmpty()) return false;
+        try {
+            URI uri = URI.create(trimmed);
+            String scheme = uri.getScheme();
+            return scheme != null
+                && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                && uri.getHost() != null && !uri.getHost().isEmpty();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Reads an HTTP/1.1 {@code Transfer-Encoding: chunked} body up to {@code maxBytes},
+     * rejecting negative/signed chunk sizes, premature EOF, oversized payloads before buffering,
+     * and reusing a single read buffer across chunks.
+     */
+    public static byte[] readChunkedBody(InputStream is, int maxBytes) throws IOException {
+        if (is == null) {
+            throw new IOException("Chunked input stream is null");
+        }
+        if (maxBytes < 0) {
+            throw new IOException("Invalid negative maxBytes: " + maxBytes);
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        boolean sawTerminator = false;
+        while (true) {
+            StringBuilder hexSb = new StringBuilder();
+            boolean sawLf = false;
+            int b;
+            while ((b = is.read()) != -1) {
+                if (b == '\n') {
+                    sawLf = true;
+                    break;
+                }
+                if (b != '\r') {
+                    if (hexSb.length() >= 128) {
+                        throw new IOException("Chunk size line too long");
+                    }
+                    hexSb.append((char) b);
+                }
+            }
+            if (!sawLf) {
+                throw new IOException("Premature EOF in chunk size line");
+            }
+            String line = hexSb.toString().trim();
+            int semi = line.indexOf(';');
+            if (semi >= 0) {
+                line = line.substring(0, semi).trim();
+            }
+            if (line.isEmpty()) {
+                throw new IOException("Missing chunk size in chunked body");
+            }
+            if (line.charAt(0) == '-' || line.charAt(0) == '+') {
+                throw new IOException("Invalid signed chunk size: " + line);
+            }
+            long parsedSize;
+            try {
+                parsedSize = Long.parseLong(line, 16);
+            } catch (NumberFormatException nfe) {
+                throw new IOException("Invalid chunk-size line: " + line, nfe);
+            }
+            if (parsedSize < 0) {
+                throw new IOException("Invalid negative chunk size: " + line);
+            }
+            if (parsedSize == 0) {
+                sawTerminator = true;
+                while (true) {
+                    StringBuilder trailerSb = new StringBuilder();
+                    boolean trailerSawLf = false;
+                    while ((b = is.read()) != -1) {
+                        if (b == '\n') {
+                            trailerSawLf = true;
+                            break;
+                        }
+                        if (b != '\r') {
+                            if (trailerSb.length() >= 8192) {
+                                throw new IOException("Chunk trailer line too long");
+                            }
+                            trailerSb.append((char) b);
+                        }
+                    }
+                    if (!trailerSawLf) {
+                        throw new IOException("Premature EOF in terminating chunk trailer");
+                    }
+                    if (trailerSb.length() == 0) {
+                        break;
+                    }
+                }
+                break;
+            }
+            if (parsedSize > maxBytes - baos.size()) {
+                throw new IOException("Payload Too Large: chunked transfer exceeds limit (" + maxBytes + " bytes)");
+            }
+            int remaining = (int) parsedSize;
+            while (remaining > 0) {
+                int toRead = Math.min(remaining, buf.length);
+                int r = is.read(buf, 0, toRead);
+                if (r < 0) {
+                    throw new IOException("Premature EOF inside chunk data");
+                }
+                baos.write(buf, 0, r);
+                remaining -= r;
+            }
+            int cr = is.read();
+            if (cr == '\r') {
+                int lf = is.read();
+                if (lf != '\n') {
+                    throw new IOException("Malformed chunk terminator: expected LF after CR");
+                }
+            } else if (cr != '\n') {
+                throw new IOException("Malformed chunk terminator: expected CRLF");
+            }
+        }
+        if (!sawTerminator) {
+            throw new IOException("Missing terminating 0-byte chunk");
+        }
+        return baos.toByteArray();
     }
 
     public static byte[] fetchBytes(
@@ -734,9 +857,6 @@ public final class AcidHttp {
                     }
                     URL nextUrl = new URL(u, loc.trim());
                     validateHttpProtocol(nextUrl);
-                    if (urlValidator != null) {
-                        urlValidator.validate(nextUrl);
-                    }
                     if (activeHeaders != null && !policy.shouldRetainCredentials(u, nextUrl)) {
                         stripSensitiveHeaders(activeHeaders);
                     }

@@ -288,6 +288,7 @@ public final class AcidTheme {
     // =====================================================================
 
     public static int dp(Context context, float v) {
+        if (context == null || context.getResources() == null) return Math.round(v);
         return Math.round(v * context.getResources().getDisplayMetrics().density);
     }
 

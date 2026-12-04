@@ -19,14 +19,6 @@ public final class StateSource {
         void onChanged(boolean value);
     }
 
-    public interface SetterHook {
-        /**
-         * Performs the underlying state transition when a caller invokes {@link BoolState#set(boolean)}.
-         * Implementations return the resulting authoritative boolean state.
-         */
-        boolean apply(boolean requestedValue);
-    }
-
     public interface BoolState {
         boolean get();
         void set(boolean value);
@@ -36,21 +28,15 @@ public final class StateSource {
     }
 
     /**
-     * Thread-safe in-memory {@link BoolState} with optional action hook for runtime toggles
-     * such as Incognito Mode, Desktop Mode, or MCP Server start/stop.
+     * Thread-safe in-memory {@link BoolState} for ephemeral runtime toggles
+     * such as Incognito Mode, Desktop Mode, or MCP Server active state.
      */
     public static final class MutableBoolState implements BoolState {
         private volatile boolean mValue;
-        private final SetterHook mHook;
         private final List<Observer> mObservers = new CopyOnWriteArrayList<Observer>();
 
         public MutableBoolState(boolean initialValue) {
-            this(initialValue, null);
-        }
-
-        public MutableBoolState(boolean initialValue, SetterHook hook) {
             mValue = initialValue;
-            mHook = hook;
         }
 
         @Override
@@ -60,12 +46,11 @@ public final class StateSource {
 
         @Override
         public void set(boolean value) {
-            boolean next = (mHook != null) ? mHook.apply(value) : value;
-            updateValueSilentlyOrNotify(next, true);
+            updateValueSilentlyOrNotify(value, true);
         }
 
         /**
-         * Synchronizes state from an external source without re-invoking {@link SetterHook},
+         * Synchronizes state from an external source,
          * notifying observers if the value changed.
          */
         public void syncExternal(boolean actualValue) {

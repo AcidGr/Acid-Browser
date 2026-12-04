@@ -13,6 +13,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Shared UTF-8 file/stream/asset I/O and system clipboard utility.
@@ -23,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 public final class AcidIo {
 
     private static final String TAG = "AcidIo";
+    private static final AtomicLong TEMP_SEQ = new AtomicLong(0L);
 
     private AcidIo() {}
 
@@ -55,13 +58,16 @@ public final class AcidIo {
 
     public static String readFileUtf8OrEmpty(File file, long maxBytes) {
         if (file == null || !file.exists() || !file.isFile()) return "";
-        long len = file.length();
-        if (maxBytes > 0 && len > maxBytes) {
-            Log.w(TAG, "File exceeds size cap (" + len + " > " + maxBytes + "): " + file.getAbsolutePath());
-            return "";
-        }
         try {
-            return readFileUtf8(file);
+            if (maxBytes <= 0L) {
+                return readFileUtf8(file);
+            }
+            int cap = maxBytes > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) maxBytes;
+            byte[] bytes = readBytesCapped(new FileInputStream(file), cap);
+            return new String(bytes, StandardCharsets.UTF_8);
+        } catch (SizeLimitExceededException e) {
+            Log.w(TAG, "File exceeds size cap (" + maxBytes + "): " + file.getAbsolutePath());
+            return "";
         } catch (Exception e) {
             Log.w(TAG, "Failed to read file: " + file.getAbsolutePath(), e);
             return "";
@@ -113,11 +119,11 @@ public final class AcidIo {
     public static void writeBytes(File file, byte[] bytes) throws IOException {
         if (file == null) throw new IOException("Target file is null");
         File parent = file.getParentFile();
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
             throw new IOException("Cannot create parent directory: " + parent.getAbsolutePath());
         }
         File destDir = parent != null ? parent : new File(".");
-        File tmpFile = new File(destDir, file.getName() + ".tmp_" + System.currentTimeMillis() + "_" + (int)(Math.random() * 10000));
+        File tmpFile = new File(destDir, file.getName() + ".tmp_" + System.currentTimeMillis() + "_" + TEMP_SEQ.incrementAndGet());
         FileOutputStream fos = new FileOutputStream(tmpFile);
         boolean success = false;
         try {
@@ -173,7 +179,7 @@ public final class AcidIo {
             if (target.exists()) {
                 File candidateBackup = new File(
                     backupDir,
-                    target.getName() + ".bak_" + System.currentTimeMillis() + "_" + (int) (Math.random() * 10000)
+                    target.getName() + ".bak_" + System.currentTimeMillis() + "_" + TEMP_SEQ.incrementAndGet()
                 );
                 if (target.renameTo(candidateBackup)) {
                     backupFile = candidateBackup;
@@ -240,7 +246,7 @@ public final class AcidIo {
     public static void copyFile(File src, File dst) throws IOException {
         if (src == null || dst == null) throw new IOException("Source or destination file is null");
         File parent = dst.getParentFile();
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
             throw new IOException("Cannot create parent directory: " + parent.getAbsolutePath());
         }
         FileInputStream fis = new FileInputStream(src);
@@ -259,6 +265,50 @@ public final class AcidIo {
         } finally {
             closeQuietly(fis);
         }
+    }
+
+    private static boolean isSymlink(File file) {
+        try {
+            File abs = file.getAbsoluteFile();
+            File parent = abs.getParentFile();
+            File canon = (parent == null) ? abs : new File(parent.getCanonicalFile(), abs.getName());
+            return !canon.getCanonicalFile().equals(canon.getAbsoluteFile());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** Recursively deletes {@code target} (file or directory). Does not traverse into symlinked directories. */
+    public static void deleteRecursively(File target) {
+        if (target == null || !target.exists()) return;
+        if (target.isDirectory() && !isSymlink(target)) {
+            deleteChildrenRecursively(target);
+        }
+        target.delete();
+    }
+
+    /** Deletes all immediate children of {@code dir} recursively while keeping {@code dir} itself. */
+    public static void deleteChildrenRecursively(File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                deleteRecursively(child);
+            }
+        }
+    }
+
+    /** Formats a byte count as a human-readable size string ({@code 0 B}, {@code KB}, {@code MB}, {@code GB}). */
+    public static String formatFileSize(long bytes) {
+        if (bytes <= 0L) return "0 B";
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        if (bytes < 1024L * 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+        }
+        return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
     public static String readAssetUtf8OrEmpty(Context context, String assetPath) {
