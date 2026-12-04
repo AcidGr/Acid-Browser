@@ -437,6 +437,9 @@ public class AdBlockManager {
     static boolean parseRuleLine(String rawLine, RuleSet out) {
         if (rawLine == null || out == null) return false;
         String line = rawLine.trim();
+        while (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
+            line = line.substring(1).trim();
+        }
         if (line.isEmpty() || line.startsWith("!") || line.startsWith("[")) {
             return false;
         }
@@ -506,21 +509,26 @@ public class AdBlockManager {
             return parseDomainAnchorRule(line.substring(2), out.blockedDomains, out.domainBlockedPaths);
         }
 
-        // 4. Path or regex pattern /pattern/
-        if (line.startsWith("/") && line.endsWith("/") && line.length() > 2) {
-            String inner = line.substring(1, line.length() - 1);
-            if (looksLikeRegexPattern(inner)) {
-                if (inner.length() > 256) {
-                    return false;
-                }
-                try {
-                    out.regexPatterns.add(java.util.regex.Pattern.compile(inner, java.util.regex.Pattern.CASE_INSENSITIVE));
-                    return true;
-                } catch (Exception ignored) {
-                    return false;
+        // 4. Path or regex pattern (/regex/, /path/, or /path without trailing slash)
+        if (line.startsWith("/") && line.length() > 2) {
+            if (line.endsWith("/")) {
+                String inner = line.substring(1, line.length() - 1);
+                if (looksLikeRegexPattern(inner)) {
+                    if (inner.length() > 256) {
+                        return false;
+                    }
+                    try {
+                        out.regexPatterns.add(java.util.regex.Pattern.compile(inner, java.util.regex.Pattern.CASE_INSENSITIVE));
+                        return true;
+                    } catch (Exception ignored) {
+                        return false;
+                    }
                 }
             }
-            if (inner.contains("*")) {
+            if (line.startsWith("//") || line.contains("^") || line.contains("|")) {
+                return false;
+            }
+            if (line.contains("*")) {
                 java.util.regex.Pattern wcPat = compileWildcardPathPattern(line);
                 if (wcPat != null) {
                     out.regexPatterns.add(wcPat);
@@ -528,8 +536,8 @@ public class AdBlockManager {
                 }
                 return false;
             }
-            // Preserve slash boundaries (e.g. "/ads/") so substring matching never collaterally
-            // blocks legitimate URLs containing words like "downloads" or "uploads".
+            // Preserve leading slash (and trailing slash when present) so substring matching
+            // stays anchored to URL path boundaries (e.g. "/ads/", "/bannersource", "/ad.js").
             out.pathPatterns.add(line.toLowerCase(Locale.ROOT));
             return true;
         }
@@ -775,7 +783,7 @@ public class AdBlockManager {
         // 4. Global URL path patterns & ABP regex patterns
         List<String> patterns = rules.pathPatterns;
         for (int i = 0; i < patterns.size(); i++) {
-            if (uriLower.contains(patterns.get(i))) {
+            if (pathAndQuery.contains(patterns.get(i))) {
                 return true;
             }
         }

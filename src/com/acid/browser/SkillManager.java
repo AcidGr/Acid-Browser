@@ -578,7 +578,7 @@ public class SkillManager {
         try {
             String skillsCanon = mSkillsDir.getCanonicalPath();
             String fileCanon = file.getCanonicalPath();
-            if (!fileCanon.startsWith(skillsCanon)) return null;
+            if (!fileCanon.startsWith(skillsCanon + File.separator)) return null;
             String rel = fileCanon.substring(skillsCanon.length()).replace('\\', '/');
             while (rel.startsWith("/")) rel = rel.substring(1);
             if (rel.isEmpty()) return null;
@@ -656,16 +656,25 @@ public class SkillManager {
             return false;
         }
 
-        // Check if it refers to a directory package (e.g. "my-skill/SKILL.md" or "my-skill")
+        // Check if it refers to a directory package (e.g. "my-skill/SKILL.md" or "my.skill/SKILL.md")
         int slash = clean.indexOf('/');
         if (slash > 0) {
             String topDirName = clean.substring(0, slash);
-            SkillSlug slug = SkillSlug.from(topDirName, "");
-            File topDir = mVault.resolveSkillDir(slug);
+            File topDir;
+            try {
+                topDir = SkillStorageVault.resolveSafeChild(mSkillsDir, topDirName);
+                File canonSkills = mSkillsDir.getCanonicalFile();
+                File canonTop = topDir.getCanonicalFile();
+                if (canonTop.equals(canonSkills) || !canonSkills.equals(canonTop.getParentFile())) {
+                    return false;
+                }
+            } catch (Exception e) {
+                return false;
+            }
             File entry = topDir.exists() && topDir.isDirectory() ? findDirectorySkillEntry(topDir) : null;
             // If deleting the entry file of the skill package, delete the entire package folder
             if (entry != null && clean.equalsIgnoreCase(topDirName + "/" + entry.getName())) {
-                boolean ok = mVault.deleteSkillDir(slug);
+                boolean ok = SkillStorageVault.deleteRecursiveSafe(topDir);
                 if (ok) {
                     mDisabledSkills.remove(normalizeSkillKey(topDirName));
                     saveDisabledState();

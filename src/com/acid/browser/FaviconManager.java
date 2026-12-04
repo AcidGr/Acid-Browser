@@ -96,6 +96,9 @@ public final class FaviconManager {
     // Cooldown tracker for hosts that returned 404 or timed out
     private final ConcurrentHashMap<String, Long> mNegativeCache = new ConcurrentHashMap<String, Long>();
 
+    // Cooldown tracker for hosts whose cached/downloaded bytes (e.g. SVG) cannot be decoded into a Bitmap
+    private final ConcurrentHashMap<String, Long> mUndecodableBitmapCache = new ConcurrentHashMap<String, Long>();
+
     // Generation counter incremented on clearAllCaches() so in-flight loads do not re-populate cleared state
     private final java.util.concurrent.atomic.AtomicInteger mCacheGeneration = new java.util.concurrent.atomic.AtomicInteger(0);
 
@@ -109,21 +112,35 @@ public final class FaviconManager {
         }
     }
 
-    private void recordNegativeLookup(String host) {
+    private boolean isWithinCooldown(ConcurrentHashMap<String, Long> cache, String host) {
+        if (host == null || host.isEmpty()) return false;
+        Long ts = cache.get(host);
+        return ts != null && (System.currentTimeMillis() - ts.longValue()) < NEGATIVE_CACHE_TTL_MS;
+    }
+
+    private void recordCooldown(ConcurrentHashMap<String, Long> cache, String host) {
         if (host == null || host.isEmpty()) return;
         long now = System.currentTimeMillis();
-        if (mNegativeCache.size() >= MAX_NEGATIVE_CACHE_ENTRIES) {
-            for (Map.Entry<String, Long> e : mNegativeCache.entrySet()) {
+        if (cache.size() >= MAX_NEGATIVE_CACHE_ENTRIES) {
+            for (Map.Entry<String, Long> e : cache.entrySet()) {
                 Long ts = e.getValue();
                 if (ts == null || (now - ts.longValue()) >= NEGATIVE_CACHE_TTL_MS) {
-                    mNegativeCache.remove(e.getKey());
+                    cache.remove(e.getKey());
                 }
             }
-            if (mNegativeCache.size() >= MAX_NEGATIVE_CACHE_ENTRIES) {
-                mNegativeCache.clear();
+            if (cache.size() >= MAX_NEGATIVE_CACHE_ENTRIES) {
+                cache.clear();
             }
         }
-        mNegativeCache.put(host, Long.valueOf(now));
+        cache.put(host, Long.valueOf(now));
+    }
+
+    private void recordNegativeLookup(String host) {
+        recordCooldown(mNegativeCache, host);
+    }
+
+    private void recordUndecodableBitmap(String host) {
+        recordCooldown(mUndecodableBitmapCache, host);
     }
 
     /**
@@ -135,6 +152,7 @@ public final class FaviconManager {
             mMemCache.evictAll();
         }
         mNegativeCache.clear();
+        mUndecodableBitmapCache.clear();
         mVisitedDiskWriteAtMs.clear();
         if (mCacheDir != null && mCacheDir.isDirectory()) {
             File[] files = mCacheDir.listFiles();
@@ -252,7 +270,11 @@ public final class FaviconManager {
                             mMemCache.put(host, bmp);
                         }
                     }
+                    mUndecodableBitmapCache.remove(host);
                     return bmp;
+                }
+                if (mCacheGeneration.get() == expectedGen) {
+                    recordUndecodableBitmap(host);
                 }
             }
         }
@@ -332,15 +354,18 @@ public final class FaviconManager {
             return;
         }
 
-        if (allowNetworkProbe) {
-            // Check 15-minute negative cache before network probing
-            Long lastFail = mNegativeCache.get(host);
-            if (lastFail != null && (System.currentTimeMillis() - lastFail.longValue()) < NEGATIVE_CACHE_TTL_MS) {
-                if (callback != null) {
-                    callback.onFaviconLoaded(host, null);
-                }
-                return;
+        if (isWithinCooldown(mUndecodableBitmapCache, host)) {
+            if (callback != null) {
+                callback.onFaviconLoaded(host, null);
             }
+            return;
+        }
+
+        if (allowNetworkProbe && isWithinCooldown(mNegativeCache, host)) {
+            if (callback != null) {
+                callback.onFaviconLoaded(host, null);
+            }
+            return;
         }
 
         // Deduplicate in-flight requests for the same host + network capability
@@ -363,52 +388,77 @@ public final class FaviconManager {
         }
 
         final int startGen = mCacheGeneration.get();
-        mExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                Bitmap resultBmp = getFaviconFromDisk(host, startGen);
-                if (allowNetworkProbe && resultBmp == null && mCacheGeneration.get() == startGen) {
-                    byte[] downloaded = probeAndDownloadFaviconBytes(host);
-                    if (mCacheGeneration.get() == startGen) {
-                        if (downloaded != null && isValidFaviconBytes(downloaded)) {
-                            saveToDisk(host, downloaded);
-                            mNegativeCache.remove(host);
-                            resultBmp = decodeFaviconBitmap(downloaded);
-                            if (resultBmp != null) {
-                                synchronized (mMemCache) {
-                                    if (mCacheGeneration.get() == startGen) {
-                                        mMemCache.put(host, resultBmp);
+        try {
+            mExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    Bitmap resultBmp = null;
+                    try {
+                        resultBmp = getFaviconFromDisk(host, startGen);
+                        if (allowNetworkProbe && resultBmp == null
+                                && !isWithinCooldown(mUndecodableBitmapCache, host)
+                                && mCacheGeneration.get() == startGen) {
+                            byte[] downloaded = probeAndDownloadFaviconBytes(host);
+                            if (mCacheGeneration.get() == startGen) {
+                                if (downloaded != null && isValidFaviconBytes(downloaded)) {
+                                    resultBmp = decodeFaviconBitmap(downloaded);
+                                    if (resultBmp != null) {
+                                        saveToDisk(host, downloaded);
+                                        mNegativeCache.remove(host);
+                                        mUndecodableBitmapCache.remove(host);
+                                        synchronized (mMemCache) {
+                                            if (mCacheGeneration.get() == startGen) {
+                                                mMemCache.put(host, resultBmp);
+                                            }
+                                        }
+                                    } else {
+                                        if (isSvgFaviconBytes(downloaded)) {
+                                            saveToDisk(host, downloaded);
+                                            mNegativeCache.remove(host);
+                                        } else {
+                                            recordNegativeLookup(host);
+                                        }
+                                        recordUndecodableBitmap(host);
                                     }
+                                } else {
+                                    recordNegativeLookup(host);
                                 }
                             }
-                        } else {
-                            recordNegativeLookup(host);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Favicon load failed for " + host, t);
+                    } finally {
+                        final Bitmap finalBmp = (mCacheGeneration.get() == startGen) ? resultBmp : null;
+                        dispatchInFlightCallbacks(host, inflightKey, finalBmp);
+                    }
+                }
+            });
+        } catch (Throwable submitErr) {
+            Log.w(TAG, "Failed to schedule favicon load for " + host, submitErr);
+            dispatchInFlightCallbacks(host, inflightKey, null);
+        }
+    }
+
+    private void dispatchInFlightCallbacks(final String host, final String inflightKey, final Bitmap finalBmp) {
+        final List<FaviconCallback> waiting;
+        synchronized (mInFlightCallbacks) {
+            waiting = mInFlightCallbacks.remove(inflightKey);
+        }
+
+        if (waiting != null && !waiting.isEmpty()) {
+            mMainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    for (FaviconCallback cb : waiting) {
+                        try {
+                            cb.onFaviconLoaded(host, finalBmp);
+                        } catch (Exception e) {
+                            Log.w(TAG, "Callback error for " + host, e);
                         }
                     }
                 }
-
-                final Bitmap finalBmp = (mCacheGeneration.get() == startGen) ? resultBmp : null;
-                final List<FaviconCallback> waiting;
-                synchronized (mInFlightCallbacks) {
-                    waiting = mInFlightCallbacks.remove(inflightKey);
-                }
-
-                if (waiting != null && !waiting.isEmpty()) {
-                    mMainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            for (FaviconCallback cb : waiting) {
-                                try {
-                                    cb.onFaviconLoaded(host, finalBmp);
-                                } catch (Exception e) {
-                                    Log.w(TAG, "Callback error for " + host, e);
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-        });
+            });
+        }
     }
 
     /**
@@ -437,6 +487,7 @@ public final class FaviconManager {
             mMemCache.put(host, cachedIcon);
         }
         mNegativeCache.remove(host);
+        mUndecodableBitmapCache.remove(host);
 
         long now = System.currentTimeMillis();
         Long lastPersist = mVisitedDiskWriteAtMs.get(host);
@@ -610,7 +661,7 @@ public final class FaviconManager {
     }
 
     public static Bitmap decodeFaviconBitmap(byte[] b) {
-        if (b == null || b.length < 32) return null;
+        if (b == null || b.length < 32 || isSvgFaviconBytes(b)) return null;
         try {
             BitmapFactory.Options boundsOpts = new BitmapFactory.Options();
             boundsOpts.inJustDecodeBounds = true;
@@ -651,6 +702,11 @@ public final class FaviconManager {
         // BMP: BM
         if (b[0] == 'B' && b[1] == 'M') return true;
         // SVG
+        return isSvgFaviconBytes(b);
+    }
+
+    private static boolean isSvgFaviconBytes(byte[] b) {
+        if (b == null || b.length < 32) return false;
         String head = new String(b, 0, Math.min(b.length, 160), StandardCharsets.UTF_8).toLowerCase(Locale.US);
         return head.contains("<svg") && !head.contains("<html");
     }
@@ -702,6 +758,9 @@ public final class FaviconManager {
                                 mMemCache.put(host, bmp);
                             }
                         }
+                        mUndecodableBitmapCache.remove(host);
+                    } else {
+                        recordUndecodableBitmap(host);
                     }
                     mNegativeCache.remove(host);
                     return buildFaviconResponse(downloaded);

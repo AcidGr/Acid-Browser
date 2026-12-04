@@ -293,32 +293,27 @@ public class HistoryRepository {
         final long now = System.currentTimeMillis();
         final long clearGen = mClearGeneration.get();
 
-        if (AcidAsync.isMainThread()) {
-            AcidAsync.runSerialized(new Runnable() {
-                @Override
-                public void run() {
-                    final long rev;
-                    synchronized (mDbLock) {
-                        ensureMigratedLocked();
-                        if (clearGen != mClearGeneration.get()) {
-                            return;
-                        }
-                        mBackend.upsert(url, cleanTitle, now);
-                        rev = mHistoryRevision.incrementAndGet();
+        final Runnable persistTask = new Runnable() {
+            @Override
+            public void run() {
+                final long rev;
+                synchronized (mDbLock) {
+                    ensureMigratedLocked();
+                    if (clearGen != mClearGeneration.get()) {
+                        return;
                     }
-                    scheduleDebouncedSnapshotExport(rev);
-                    notifyHistoryChanged();
+                    mBackend.upsert(url, cleanTitle, now);
+                    rev = mHistoryRevision.incrementAndGet();
                 }
-            });
-        } else {
-            final long rev;
-            synchronized (mDbLock) {
-                ensureMigratedLocked();
-                mBackend.upsert(url, cleanTitle, now);
-                rev = mHistoryRevision.incrementAndGet();
+                scheduleDebouncedSnapshotExport(rev);
+                notifyHistoryChanged();
             }
-            dispatchSnapshotExport(rev, false);
-            notifyHistoryChanged();
+        };
+
+        if (AcidAsync.isMainThread()) {
+            AcidAsync.runSerialized(persistTask);
+        } else {
+            persistTask.run();
         }
     }
 

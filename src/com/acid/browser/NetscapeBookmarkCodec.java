@@ -613,15 +613,12 @@ public final class NetscapeBookmarkCodec {
     private static int findClosingH3OrBoundary(String html, int from) {
         int len = html.length();
         for (int i = from; i < len; i++) {
-            char c = html.charAt(i);
-            if (c == '\n' || c == '\r') {
-                return i;
-            }
-            if (c == '<') {
+            if (html.charAt(i) == '<') {
                 if (matchesTagPrefix(html, i, "/h3")
                     || matchesTagPrefix(html, i, "dl")
                     || matchesTagPrefix(html, i, "/dl")
                     || matchesTagPrefix(html, i, "dt")
+                    || matchesTagPrefix(html, i, "dd")
                     || matchesTagPrefix(html, i, "a")
                     || matchesTagPrefix(html, i, "h3")) {
                     return i;
@@ -634,13 +631,10 @@ public final class NetscapeBookmarkCodec {
     private static int findClosingAnchorOrBoundary(String html, int from) {
         int len = html.length();
         for (int i = from; i < len; i++) {
-            char c = html.charAt(i);
-            if (c == '\n' || c == '\r') {
-                return i;
-            }
-            if (c == '<') {
+            if (html.charAt(i) == '<') {
                 if (matchesTagPrefix(html, i, "/a")
                     || matchesTagPrefix(html, i, "dt")
+                    || matchesTagPrefix(html, i, "dd")
                     || matchesTagPrefix(html, i, "dl")
                     || matchesTagPrefix(html, i, "/dl")
                     || matchesTagPrefix(html, i, "h3")

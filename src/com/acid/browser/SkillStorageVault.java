@@ -71,21 +71,61 @@ public class SkillStorageVault {
 
     /**
      * Moves a validated staging directory to the canonical skill destination atomically.
+     * Existing skill content is staged aside in a temporary backup directory and restored
+     * if promotion fails, preventing data loss on partial moves.
      */
     public File promoteStagingDir(File stagingDir, SkillSlug slug) throws Exception {
         if (stagingDir == null || !stagingDir.exists()) {
             throw new IllegalArgumentException("Invalid staging directory");
         }
         File finalDir = resolveSkillDir(slug);
+        File backupDir = null;
         if (finalDir.exists()) {
-            deleteRecursiveSafe(finalDir);
+            backupDir = new File(mVaultRoot, ".backup_" + UUID.randomUUID().toString().replace("-", ""));
+            assertStrictChild(backupDir);
+            if (!finalDir.renameTo(backupDir)) {
+                try {
+                    moveDirectoryRecursive(finalDir, backupDir);
+                    deleteRecursiveSafe(finalDir);
+                } catch (Exception backupErr) {
+                    restoreBackupDir(backupDir, finalDir);
+                    throw backupErr;
+                }
+            }
         }
-        if (!stagingDir.renameTo(finalDir)) {
-            // Fallback: recursive copy and cleanup
-            moveDirectoryRecursive(stagingDir, finalDir);
-            deleteRecursiveSafe(stagingDir);
+
+        try {
+            if (!stagingDir.renameTo(finalDir)) {
+                // Fallback: recursive copy and cleanup
+                moveDirectoryRecursive(stagingDir, finalDir);
+                deleteRecursiveSafe(stagingDir);
+            }
+        } catch (Exception promoteErr) {
+            if (finalDir.exists()) {
+                deleteRecursiveSafe(finalDir);
+            }
+            if (backupDir != null && backupDir.exists()) {
+                restoreBackupDir(backupDir, finalDir);
+            }
+            throw promoteErr;
+        }
+
+        if (backupDir != null && backupDir.exists()) {
+            deleteRecursiveSafe(backupDir);
         }
         return finalDir;
+    }
+
+    private static void restoreBackupDir(File backupDir, File finalDir) {
+        if (backupDir == null || !backupDir.exists()) return;
+        try {
+            if (!backupDir.renameTo(finalDir)) {
+                moveDirectoryRecursive(backupDir, finalDir);
+                deleteRecursiveSafe(backupDir);
+            }
+        } catch (Exception ignored) {
+            // Best-effort rollback; keep the original promotion exception intact
+        }
     }
 
     private void assertStrictChild(File file) {
