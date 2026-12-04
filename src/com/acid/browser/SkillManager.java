@@ -86,22 +86,6 @@ public class SkillManager {
             String title,
             String description,
             boolean isBuiltin,
-            long lastModified,
-            long fileSize
-        ) {
-            this(
-                fileName, name, title, description, isBuiltin,
-                false, "", Collections.<String>emptyList(), true,
-                lastModified, fileSize
-            );
-        }
-
-        public SkillMeta(
-            String fileName,
-            String name,
-            String title,
-            String description,
-            boolean isBuiltin,
             boolean isDirectoryPackage,
             String packageDirName,
             List<String> companionFiles,
@@ -152,7 +136,6 @@ public class SkillManager {
     private final Context mContext;
     private final File mWorkspaceDir;
     private final File mSkillsDir;
-    private final SkillStorageVault mVault;
     private final Set<String> mDisabledSkills = new HashSet<String>();
     private final List<OnSkillsChangedListener> mListeners = new ArrayList<OnSkillsChangedListener>();
 
@@ -163,7 +146,6 @@ public class SkillManager {
         if (!mSkillsDir.exists()) {
             mSkillsDir.mkdirs();
         }
-        mVault = new SkillStorageVault(mSkillsDir);
         loadDisabledState();
         syncDefaultSkills();
     }
@@ -266,17 +248,21 @@ public class SkillManager {
         return key.isEmpty() || !mDisabledSkills.contains(key);
     }
 
-    public synchronized void setSkillEnabled(String fileNameOrName, boolean enabled) {
+    public void setSkillEnabled(String fileNameOrName, boolean enabled) {
         String key = normalizeSkillKey(fileNameOrName);
         if (key.isEmpty()) return;
         boolean changed;
-        if (enabled) {
-            changed = mDisabledSkills.remove(key);
-        } else {
-            changed = mDisabledSkills.add(key);
+        synchronized (this) {
+            if (enabled) {
+                changed = mDisabledSkills.remove(key);
+            } else {
+                changed = mDisabledSkills.add(key);
+            }
+            if (changed) {
+                saveDisabledState();
+            }
         }
         if (changed) {
-            saveDisabledState();
             notifyChanged();
         }
     }
@@ -374,12 +360,15 @@ public class SkillManager {
     /**
      * Resets a builtin skill to its initial asset version.
      */
-    public synchronized boolean resetBuiltinSkill(String fileName) {
+    public boolean resetBuiltinSkill(String fileName) {
         if (!isBuiltin(fileName)) return false;
-        String assetContent = readBuiltinContent(fileName);
-        if (assetContent.isEmpty()) return false;
-        File target = new File(mSkillsDir, fileName);
-        boolean ok = AcidIo.writeFileUtf8Safe(target, assetContent);
+        boolean ok;
+        synchronized (this) {
+            String assetContent = readBuiltinContent(fileName);
+            if (assetContent.isEmpty()) return false;
+            File target = new File(mSkillsDir, fileName);
+            ok = AcidIo.writeFileUtf8Safe(target, assetContent);
+        }
         if (ok) notifyChanged();
         return ok;
     }
@@ -603,29 +592,32 @@ public class SkillManager {
      * Creates or updates a skill file (either a flat {@code .md} file, a {@code <dir>/SKILL.md}
      * entry file, or a companion file under {@code skills/<dir>/...}).
      */
-    public synchronized boolean saveSkill(String fileName, String content) {
+    public boolean saveSkill(String fileName, String content) {
         if (fileName == null || fileName.trim().isEmpty()) return false;
-        String cleanName = fileName.trim().replace('\\', '/');
-        while (cleanName.startsWith("/")) cleanName = cleanName.substring(1);
-        if (cleanName.startsWith("skills/")) cleanName = cleanName.substring(7);
+        boolean ok;
+        synchronized (this) {
+            String cleanName = fileName.trim().replace('\\', '/');
+            while (cleanName.startsWith("/")) cleanName = cleanName.substring(1);
+            if (cleanName.startsWith("skills/")) cleanName = cleanName.substring(7);
 
-        // If saving a top-level skill without extension and not an existing directory, append .md
-        if (!cleanName.contains("/")) {
-            File existingDir = new File(mSkillsDir, cleanName);
-            if (existingDir.exists() && existingDir.isDirectory()) {
-                File entry = findDirectorySkillEntry(existingDir);
-                cleanName = cleanName + "/" + (entry != null ? entry.getName() : "SKILL.md");
-            } else if (!cleanName.toLowerCase(Locale.US).endsWith(".md")) {
-                cleanName += ".md";
+            // If saving a top-level skill without extension and not an existing directory, append .md
+            if (!cleanName.contains("/")) {
+                File existingDir = new File(mSkillsDir, cleanName);
+                if (existingDir.exists() && existingDir.isDirectory()) {
+                    File entry = findDirectorySkillEntry(existingDir);
+                    cleanName = cleanName + "/" + (entry != null ? entry.getName() : "SKILL.md");
+                } else if (!cleanName.toLowerCase(Locale.US).endsWith(".md")) {
+                    cleanName += ".md";
+                }
             }
-        }
 
-        File target = resolveSkillFile(cleanName);
-        if (target == null) return false;
-        if (target.getParentFile() != null && !target.getParentFile().exists()) {
-            target.getParentFile().mkdirs();
+            File target = resolveSkillFile(cleanName);
+            if (target == null) return false;
+            if (target.getParentFile() != null && !target.getParentFile().exists()) {
+                target.getParentFile().mkdirs();
+            }
+            ok = AcidIo.writeFileUtf8Safe(target, content != null ? content : "");
         }
-        boolean ok = AcidIo.writeFileUtf8Safe(target, content != null ? content : "");
         if (ok) {
             notifyChanged();
         }
@@ -635,7 +627,7 @@ public class SkillManager {
     /**
      * Deletes a third-party skill (flat file or entire directory package). Builtin skills cannot be deleted.
      */
-    public synchronized boolean deleteSkill(String fileName) {
+    public boolean deleteSkill(String fileName) {
         if (fileName == null || fileName.trim().isEmpty()) return false;
         String clean = fileName.trim().replace('\\', '/');
         while (clean.startsWith("/")) clean = clean.substring(1);
@@ -652,56 +644,60 @@ public class SkillManager {
             return false;
         }
 
-        // Check if it refers to a directory package (e.g. "my-skill/SKILL.md" or "my.skill/SKILL.md")
-        int slash = clean.indexOf('/');
-        if (slash > 0) {
-            String topDirName = clean.substring(0, slash);
-            File topDir;
-            try {
-                topDir = SkillStorageVault.resolveSafeChild(mSkillsDir, topDirName);
-                File canonSkills = mSkillsDir.getCanonicalFile();
-                File canonTop = topDir.getCanonicalFile();
-                if (canonTop.equals(canonSkills) || !canonSkills.equals(canonTop.getParentFile())) {
+        boolean ok = false;
+        synchronized (this) {
+            // Check if it refers to a directory package (e.g. "my-skill/SKILL.md" or "my.skill/SKILL.md")
+            int slash = clean.indexOf('/');
+            boolean handledPackageEntry = false;
+            if (slash > 0) {
+                String topDirName = clean.substring(0, slash);
+                File topDir;
+                try {
+                    topDir = SkillStorageVault.resolveSafeChild(mSkillsDir, topDirName);
+                    File canonSkills = mSkillsDir.getCanonicalFile();
+                    File canonTop = topDir.getCanonicalFile();
+                    if (canonTop.equals(canonSkills) || !canonSkills.equals(canonTop.getParentFile())) {
+                        return false;
+                    }
+                } catch (Exception e) {
                     return false;
                 }
-            } catch (Exception e) {
-                return false;
-            }
-            File entry = topDir.exists() && topDir.isDirectory() ? findDirectorySkillEntry(topDir) : null;
-            // If deleting the entry file of the skill package, delete the entire package folder
-            if (entry != null && clean.equalsIgnoreCase(topDirName + "/" + entry.getName())) {
-                boolean ok = SkillStorageVault.deleteRecursiveSafe(topDir);
-                if (ok) {
-                    mDisabledSkills.remove(normalizeSkillKey(topDirName));
-                    saveDisabledState();
-                    notifyChanged();
+                File entry = topDir.exists() && topDir.isDirectory() ? findDirectorySkillEntry(topDir) : null;
+                // If deleting the entry file of the skill package, delete the entire package folder
+                if (entry != null && clean.equalsIgnoreCase(topDirName + "/" + entry.getName())) {
+                    handledPackageEntry = true;
+                    ok = SkillStorageVault.deleteRecursiveSafe(topDir);
+                    if (ok) {
+                        mDisabledSkills.remove(normalizeSkillKey(topDirName));
+                        saveDisabledState();
+                    }
                 }
-                return ok;
             }
-        }
 
-        File target = new File(mSkillsDir, clean);
-        try {
-            String skillsCanon = mSkillsDir.getCanonicalPath();
-            String targetCanon = target.getCanonicalPath();
-            if (!targetCanon.startsWith(skillsCanon + File.separator)) {
-                return false;
-            }
-        } catch (Exception e) {
-            return false;
-        }
-        if (target.exists() && !target.equals(mSkillsDir)) {
-            boolean ok = target.isDirectory() ? SkillStorageVault.deleteRecursiveSafe(target) : target.delete();
-            if (ok) {
-                if (slash <= 0) {
-                    mDisabledSkills.remove(normalizeSkillKey(clean));
-                    saveDisabledState();
+            if (!handledPackageEntry) {
+                File target = new File(mSkillsDir, clean);
+                try {
+                    String skillsCanon = mSkillsDir.getCanonicalPath();
+                    String targetCanon = target.getCanonicalPath();
+                    if (!targetCanon.startsWith(skillsCanon + File.separator)) {
+                        return false;
+                    }
+                } catch (Exception e) {
+                    return false;
                 }
-                notifyChanged();
+                if (target.exists() && !target.equals(mSkillsDir)) {
+                    ok = target.isDirectory() ? SkillStorageVault.deleteRecursiveSafe(target) : target.delete();
+                    if (ok && slash <= 0) {
+                        mDisabledSkills.remove(normalizeSkillKey(clean));
+                        saveDisabledState();
+                    }
+                }
             }
-            return ok;
         }
-        return false;
+        if (ok) {
+            notifyChanged();
+        }
+        return ok;
     }
 
     // =========================================================================
@@ -955,21 +951,8 @@ public class SkillManager {
     }
 
     // =========================================================================
-    // =========================================================================
     // External Importer Facade (delegates to SkillPackageImporter)
     // =========================================================================
-
-    public static class GitHubSkillCoordinates extends SkillPackageImporter.GitHubSkillCoordinates {
-        public GitHubSkillCoordinates(String owner, String repo, String branch, String path, boolean isTreeOrFolder) {
-            super(owner, repo, branch, path, isTreeOrFolder);
-        }
-    }
-
-    public static GitHubSkillCoordinates parseGitHubUrl(String rawUrl) {
-        SkillPackageImporter.GitHubSkillCoordinates c = SkillPackageImporter.parseGitHubUrl(rawUrl);
-        if (c == null) return null;
-        return new GitHubSkillCoordinates(c.owner, c.repo, c.branch, c.path, c.isTreeOrFolder);
-    }
 
     public ImportResult importSkillFromUrl(String rawUrl) {
         return new SkillPackageImporter(this).importSkillFromUrl(rawUrl);

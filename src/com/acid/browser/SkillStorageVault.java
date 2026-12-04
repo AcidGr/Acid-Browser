@@ -43,19 +43,6 @@ public class SkillStorageVault {
     }
 
     /**
-     * Deletes a skill directory safely.
-     * Strictly verifies that target != vaultRoot and parent == vaultRoot.
-     */
-    public boolean deleteSkillDir(SkillSlug slug) {
-        if (slug == null) return false;
-        File target = resolveSkillDir(slug);
-        if (target.exists()) {
-            return deleteRecursiveSafe(target);
-        }
-        return false;
-    }
-
-    /**
      * Allocates an isolated temporary directory for unpacking/downloading skills.
      */
     public File createStagingDir() {
@@ -160,15 +147,8 @@ public class SkillStorageVault {
 
     public static boolean deleteRecursiveSafe(File file) {
         if (file == null || !file.exists()) return false;
-        if (file.isDirectory()) {
-            File[] children = file.listFiles();
-            if (children != null) {
-                for (File c : children) {
-                    deleteRecursiveSafe(c);
-                }
-            }
-        }
-        return file.delete();
+        AcidIo.deleteRecursively(file);
+        return !file.exists();
     }
 
     public static void moveDirectoryRecursive(File src, File dst) throws Exception {

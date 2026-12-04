@@ -16,7 +16,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
-import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -343,7 +342,7 @@ public class HomepageBridge {
         if (!mTrustedHomepageActive) return errorJson("FORBIDDEN", "Untrusted page");
         BrowserDataStore store = mHost != null ? mHost.getDataStore() : null;
         if (store == null) return errorJson("UNAVAILABLE", "DataStore unavailable");
-        if (!isAllowedWebUrl(url)) {
+        if (!AcidHttp.isAllowedHttpUrl(url)) {
             return errorJson("INVALID_URL", "Only http:// or https:// bookmark URLs are allowed");
         }
         try {
@@ -484,7 +483,7 @@ public class HomepageBridge {
     @JavascriptInterface
     public String openTab(final String url, final boolean background) {
         if (!mTrustedHomepageActive) return errorJson("FORBIDDEN", "Untrusted page");
-        if (!isAllowedWebUrl(url)) {
+        if (!AcidHttp.isAllowedHttpUrl(url)) {
             return errorJson("INVALID_URL", "Only http:// or https:// URLs are allowed");
         }
         final String cleanUrl = url.trim();
@@ -621,12 +620,13 @@ public class HomepageBridge {
         if (reqId == null || !REQ_ID_PATTERN.matcher(reqId).matches()) {
             return errorJson("INVALID_REQUEST", "Invalid fetch request id");
         }
-        if (!isAllowedWebUrl(url)) {
+        if (!AcidHttp.isAllowedHttpUrl(url)) {
             return errorJson("INVALID_URL", "Only http:// or https:// URLs are allowed");
         }
         final String cleanUrl = url.trim();
         try {
-            AcidHttp.REMOTE_FETCH_VALIDATOR.validate(new URL(cleanUrl));
+            // Skip blocking DNS on the WebView JavaBridge thread; executeFetchSync resolves DNS off-thread.
+            AcidHttp.validateHttpTargetForSsrf(new URL(cleanUrl), true, false, "HomepageBridge");
         } catch (Exception e) {
             return errorJson("BLOCKED_URL", e.getMessage() != null ? e.getMessage() : "Blocked fetch URL");
         }
@@ -804,21 +804,6 @@ public class HomepageBridge {
         return mHost.getFaviconDataUriFast(url);
     }
 
-    private static boolean isAllowedWebUrl(String url) {
-        if (url == null) return false;
-        String trimmed = url.trim();
-        if (trimmed.isEmpty()) return false;
-        try {
-            URI uri = URI.create(trimmed);
-            String scheme = uri.getScheme();
-            return scheme != null
-                && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
-                && uri.getHost() != null && !uri.getHost().isEmpty();
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
     private static int resolveSearchEngineIndex(String raw) {
         if (raw == null) return -1;
         String trimmed = raw.trim();
@@ -901,17 +886,21 @@ public class HomepageBridge {
                 && mtime == sStorageCacheLastModified && len == sStorageCacheLength) {
             return sStorageCache;
         }
+        if (exists && len > MAX_STORAGE_BYTES) {
+            throw new IOException("Homepage storage file exceeds " + MAX_STORAGE_BYTES + " bytes");
+        }
+        JSONObject parsed;
+        if (exists && len > 0) {
+            byte[] bytes = AcidIo.readBytesCapped(new java.io.FileInputStream(f), MAX_STORAGE_BYTES);
+            String raw = new String(bytes, StandardCharsets.UTF_8);
+            parsed = raw.trim().isEmpty() ? new JSONObject() : new JSONObject(raw);
+        } else {
+            parsed = new JSONObject();
+        }
+        sStorageCache = parsed;
         sStorageCachePath = pathKey;
         sStorageCacheLastModified = mtime;
         sStorageCacheLength = len;
-        if (exists && len > 0 && len <= MAX_STORAGE_BYTES) {
-            String raw = AcidIo.readFileUtf8OrEmpty(f, MAX_STORAGE_BYTES);
-            if (!raw.trim().isEmpty()) {
-                sStorageCache = new JSONObject(raw);
-                return sStorageCache;
-            }
-        }
-        sStorageCache = new JSONObject();
         return sStorageCache;
     }
 

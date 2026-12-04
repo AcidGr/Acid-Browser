@@ -388,14 +388,15 @@ public class AdBlockManager {
         if (selector == null) return false;
         String s = selector.trim();
         if (s.isEmpty() || s.length() > 512) return false;
-        // Reject CSS block breakouts and uBlock/ABP procedural scriptlet extensions
+        // Reject CSS block breakouts, comment openers, and uBlock/ABP procedural extensions
         if (s.indexOf('{') >= 0 || s.indexOf('}') >= 0 || s.indexOf(';') >= 0
-            || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) {
+            || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0 || s.contains("/*")) {
             return false;
         }
         String lower = s.toLowerCase(Locale.ROOT);
         if (lower.startsWith("+js(") || lower.startsWith("^") || lower.contains(":-abp-")
-            || lower.contains(":has-text(") || lower.contains(":xpath(") || lower.contains(":style(")) {
+            || lower.contains(":has-text(") || lower.contains(":xpath(") || lower.contains(":style(")
+            || lower.contains(":upward(") || lower.contains(":matches-css(") || lower.contains(":remove()")) {
             return false;
         }
         return true;
@@ -440,7 +441,8 @@ public class AdBlockManager {
         while (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
             line = line.substring(1).trim();
         }
-        if (line.isEmpty() || line.startsWith("!") || line.startsWith("[")) {
+        if (line.isEmpty() || line.startsWith("!") || line.startsWith("[")
+                || (line.startsWith("#") && !line.startsWith("##"))) {
             return false;
         }
 
@@ -499,9 +501,12 @@ public class AdBlockManager {
             }
         }
 
-        // 2. Whitelist rule @@||...
-        if (line.startsWith("@@||")) {
-            return parseDomainAnchorRule(line.substring(4), out.whiteListDomains, out.domainWhiteListPaths);
+        // 2. Whitelist rule @@||... (ignore unsupported @@ forms instead of falling through)
+        if (line.startsWith("@@")) {
+            if (line.startsWith("@@||")) {
+                return parseDomainAnchorRule(line.substring(4), out.whiteListDomains, out.domainWhiteListPaths);
+            }
+            return false;
         }
 
         // 3. Domain anchor block rule ||...
@@ -543,9 +548,10 @@ public class AdBlockManager {
         }
 
         // 5. Bare domain without slash or wildcard
-        if (!line.contains("/") && !line.contains("*") && line.contains(".")) {
+        if (!line.startsWith("|") && !line.startsWith("#")
+                && !line.contains("/") && !line.contains("*") && line.contains(".")) {
             String domain = line.trim().toLowerCase(Locale.ROOT);
-            if (!isPublicSuffixOrTld(domain)) {
+            if (isValidBareDomain(domain) && !isPublicSuffixOrTld(domain)) {
                 out.blockedDomains.add(domain);
                 return true;
             }
@@ -596,22 +602,57 @@ public class AdBlockManager {
         if (remainder.startsWith("^")) {
             remainder = remainder.substring(1);
         }
+        boolean hasTrailingCaret = false;
         while (remainder.endsWith("^")) {
+            hasTrailingCaret = true;
             remainder = remainder.substring(0, remainder.length() - 1);
         }
-        if (remainder.isEmpty() || remainder.contains("*")) {
+        if (remainder.isEmpty() || remainder.contains("*") || remainder.contains("^")) {
             return false;
         }
-        if (!remainder.startsWith("/") && !remainder.startsWith("?")) {
+        if (remainder.startsWith("?")) {
+            remainder = "/" + remainder;
+        } else if (!remainder.startsWith("/")) {
             return false;
+        }
+        if (hasTrailingCaret) {
+            remainder = remainder + "^";
         }
         addScopedEntry(scopedPathMap, domain, remainder.toLowerCase(Locale.ROOT));
         return true;
     }
 
+    private static boolean isValidBareDomain(String domain) {
+        if (domain == null || domain.isEmpty() || domain.startsWith(".") || domain.endsWith(".")
+                || domain.contains("..")) {
+            return false;
+        }
+        for (int i = 0; i < domain.length(); i++) {
+            char c = domain.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || c == '.' || c == '-' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static String normalizeHost(String host) {
+        if (host == null) return "";
+        String cur = host.toLowerCase(Locale.ROOT).trim();
+        while (cur.endsWith(".")) {
+            cur = cur.substring(0, cur.length() - 1).trim();
+        }
+        return cur;
+    }
+
     static boolean matchesDomainHierarchy(String host, Set<String> domainSet) {
         if (host == null || domainSet == null || domainSet.isEmpty()) return false;
-        String cur = host.toLowerCase(Locale.ROOT);
+        return matchesDomainHierarchyNormalized(host.toLowerCase(Locale.ROOT), domainSet);
+    }
+
+    private static boolean matchesDomainHierarchyNormalized(String normalizedHost, Set<String> domainSet) {
+        if (normalizedHost == null || normalizedHost.isEmpty() || domainSet == null || domainSet.isEmpty()) return false;
+        String cur = normalizedHost;
         while (cur != null && !cur.isEmpty()) {
             if (isPublicSuffixOrTld(cur)) {
                 break; // Guard against collateral blocking when climbing up to TLD or public suffixes
@@ -624,16 +665,47 @@ public class AdBlockManager {
         return false;
     }
 
-    private static boolean matchesDomainScopedPath(String host, String pathAndQueryLower, Map<String, List<String>> scopedMap) {
-        if (host == null || pathAndQueryLower == null || scopedMap == null || scopedMap.isEmpty()) return false;
-        String cur = host.toLowerCase(Locale.ROOT);
+    private static boolean isAbpSeparator(char c) {
+        return !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.' || c == '%');
+    }
+
+    private static boolean matchesScopedPrefix(String pathAndQueryLower, String pattern) {
+        if (pattern.endsWith("^")) {
+            int baseLen = pattern.length() - 1;
+            if (pathAndQueryLower.length() >= baseLen
+                    && pathAndQueryLower.regionMatches(0, pattern, 0, baseLen)) {
+                return pathAndQueryLower.length() == baseLen
+                    || isAbpSeparator(pathAndQueryLower.charAt(baseLen));
+            }
+            return false;
+        }
+        return pathAndQueryLower.startsWith(pattern);
+    }
+
+    private static boolean matchesDomainScopedPathLazy(
+        Uri uri,
+        String normalizedHost,
+        String[] uriAndPathCache,
+        Map<String, List<String>> scopedMap
+    ) {
+        if (normalizedHost == null || normalizedHost.isEmpty() || scopedMap == null || scopedMap.isEmpty()) {
+            return false;
+        }
+        String cur = normalizedHost;
         while (cur != null && !cur.isEmpty()) {
             if (isPublicSuffixOrTld(cur)) break;
             List<String> prefixes = scopedMap.get(cur);
             if (prefixes != null) {
+                if (uriAndPathCache[1] == null) {
+                    if (uriAndPathCache[0] == null) {
+                        uriAndPathCache[0] = uri.toString();
+                    }
+                    uriAndPathCache[1] = extractPathAndQueryLower(uriAndPathCache[0].toLowerCase(Locale.ROOT));
+                }
+                String pathAndQueryLower = uriAndPathCache[1];
                 for (int i = 0; i < prefixes.size(); i++) {
-                    String p = prefixes.get(i);
-                    if (pathAndQueryLower.startsWith(p)) {
+                    if (matchesScopedPrefix(pathAndQueryLower, prefixes.get(i))) {
                         return true;
                     }
                 }
@@ -729,10 +801,11 @@ public class AdBlockManager {
 
     static boolean isHostWhitelisted(String host, RuleSet rules) {
         if (host == null) return false;
-        String cur = host.toLowerCase(Locale.ROOT).trim();
-        while (cur.endsWith(".")) {
-            cur = cur.substring(0, cur.length() - 1).trim();
-        }
+        return isHostWhitelistedNormalized(normalizeHost(host), rules);
+    }
+
+    private static boolean isHostWhitelistedNormalized(String cur, RuleSet rules) {
+        if (cur == null || cur.isEmpty()) return false;
         if (equalsHostOrSubdomain(cur, "apis.google.com")
             || equalsHostOrSubdomain(cur, "gstatic.com")
             || equalsHostOrSubdomain(cur, "googleusercontent.com")
@@ -740,7 +813,7 @@ public class AdBlockManager {
             || isGoogleAccountHost(cur, "myaccount.google")) {
             return true;
         }
-        return rules != null && matchesDomainHierarchy(cur, rules.whiteListDomains);
+        return rules != null && matchesDomainHierarchyNormalized(cur, rules.whiteListDomains);
     }
 
     public boolean isBlocked(Uri uri) {
@@ -750,47 +823,59 @@ public class AdBlockManager {
 
     static boolean isUriBlocked(Uri uri, RuleSet rules) {
         if (uri == null || rules == null) return false;
-        String host = uri.getHost();
-        if (host == null) return false;
-        host = host.toLowerCase(Locale.ROOT).trim();
-        while (host.endsWith(".")) {
-            host = host.substring(0, host.length() - 1).trim();
-        }
+        String rawHost = uri.getHost();
+        if (rawHost == null) return false;
+        String host = normalizeHost(rawHost);
+        if (host.isEmpty()) return false;
 
-        if (isHostWhitelisted(host, rules)) {
+        if (isHostWhitelistedNormalized(host, rules)) {
             return false;
         }
 
-        String uriStr = uri.toString();
-        String uriLower = uriStr.toLowerCase(Locale.ROOT);
-        String pathAndQuery = extractPathAndQueryLower(uriLower);
+        // [0] = uri.toString(), [1] = pathAndQueryLower (allocated lazily only if needed)
+        String[] uriAndPath = new String[2];
 
         // 1. Scoped path exception (e.g. @@||bing.com/fd/ls/GLinkPing.aspx?)
-        if (matchesDomainScopedPath(host, pathAndQuery, rules.domainWhiteListPaths)) {
+        if (matchesDomainScopedPathLazy(uri, host, uriAndPath, rules.domainWhiteListPaths)) {
             return false;
         }
 
         // 2. Whole-domain block hierarchy: e.g. pos.baidu.com -> baidu.com
-        if (matchesDomainHierarchy(host, rules.blockedDomains)) {
+        if (matchesDomainHierarchyNormalized(host, rules.blockedDomains)) {
             return true;
         }
 
         // 3. Domain-scoped path block: e.g. ||youtube.com/get_midroll_info
-        if (matchesDomainScopedPath(host, pathAndQuery, rules.domainBlockedPaths)) {
+        if (matchesDomainScopedPathLazy(uri, host, uriAndPath, rules.domainBlockedPaths)) {
             return true;
         }
 
         // 4. Global URL path patterns & ABP regex patterns
         List<String> patterns = rules.pathPatterns;
-        for (int i = 0; i < patterns.size(); i++) {
-            if (pathAndQuery.contains(patterns.get(i))) {
-                return true;
+        if (!patterns.isEmpty()) {
+            if (uriAndPath[1] == null) {
+                if (uriAndPath[0] == null) {
+                    uriAndPath[0] = uri.toString();
+                }
+                uriAndPath[1] = extractPathAndQueryLower(uriAndPath[0].toLowerCase(Locale.ROOT));
+            }
+            String pathAndQuery = uriAndPath[1];
+            for (int i = 0; i < patterns.size(); i++) {
+                if (pathAndQuery.contains(patterns.get(i))) {
+                    return true;
+                }
             }
         }
         List<java.util.regex.Pattern> regexes = rules.regexPatterns;
-        for (int i = 0; i < regexes.size(); i++) {
-            if (regexes.get(i).matcher(uriStr).find()) {
-                return true;
+        if (!regexes.isEmpty()) {
+            if (uriAndPath[0] == null) {
+                uriAndPath[0] = uri.toString();
+            }
+            String uriStr = uriAndPath[0];
+            for (int i = 0; i < regexes.size(); i++) {
+                if (regexes.get(i).matcher(uriStr).find()) {
+                    return true;
+                }
             }
         }
 
@@ -803,6 +888,11 @@ public class AdBlockManager {
         int start = schemeIdx >= 0 ? schemeIdx + 3 : 0;
         int slash = lowerUrl.indexOf('/', start);
         int qmark = lowerUrl.indexOf('?', start);
+        int hash = lowerUrl.indexOf('#', start);
+        if (hash >= 0) {
+            if (slash > hash) slash = -1;
+            if (qmark > hash) qmark = -1;
+        }
         if (slash >= 0 && (qmark < 0 || slash < qmark)) {
             return lowerUrl.substring(slash);
         }
@@ -1045,12 +1135,19 @@ public class AdBlockManager {
                 if (parent != null && !parent.exists()) {
                     parent.mkdirs();
                 }
-                File tmp = new File(parent, targetSubFile.getName() + ".tmp");
+                File tmp = new File(
+                    parent,
+                    targetSubFile.getName() + ".tmp_" + java.util.UUID.randomUUID().toString()
+                );
                 try {
                     AcidHttp.downloadToFile(urlStr, tmp, 15000, 20000, AcidHttp.DEFAULT_MAX_BYTES);
                     File dest = mSubscriptionFile != null ? mSubscriptionFile : targetSubFile;
+                    File destParent = dest.getParentFile();
+                    if (destParent != null && !destParent.exists()) {
+                        destParent.mkdirs();
+                    }
                     synchronized (mFilesLock) {
-                        AcidIo.copyFile(tmp, dest);
+                        AcidIo.replaceFileSafely(tmp, dest);
                     }
                 } finally {
                     if (tmp.exists()) {

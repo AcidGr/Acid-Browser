@@ -99,8 +99,10 @@ public class SkillPackageImporter {
                     subPath.append(URLDecoder.decode(parts[i], "UTF-8"));
                 }
                 String relPath = subPath.toString();
-                if (!isTree && (relPath.endsWith("/SKILL.md") || relPath.endsWith("/skill.md"))) {
-                    String parentPath = relPath.substring(0, relPath.lastIndexOf('/'));
+                if (!isTree && ("skill.md".equalsIgnoreCase(relPath)
+                        || relPath.toLowerCase(Locale.US).endsWith("/skill.md"))) {
+                    int lastSlash = relPath.lastIndexOf('/');
+                    String parentPath = lastSlash >= 0 ? relPath.substring(0, lastSlash) : "";
                     return new GitHubSkillCoordinates(owner, repo, branch, parentPath, true);
                 }
                 return new GitHubSkillCoordinates(owner, repo, branch, relPath, isTree);

@@ -41,7 +41,6 @@ public class UserscriptMeta {
     public final List<String> requires = new ArrayList<String>();
     public final List<String> resources = new ArrayList<String>();
     public final List<String> grants = new ArrayList<String>();
-    public boolean noFrames = false;
     /** {@code @unwrap}: run the body without the protective IIFE wrapper. */
     public boolean unwrap = false;
     public String author = "";
@@ -49,7 +48,6 @@ public class UserscriptMeta {
     public String supportUrl = "";
     public String updateUrl = "";
     public String downloadUrl = "";
-    public String iconUrl = "";
     public String runAt = RUN_AT_IDLE;
     /** Whether this script is active. Can be toggled on/off in the userscripts sheet. */
     public boolean enabled = true;
@@ -148,8 +146,6 @@ public class UserscriptMeta {
             if (!value.isEmpty()) resources.add(value);
         } else if ("grant".equals(key)) {
             if (!value.isEmpty()) grants.add(value);
-        } else if ("noframes".equals(key)) {
-            noFrames = true;
         } else if ("unwrap".equals(key)) {
             unwrap = true;
         } else if ("author".equals(key)) {
@@ -162,8 +158,6 @@ public class UserscriptMeta {
             updateUrl = value;
         } else if ("downloadurl".equals(key)) {
             downloadUrl = value;
-        } else if ("icon".equals(key) || "iconurl".equals(key)) {
-            iconUrl = value;
         } else if ("run-at".equals(key)) {
             String v = value.toLowerCase();
             if (RUN_AT_START.equals(v) || RUN_AT_END.equals(v) || RUN_AT_IDLE.equals(v)) {

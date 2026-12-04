@@ -177,8 +177,6 @@
 ||kdw002.com/vipgg/pc/js/dh_top.js
 ||kdw002.com/vipgg/pc/js/all_bottom.js
 ||kdw002.com/vipgg/pc/js/dh_bottom.js
-/js/jquery.js$domain=450ww.com|197ww.com|8897hh.com|4409dd.com
-/js/indextop.js$domain=916cf.com|973ii.com|267uu.com
 ||3588df.com/logo/logoxia.js
 ||3333vp.com/tc.js
 ||84qoqo.com/tc.js
@@ -1872,7 +1870,6 @@
 ||g.163.com^
 ||g1.163.com^
 ||nex.163.com^
-||adutp.com^$third-party
 ||analytics.ws.126.net^
 ||android.push.126.net^
 ||img1.126.net^
@@ -2850,12 +2847,10 @@ banmeng_1725.it760.com
 ||ee.wv26d.cn^
 ||8zr4g.cn^
 ||m.zbsybh.cn^
-*/1xhtml
 ||wv26d.cn^
 ||m.wv26d.cn^
 ||vb3vb.xyz^
 ||6x1ui.cn^
-||--ConTypE^
 ||cxfzw.cn^
 ||chinawms.cn^
 ||huarongcraftsco.com^
@@ -2898,8 +2893,6 @@ banmeng_1725.it760.com
 ||sdaixz.xyz^
 ||rd568.cn^
 ||lwt940302.cn^
-guanlongfamen.cn$3p
-qzylyp.com$3p
 ||lgjygg.com^
 ||scorpio8.cn^
 ||jcdfdhx.top^
@@ -2988,7 +2981,6 @@ qzylyp.com$3p
 ||pyntb.xyz^
 ||vbdeos.cn^
 ||abie16.top^
-shengdaoyiliao.com$3p
 ||3ye924.cn^
 ||bckrono.cn^
 ||cginght.com.cn^
@@ -3137,7 +3129,4 @@ bing.com##div[data-viewname="MobileChinaBanner"]
 www.baidu.com##[data-video-player='true']
 m.baidu.com##[data-video-player='true']
 @@||caiyun.feixin.10086.cn^
-@@||tencent-cloud.cn^$domain=tencent.com
 @@||bing.com/fd/ls/GLinkPing.aspx?
-$third-party,domain=0biquge.com|xsbook.org|173xsv.cc|xbiqugu.la|biquqv.com|biqukun.org|yourenxs.cc|tzkczc.com
-/css/js/tools.js

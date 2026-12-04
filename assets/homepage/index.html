@@ -596,7 +596,7 @@
 
         function computeFolderTabs(items) {
             const folders = [];
-            const seen = {};
+            const seen = Object.create(null);
             let hasUncategorized = false;
             for (let i = 0; i < items.length; i++) {
                 const it = items[i];
@@ -634,7 +634,7 @@
                 activeFolderKey = null;
                 return;
             }
-            const validKeys = {};
+            const validKeys = Object.create(null);
             for (let i = 0; i < tabs.length; i++) {
                 validKeys[tabs[i].key] = true;
             }
@@ -878,7 +878,7 @@
             }
         };
 
-        // 3. 同时支持从工作区 ../bookmarks.json 实时拉取（延迟兜底避免抢在原生推送前闪出 6 个默认书签）
+        // 3. 通过 window.acidHome.getBookmarks() 实时拉取（延迟兜底避免抢在原生推送前闪出 6 个默认书签）
         function scheduleFallbackIfNeeded() {
             setTimeout(function() {
                 if (lastRenderedSignature === null) {
@@ -897,30 +897,7 @@
                     }
                 } catch (e) {}
             }
-            if (window.location && String(window.location.href).indexOf('file:///android_asset/') === 0) {
-                scheduleFallbackIfNeeded();
-                return;
-            }
-            try {
-                const xhr = new XMLHttpRequest();
-                xhr.open('GET', '../bookmarks.json?_t=' + Date.now(), true);
-                xhr.onload = function() {
-                    if (xhr.status === 200 || (xhr.status === 0 && xhr.responseText)) {
-                        try {
-                            const parsed = JSON.parse(xhr.responseText);
-                            if (Array.isArray(parsed)) {
-                                renderBookmarks(parsed, true);
-                                return;
-                            }
-                        } catch (e) {}
-                    }
-                    scheduleFallbackIfNeeded();
-                };
-                xhr.onerror = scheduleFallbackIfNeeded;
-                xhr.send();
-            } catch (e) {
-                scheduleFallbackIfNeeded();
-            }
+            scheduleFallbackIfNeeded();
         }
 
         if (!Array.isArray(window.__INITIAL_BOOKMARKS)) {

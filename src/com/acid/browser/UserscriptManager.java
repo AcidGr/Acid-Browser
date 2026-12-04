@@ -728,6 +728,9 @@ public class UserscriptManager {
         if (meta.matches.isEmpty() && meta.includes.isEmpty()) {
             return "缺少 @match 或 @include，无法确定生效范围";
         }
+        if (meta.body.trim().isEmpty()) {
+            return "脚本正文为空";
+        }
 
         File existing = resolveScriptFile(fileName);
         String targetName;
@@ -750,13 +753,12 @@ public class UserscriptManager {
 
     /** Outcome of checking one script against its {@code @updateURL}. */
     public static final class UpdateInfo {
-        public final UserscriptMeta script;
         public final String remoteVersion;
         public final String remoteContent;
         public final boolean newer;
 
-        UpdateInfo(UserscriptMeta s, String v, String c, boolean n) {
-            script = s; remoteVersion = v; remoteContent = c; newer = n;
+        UpdateInfo(String v, String c, boolean n) {
+            remoteVersion = v; remoteContent = c; newer = n;
         }
     }
 
@@ -794,21 +796,41 @@ public class UserscriptManager {
     }
 
     /**
-     * Fetches a script's {@code @updateURL} and parses its version. Blocking: call off the UI
-     * thread. Returns null when the script declares no update source or the fetch fails.
+     * Fetches a script's {@code @updateURL} and parses its version; if a newer version exists
+     * and {@code @downloadURL} differs, fetches the full source from {@code @downloadURL}.
+     * Blocking: call off the UI thread. Returns null when no update source is declared or fetch fails.
      */
     public UpdateInfo checkForUpdate(UserscriptMeta meta) {
         String url = updateUrlOf(meta);
         if (url.isEmpty()) return null;
         try {
-            String content = AcidHttp.fetchText(url, 8000, 15000, MAX_SCRIPT_BYTES);
-            if (content == null || content.trim().isEmpty()) return null;
+            byte[] checkBytes = AcidHttp.fetchBytes(url, 8000, 15000, MAX_SCRIPT_BYTES, false);
+            String content = new String(checkBytes, java.nio.charset.StandardCharsets.UTF_8);
+            if (content.trim().isEmpty()) return null;
             UserscriptMeta remote = UserscriptMeta.parse(meta.fileName, content);
             if (!remote.hasMetadata) return null;
             boolean newer = isNewerVersion(remote.version, meta.version);
-            return new UpdateInfo(meta, remote.version, content, newer);
+            String remoteContent = content;
+            String remoteVersion = remote.version;
+            if (newer) {
+                String dlUrl = meta.downloadUrl != null ? meta.downloadUrl.trim() : "";
+                if (!dlUrl.isEmpty() && !dlUrl.equals(url)) {
+                    byte[] dlBytes = AcidHttp.fetchBytes(dlUrl, 8000, 15000, MAX_SCRIPT_BYTES, false);
+                    String downloaded = new String(dlBytes, java.nio.charset.StandardCharsets.UTF_8);
+                    if (downloaded.trim().isEmpty()) return null;
+                    UserscriptMeta dlMeta = UserscriptMeta.parse(meta.fileName, downloaded);
+                    if (!dlMeta.hasMetadata || dlMeta.body.trim().isEmpty()) return null;
+                    remoteContent = downloaded;
+                    if (dlMeta.version != null && !dlMeta.version.isEmpty()) {
+                        remoteVersion = dlMeta.version;
+                    }
+                } else if (remote.body.trim().isEmpty()) {
+                    return null;
+                }
+            }
+            return new UpdateInfo(remoteVersion, remoteContent, newer);
         } catch (Exception e) {
-            Log.w(TAG, "Update check failed for " + meta.fileName, e);
+            Log.w(TAG, "Update check failed for " + (meta != null ? meta.fileName : ""), e);
             return null;
         }
     }
@@ -819,6 +841,7 @@ public class UserscriptManager {
         boolean wasEnabled = meta.enabled;
         UserscriptMeta fresh = UserscriptMeta.parse(meta.fileName, content);
         if (!fresh.hasMetadata) return "更新内容缺少元数据块";
+        if (fresh.body.trim().isEmpty()) return "更新内容缺少脚本主体";
         String finalContent = (!wasEnabled || !fresh.enabled)
             ? setAcidEnabledDirective(content, wasEnabled)
             : content;

@@ -43,10 +43,6 @@ public final class SkillSlug implements Serializable, Comparable<SkillSlug> {
         return new SkillSlug(clean);
     }
 
-    public static SkillSlug from(String raw) {
-        return from(raw, DEFAULT_FALLBACK);
-    }
-
     public String value() {
         return mValue;
     }
