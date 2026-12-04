@@ -72,7 +72,7 @@ public final class ElementContextMenu {
                 }
             }));
         } else {
-            if (hasLink) {
+            if (hasLink && isAllowedWebUrl(linkUrl)) {
                 items.add(new AcidContextMenu.ActionItem(AcidIcons.ICON_PLUS, "后台打开", new Runnable() {
                     @Override
                     public void run() {
@@ -88,7 +88,7 @@ public final class ElementContextMenu {
                 }));
             }
 
-            if (hasImage) {
+            if (hasImage && isAllowedWebUrl(imageUrl)) {
                 items.add(new AcidContextMenu.ActionItem(AcidIcons.ICON_FILE_IMAGE, "查看图片", new Runnable() {
                     @Override
                     public void run() {
@@ -132,6 +132,12 @@ public final class ElementContextMenu {
         }
 
         AcidContextMenu.showAtPoint(context, anchor, touchX, touchY, isDarkMode, header, items);
+    }
+
+    public static boolean isAllowedWebUrl(String url) {
+        if (url == null) return false;
+        String lower = url.trim().toLowerCase(java.util.Locale.ROOT);
+        return lower.startsWith("http://") || lower.startsWith("https://");
     }
 
     private static void copyText(Context context, String text, String toastMsg) {

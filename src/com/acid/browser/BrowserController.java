@@ -105,11 +105,38 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         }
     }
 
+    private static final int MSG_LONG_PRESS_IMAGE_ANCHOR = 1;
+
+    private static final class LongPressAnchorRequest {
+        final TabSession tab;
+        final View anchor;
+        final int touchX;
+        final int touchY;
+        final String fallbackExtra;
+
+        LongPressAnchorRequest(TabSession tab, View anchor, int touchX, int touchY, String fallbackExtra) {
+            this.tab = tab;
+            this.anchor = anchor;
+            this.touchX = touchX;
+            this.touchY = touchY;
+            this.fallbackExtra = fallbackExtra;
+        }
+    }
+
     private final Context mContext;
     private final FrameLayout mWebViewContainer;
     private final AgentOverlayView mOverlayView;
     private final BrowserStateListener mListener;
-    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private final Handler mMainHandler = new Handler(Looper.getMainLooper(), new Handler.Callback() {
+        @Override
+        public boolean handleMessage(Message msg) {
+            if (msg.what == MSG_LONG_PRESS_IMAGE_ANCHOR && msg.obj instanceof LongPressAnchorRequest) {
+                handleLongPressImageAnchorMessage((LongPressAnchorRequest) msg.obj, msg.getData());
+                return true;
+            }
+            return false;
+        }
+    });
 
     private final UserscriptManager mUserscriptManager;
     private final SkillManager mSkillManager;
@@ -1009,7 +1036,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(true);
-        s.setAllowContentAccess(true);
+        s.setAllowContentAccess(false);
         s.setAllowFileAccessFromFileURLs(false);
         s.setAllowUniversalAccessFromFileURLs(false);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
@@ -1021,10 +1048,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         s.setDisplayZoomControls(false);
 
         CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(true);
+        cm.setAcceptCookie(!mIncognitoMode);
         if (Build.VERSION.SDK_INT >= 21) {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-            cm.setAcceptThirdPartyCookies(wv, true);
+            cm.setAcceptThirdPartyCookies(wv, !mIncognitoMode);
         }
 
         applyIdentityToSettings(wv, tab.isDesktopMode);
@@ -1069,22 +1096,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 final String extra = result.getExtra();
 
                 if (type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
-                    Message msg = mMainHandler.obtainMessage();
-                    msg.setTarget(new Handler(Looper.getMainLooper()) {
-                        @Override
-                        public void handleMessage(Message m) {
-                            String linkUrl = null;
-                            String imageUrl = null;
-                            if (m.getData() != null) {
-                                linkUrl = m.getData().getString("url");
-                                imageUrl = m.getData().getString("src");
-                            }
-                            if (imageUrl == null || imageUrl.isEmpty()) {
-                                imageUrl = extra;
-                            }
-                            ElementContextMenu.show(mContext, BrowserController.this, v, touchX, touchY, linkUrl, imageUrl, mDarkMode);
-                        }
-                    });
+                    Message msg = mMainHandler.obtainMessage(
+                        MSG_LONG_PRESS_IMAGE_ANCHOR,
+                        new LongPressAnchorRequest(tab, v, touchX, touchY, extra)
+                    );
                     wv.requestFocusNodeHref(msg);
                     v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                     return true;
@@ -1103,6 +1118,9 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     return false;
                 }
 
+                if (!v.isAttachedToWindow()) {
+                    return false;
+                }
                 ElementContextMenu.show(mContext, BrowserController.this, v, touchX, touchY, linkUrl, imageUrl, mDarkMode);
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 return true;
@@ -1167,7 +1185,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                         mMainHandler.post(new Runnable() {
                             @Override
                             public void run() {
-                                if (tab != null && tab.webView != null) {
+                                if (tab != null && getTabById(tab.id) == tab && tab.webView != null) {
                                     loadUrlWithTab(tab, targetUrl, true);
                                 }
                             }
@@ -1223,7 +1241,9 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     DesktopViewportManager.applyDesktopViewport(view, true);
                 }
 
-                flushCookies();
+                if (!mIncognitoMode) {
+                    flushCookies();
+                }
 
                 if (mDarkMode) {
                     injectDarkModeCss(view);
@@ -1374,7 +1394,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
-                if (mCustomView != null) {
+                if (view == null || mCustomView != null) {
                     if (callback != null) {
                         try {
                             callback.onCustomViewHidden();
@@ -1505,16 +1525,34 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         }
     }
 
+    private void handleLongPressImageAnchorMessage(LongPressAnchorRequest req, android.os.Bundle data) {
+        if (req == null || req.anchor == null || req.tab == null) return;
+        if (getTabById(req.tab.id) != req.tab) return;
+        if (!req.anchor.isAttachedToWindow()) return;
+        String linkUrl = null;
+        String imageUrl = null;
+        if (data != null) {
+            linkUrl = data.getString("url");
+            imageUrl = data.getString("src");
+        }
+        if (imageUrl == null || imageUrl.isEmpty()) {
+            imageUrl = req.fallbackExtra;
+        }
+        ElementContextMenu.show(
+            mContext, BrowserController.this, req.anchor, req.touchX, req.touchY, linkUrl, imageUrl, mDarkMode
+        );
+    }
+
     private boolean handleUrlIntercept(final TabSession tab, String url) {
         if (url == null) return false;
-        String lower = url.toLowerCase();
+        String lower = url.trim().toLowerCase(java.util.Locale.ROOT);
         if (lower.startsWith("acid://")) {
             final String normalized = normalizeUrl(url);
             mMainHandler.post(new Runnable() {
                 @Override
                 public void run() {
                     TabSession target = tab != null ? tab : mActiveTab;
-                    if (target != null) {
+                    if (target != null && getTabById(target.id) == target && target.webView != null) {
                         loadUrlWithTab(target, normalized, true);
                     }
                 }
@@ -1526,7 +1564,18 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             requestDownload(url, null, null, null, null, -1);
             return true;
         }
-        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("file://")
+        if (lower.startsWith("file://")) {
+            File wsDir = getWorkspaceDir();
+            boolean tabTrusted = (tab != null && isTrustedLocalHomepageFileUrl(tab.url, wsDir));
+            String webUrl = (tab != null && tab.webView != null) ? tab.webView.getUrl() : null;
+            boolean webTrusted = (webUrl == null || webUrl.isEmpty() || isTrustedLocalHomepageFileUrl(webUrl, wsDir));
+            if (!tabTrusted || !webTrusted) {
+                Log.w(TAG, "Blocked file:// navigation from non-trusted page: " + url);
+                return true;
+            }
+            return false;
+        }
+        if (lower.startsWith("http://") || lower.startsWith("https://")
                 || lower.startsWith("about:") || lower.startsWith("javascript:")
                 || lower.startsWith("data:") || lower.startsWith("blob:")) {
             return false;
@@ -1574,7 +1623,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     @Override
                     public void run() {
                         TabSession target = tab != null ? tab : mActiveTab;
-                        if (target != null) {
+                        if (target != null && getTabById(target.id) == target && target.webView != null) {
                             loadUrlWithTab(target, fb, false);
                         }
                     }
@@ -1658,6 +1707,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         WebSettings s = wv.getSettings();
         s.setCacheMode(incognito ? WebSettings.LOAD_NO_CACHE : WebSettings.LOAD_DEFAULT);
         s.setSaveFormData(!incognito);
+        if (Build.VERSION.SDK_INT >= 21) {
+            try {
+                CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !incognito);
+            } catch (Throwable ignored) {}
+        }
     }
 
     public boolean isIncognitoMode() {
@@ -1672,7 +1726,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
      * {@link #flushCookiesNow()} when the write must happen immediately.
      */
     public void flushCookies() {
-        if (Build.VERSION.SDK_INT < 21) return;
+        if (mIncognitoMode || Build.VERSION.SDK_INT < 21) return;
         long now = System.currentTimeMillis();
         if (!shouldFlushCookies(mLastCookieFlushMs, now, COOKIE_FLUSH_THROTTLE_MS)) {
             return;
@@ -1702,7 +1756,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
     /** Flushes cookies unconditionally; use when the write must not be skipped. */
     public void flushCookiesNow() {
-        if (Build.VERSION.SDK_INT < 21) return;
+        if (mIncognitoMode || Build.VERSION.SDK_INT < 21) return;
         mLastCookieFlushMs = System.currentTimeMillis();
         try {
             CookieManager.getInstance().flush();
@@ -1713,16 +1767,21 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
     public void setIncognitoMode(boolean incognito) {
         boolean wasIncognito = mIncognitoMode;
+        if (!wasIncognito && incognito) {
+            // Persist any pending normal-mode cookies before disabling cookie acceptance.
+            flushCookiesNow();
+        }
         mIncognitoMode = incognito;
+        try {
+            CookieManager.getInstance().setAcceptCookie(!incognito);
+        } catch (Throwable ignored) {}
         for (TabSession t : mTabs) {
             applyIncognitoToSettings(t.webView, incognito);
         }
         if (wasIncognito && !incognito) {
+            // Cookie acceptance was disabled during incognito; do not call removeSessionCookies()
+            // because CookieManager is process-global and would wipe normal-tab session cookies.
             clearAllCache();
-            if (Build.VERSION.SDK_INT >= 21) {
-                CookieManager.getInstance().removeSessionCookies(null);
-                CookieManager.getInstance().flush();
-            }
         }
     }
 
@@ -1824,8 +1883,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             return getHomeUrl();
         }
 
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+
         // Native search protocol: acid://search?q=..., about:search?q=...
-        if (trimmed.startsWith("acid://search") || trimmed.startsWith("about:search")) {
+        if (lower.startsWith("acid://search") || lower.startsWith("about:search")) {
             String query = "";
             try {
                 int qIdx = trimmed.indexOf("?q=");
@@ -1854,11 +1915,16 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             return getHomeUrl();
         }
 
-        if (trimmed.startsWith("http://") || trimmed.startsWith("https://") || trimmed.startsWith("file://") || trimmed.startsWith("javascript:") || trimmed.startsWith("data:") || trimmed.startsWith("about:")) {
+        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("file://")
+                || lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("about:")) {
+            int schemeEnd = trimmed.indexOf(':');
+            if (schemeEnd > 0) {
+                return trimmed.substring(0, schemeEnd).toLowerCase(java.util.Locale.ROOT)
+                    + trimmed.substring(schemeEnd);
+            }
             return trimmed;
         }
 
-        String lower = trimmed.toLowerCase();
         if (lower.equals("localhost") || lower.startsWith("localhost:") || lower.startsWith("localhost/")) {
             return shouldDefaultToHttp(trimmed) ? "http://" + trimmed : "https://" + trimmed;
         }
@@ -1904,11 +1970,12 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 }
             }
         } else {
-            int colonIdx = hostPort.lastIndexOf(':');
-            if (colonIdx >= 0) {
-                host = hostPort.substring(0, colonIdx);
+            int firstColon = hostPort.indexOf(':');
+            int lastColon = hostPort.lastIndexOf(':');
+            if (firstColon >= 0 && firstColon == lastColon) {
+                host = hostPort.substring(0, lastColon);
                 try {
-                    port = Integer.parseInt(hostPort.substring(colonIdx + 1));
+                    port = Integer.parseInt(hostPort.substring(lastColon + 1));
                 } catch (Exception ignored) {}
             }
         }
@@ -1955,6 +2022,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     }
 
     public static boolean isLocalHomeUrl(String url) {
+        return isLocalHomeUrl(url, null);
+    }
+
+    public static boolean isLocalHomeUrl(String url, File workspaceDir) {
         if (url == null) return false;
         String trimmed = url.trim();
         if (trimmed.isEmpty() || "acid://home".equalsIgnoreCase(trimmed) || "about:home".equalsIgnoreCase(trimmed)
@@ -1964,8 +2035,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         if (HOME_URL.equals(trimmed)) {
             return true;
         }
-        if (trimmed.startsWith("file://") && trimmed.contains("/homepage/index.html")) {
-            return true;
+        if (trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("file://")) {
+            return isTrustedLocalHomepageFileUrl(trimmed, workspaceDir);
         }
         if (trimmed.startsWith("workspace://homepage/index.html")) {
             return true;
@@ -1983,7 +2054,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     }
 
     static boolean isHomeUrl(String url, String effectiveHomeUrl) {
-        if (isLocalHomeUrl(url)) {
+        return isHomeUrl(url, effectiveHomeUrl, null);
+    }
+
+    static boolean isHomeUrl(String url, String effectiveHomeUrl, File workspaceDir) {
+        if (isLocalHomeUrl(url, workspaceDir)) {
             return true;
         }
         if (effectiveHomeUrl == null || url == null) {
@@ -2005,7 +2080,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     }
 
     public boolean isHomeUrl(String url) {
-        return isHomeUrl(url, getHomeUrl());
+        return isHomeUrl(url, getHomeUrl(), getWorkspaceDir());
     }
 
     public boolean isCustomViewShowing() {
@@ -2063,7 +2138,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         }
         try {
             String rawPath = clean.substring("file://".length());
-            rawPath = java.net.URLDecoder.decode(rawPath, "UTF-8");
+            rawPath = java.net.URLDecoder.decode(rawPath.replace("+", "%2B"), "UTF-8");
             File targetCanon = new File(rawPath).getCanonicalFile();
             File homeDirCanon = new File(workspaceDir, "homepage").getCanonicalFile();
             String homePrefix = homeDirCanon.getPath() + File.separator;

@@ -51,6 +51,9 @@ public class DownloadConfirmSheet extends AcidBottomSheetView {
         String mimeType,
         long contentLength
     ) {
+        if (!mHandled) {
+            saveToDownloadsIfPending();
+        }
         mPendingUrl = url != null ? url : "";
         mPendingFileName = fileName != null ? fileName : "download";
         if (mDownloads != null) {

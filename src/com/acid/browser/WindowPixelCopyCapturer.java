@@ -408,6 +408,7 @@ public final class WindowPixelCopyCapturer {
         Choreographer.FrameCallback frameCallback;
         Runnable postTraversalRunnable;
         Runnable watchdogRunnable;
+        Bitmap inFlightBitmap;
 
         PendingCapture(BitmapCaptureCallback callback) {
             this.callback = callback;
@@ -418,12 +419,15 @@ public final class WindowPixelCopyCapturer {
                 recycleQuietly(bmp);
                 return;
             }
+            Bitmap toRecycle = (inFlightBitmap != null && inFlightBitmap != bmp) ? inFlightBitmap : null;
+            inFlightBitmap = null;
             removePending(this);
             cancelFrameAndWatchdog();
             if (maskHandle != null) {
                 maskHandle.release();
                 maskHandle = null;
             }
+            recycleQuietly(toRecycle);
             callback.onCaptureComplete(bmp, bounds);
         }
 
@@ -520,13 +524,6 @@ public final class WindowPixelCopyCapturer {
         final PendingCapture pending = new PendingCapture(callback);
         addPending(pending);
 
-        boolean needsMask = (mMaskController != null && mMaskController.hasVisibleOverlays());
-        if (!needsMask) {
-            executePixelCopy(pending, window, decorView, wv, viewW, viewH, initialBounds);
-            return;
-        }
-
-        pending.maskHandle = mSuppressionGuard.acquire();
         pending.watchdogRunnable = new Runnable() {
             @Override
             public void run() {
@@ -535,6 +532,13 @@ public final class WindowPixelCopyCapturer {
         };
         mMainHandler.postDelayed(pending.watchdogRunnable, MASK_WATCHDOG_TIMEOUT_MS);
 
+        boolean needsMask = (mMaskController != null && mMaskController.hasVisibleOverlays());
+        if (!needsMask) {
+            executePixelCopy(pending, window, decorView, wv, viewW, viewH, initialBounds);
+            return;
+        }
+
+        pending.maskHandle = mSuppressionGuard.acquire();
         scheduleMaskedFrameCheck(pending, window, decorView, wv, viewW, viewH, 1);
     }
 
@@ -629,6 +633,7 @@ public final class WindowPixelCopyCapturer {
         }
 
         final Bitmap copyBmp = destBitmap;
+        pending.inFlightBitmap = copyBmp;
         Rect srcRect = new Rect(bounds.srcLeft, bounds.srcTop, bounds.srcRight, bounds.srcBottom);
         boolean dispatched = PixelCopyReflector.request(
             window,

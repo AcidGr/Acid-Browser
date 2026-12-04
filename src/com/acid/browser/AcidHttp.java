@@ -661,16 +661,7 @@ public final class AcidHttp {
                 AcidIo.closeQuietly(in);
             }
 
-            // Atomic POSIX rename replaces destination file safely without truncating original on error
-            if (!tmpFile.renameTo(targetFile)) {
-                if (targetFile.exists() && !targetFile.delete()) {
-                    // ignore
-                }
-                if (!tmpFile.renameTo(targetFile)) {
-                    AcidIo.copyFile(tmpFile, targetFile);
-                    try { tmpFile.delete(); } catch (Throwable ignored) {}
-                }
-            }
+            AcidIo.replaceFileSafely(tmpFile, targetFile);
             success = true;
         } finally {
             conn.disconnect();

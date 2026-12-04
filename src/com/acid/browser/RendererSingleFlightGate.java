@@ -153,9 +153,10 @@ public final class RendererSingleFlightGate {
         if (slot == null || slot.generation != probe.generation) {
             return;
         }
-        if (slot.activeProbe == probe) {
-            slot.activeProbe = null;
+        if (slot.activeProbe != probe || slot.congestedSinceMs == 0L) {
+            return;
         }
+        slot.activeProbe = null;
         if (alive) {
             slot.generation++;
             slot.inFlightCount = 0;

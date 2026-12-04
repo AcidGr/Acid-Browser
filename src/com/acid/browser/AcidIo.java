@@ -138,16 +138,93 @@ public final class AcidIo {
             }
         }
 
-        // Atomic POSIX rename replaces destination file safely without truncating original
-        if (!tmpFile.renameTo(file)) {
-            if (file.exists() && !file.delete()) {
-                // If destination cannot be deleted, attempt copy fallback
+        replaceFileSafely(tmpFile, file);
+    }
+
+    /**
+     * Atomically replaces {@code target} with {@code tmpFile}.
+     *
+     * <p>Tries direct {@link File#renameTo(File)} first. When rename fails (for example on
+     * filesystems that forbid overwriting an existing file or across mount boundaries), moves any
+     * existing {@code target} aside to a sibling backup before retrying rename or falling back to a
+     * copy, restoring the backup if replacement fails so existing data is never lost or truncated
+     * (e.g. on disk full). Always cleans up {@code tmpFile} on failure or copy fallback.
+     */
+    public static void replaceFileSafely(File tmpFile, File target) throws IOException {
+        if (tmpFile == null || target == null) {
+            throw new IOException("Source or target file is null");
+        }
+        if (tmpFile.equals(target)) {
+            return;
+        }
+        boolean targetExistedBefore = target.exists();
+        boolean replaced = false;
+        boolean movedByRename = false;
+        File backupFile = null;
+        try {
+            if (tmpFile.renameTo(target)) {
+                replaced = true;
+                movedByRename = true;
+                return;
             }
-            if (!tmpFile.renameTo(file)) {
-                copyFile(tmpFile, file);
+
+            File parent = target.getParentFile();
+            File backupDir = parent != null ? parent : new File(".");
+            if (target.exists()) {
+                File candidateBackup = new File(
+                    backupDir,
+                    target.getName() + ".bak_" + System.currentTimeMillis() + "_" + (int) (Math.random() * 10000)
+                );
+                if (target.renameTo(candidateBackup)) {
+                    backupFile = candidateBackup;
+                }
+            }
+
+            if (tmpFile.renameTo(target)) {
+                replaced = true;
+                movedByRename = true;
+                return;
+            }
+
+            if (target.exists() && backupFile == null) {
+                throw new IOException(
+                    "Failed to replace target file safely without risking data loss: " + target.getAbsolutePath()
+                );
+            }
+            copyFile(tmpFile, target);
+            replaced = true;
+        } catch (IOException e) {
+            if (backupFile != null) {
+                restoreBackupQuietly(backupFile, target);
+            } else if (!targetExistedBefore && target.exists()) {
+                try { target.delete(); } catch (Throwable ignored) {}
+            }
+            throw e;
+        } catch (RuntimeException e) {
+            if (backupFile != null) {
+                restoreBackupQuietly(backupFile, target);
+            } else if (!targetExistedBefore && target.exists()) {
+                try { target.delete(); } catch (Throwable ignored) {}
+            }
+            throw e;
+        } finally {
+            if (replaced && backupFile != null && backupFile.exists()) {
+                try { backupFile.delete(); } catch (Throwable ignored) {}
+            }
+            if (!movedByRename && tmpFile.exists()) {
                 try { tmpFile.delete(); } catch (Throwable ignored) {}
             }
         }
+    }
+
+    private static void restoreBackupQuietly(File backupFile, File target) {
+        if (backupFile == null || !backupFile.exists()) return;
+        try {
+            if (target.exists()) {
+                target.delete();
+            }
+            backupFile.renameTo(target);
+        } catch (Throwable ignored) {}
     }
 
     public static boolean writeBytesSafe(File file, byte[] bytes) {
