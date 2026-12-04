@@ -229,6 +229,15 @@ public class HistoryRepository {
         }
     }
 
+    public List<HistoryStoreBackend.TopSiteEntry> loadTopSites(int limit) {
+        if (limit <= 0) return Collections.emptyList();
+        int capped = Math.min(limit, 100);
+        synchronized (mDbLock) {
+            ensureMigratedLocked();
+            return mBackend.queryTopSites(capped);
+        }
+    }
+
     public int getHistoryCount(String searchQuery) {
         synchronized (mDbLock) {
             ensureMigratedLocked();

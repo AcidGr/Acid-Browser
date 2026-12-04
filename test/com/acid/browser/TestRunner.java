@@ -253,6 +253,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testPriority1PerfAndResponsivenessFixes(); }
         });
 
+        // 40. Privileged Trusted Homepage Bridge (window.acidHome)
+        run("40. Privileged Homepage Bridge: Trust Isolation, Theme, TopSites, Bookmarks CRUD, Search Engine, Storage & Fetch Guard", new TestCase() {
+            @Override public void execute() throws Exception { testHomepagePrivilegedBridge(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -7094,6 +7099,257 @@ public final class TestRunner {
             }
         } finally {
             SkillStorageVault.deleteRecursiveSafe(dir);
+        }
+    }
+
+    static void testHomepagePrivilegedBridge() throws Exception {
+        final File wsDir = File.createTempFile("acid_home_bridge_", "");
+        wsDir.delete();
+        wsDir.mkdirs();
+        try {
+            InMemoryPrefs prefs = new InMemoryPrefs();
+            final BrowserDataStore dataStore = new BrowserDataStore(prefs, new InMemoryPrefs(), null, null, null);
+            final boolean[] darkHolder = new boolean[]{true};
+            final int[] modeHolder = new int[]{AcidSettings.THEME_DARK};
+            final String[] langHolder = new String[]{"en"};
+            final boolean[] managedHolder = new boolean[]{false};
+            final String[] lastPanelHolder = new String[]{null};
+            final String[] lastSearchHolder = new String[]{null};
+
+            HomepageBridge.Host host = new HomepageBridge.Host() {
+                @Override public boolean isDarkMode() { return darkHolder[0]; }
+                @Override public int getThemeMode() { return modeHolder[0]; }
+                @Override public String getLanguageCode() { return langHolder[0]; }
+                @Override public BrowserDataStore getDataStore() { return dataStore; }
+                @Override public File getWorkspaceDir() { return wsDir; }
+                @Override public String getFaviconDataUriFast(String url) { return "data:image/png;base64,AA=="; }
+                @Override public JSONArray getOpenTabsJson() {
+                    JSONArray arr = new JSONArray();
+                    try {
+                        JSONObject t = new JSONObject();
+                        t.put("id", 1);
+                        t.put("title", "Acid");
+                        t.put("url", BrowserController.HOME_URL);
+                        t.put("active", true);
+                        t.put("isHome", true);
+                        arr.put(t);
+                    } catch (Exception ignored) {}
+                    return arr;
+                }
+                @Override public boolean isUrlTrustedHomepage(String url) {
+                    return BrowserController.isTrustedLocalHomepageFileUrl(url, wsDir);
+                }
+                @Override public void onThemeManagedChanged(HomepageBridge bridge, boolean managed) {
+                    managedHolder[0] = managed;
+                }
+                @Override public boolean openPanel(String panelName) {
+                    lastPanelHolder[0] = panelName;
+                    return true;
+                }
+                @Override public boolean openTab(String url, boolean background) {
+                    return true;
+                }
+                @Override public void navigateSearch(HomepageBridge bridge, String query) {
+                    lastSearchHolder[0] = query;
+                }
+            };
+
+            HomepageBridge bridge = new HomepageBridge(null, host);
+
+            // 1. Untrusted page must fail closed with FORBIDDEN
+            bridge.setTrustedHomepageActive(false);
+            String[] forbiddenCalls = new String[]{
+                bridge.getInfo(),
+                bridge.getTheme(),
+                bridge.getBookmarks(),
+                bridge.getRecentHistory(10),
+                bridge.getTopSites(10),
+                bridge.addBookmark("X", "https://example.com", ""),
+                bridge.storageSet("k", "{\"v\":1}"),
+                bridge.startFetch("req1", "https://example.com", "{}"),
+                bridge.openPanel("history")
+            };
+            for (int i = 0; i < forbiddenCalls.length; i++) {
+                JSONObject res = new JSONObject(forbiddenCalls[i]);
+                assertTrue(!res.optBoolean("ok", true), "Untrusted call #" + i + " rejected");
+                assertEquals("FORBIDDEN", res.optString("code", ""), "Untrusted call #" + i + " returns FORBIDDEN");
+            }
+
+            // 2. Trusted page info & theme
+            bridge.setTrustedHomepageActive(true);
+            JSONObject info = new JSONObject(bridge.getInfo());
+            assertTrue(info.optBoolean("ok", false), "getInfo succeeds when trusted");
+            assertEquals(HomepageBridge.API_VERSION, info.optString("version", ""), "API version matches");
+            assertTrue(info.optBoolean("dark", false), "getInfo reflects dark=true");
+            assertEquals("dark", info.optString("themeMode", ""), "getInfo reflects themeMode=dark");
+
+            darkHolder[0] = false;
+            modeHolder[0] = AcidSettings.THEME_SYSTEM;
+            JSONObject theme = new JSONObject(bridge.getTheme());
+            assertTrue(!theme.optBoolean("dark", true), "getTheme reflects light state");
+            assertEquals("system", theme.optString("mode", ""), "getTheme reflects system mode");
+
+            JSONObject managedRes = new JSONObject(bridge.setThemeManaged(true));
+            assertTrue(managedRes.optBoolean("ok", false), "setThemeManaged succeeds");
+            assertTrue(managedHolder[0], "onThemeManagedChanged callback invoked");
+
+            // 3. History & Top Sites ordering
+            dataStore.recordHistory("https://b.test/", "Site B", false);
+            Thread.sleep(2L);
+            dataStore.recordHistory("https://a.test/", "Site A", false);
+            Thread.sleep(2L);
+            dataStore.recordHistory("https://c.test/", "Site C", false);
+            Thread.sleep(2L);
+            dataStore.recordHistory("https://a.test/", "Site A", false);
+            Thread.sleep(2L);
+            dataStore.recordHistory("https://c.test/", "Site C", false);
+            Thread.sleep(2L);
+            dataStore.recordHistory("https://a.test/", "Site A", false);
+
+            List<HistoryStoreBackend.TopSiteEntry> top2 = dataStore.loadTopSites(2);
+            assertEquals(Integer.valueOf(2), Integer.valueOf(top2.size()), "loadTopSites(2) returns 2 entries");
+            assertEquals("https://a.test/", top2.get(0).url, "Most visited site A ranks first");
+            assertEquals(Integer.valueOf(3), Integer.valueOf(top2.get(0).visitCount), "Site A visitCount=3");
+            assertEquals("https://c.test/", top2.get(1).url, "Second visited site C ranks second");
+            assertEquals(Integer.valueOf(2), Integer.valueOf(top2.get(1).visitCount), "Site C visitCount=2");
+
+            JSONObject topJson = new JSONObject(bridge.getTopSites(2));
+            assertTrue(topJson.optBoolean("ok", false), "getTopSites returns ok");
+            assertEquals(Integer.valueOf(2), Integer.valueOf(topJson.getJSONArray("items").length()), "getTopSites honors limit");
+            assertEquals("https://a.test/", topJson.getJSONArray("items").getJSONObject(0).optString("url", ""),
+                "getTopSites JSON first item is A");
+
+            JSONObject histJson = new JSONObject(bridge.getRecentHistory(10));
+            assertTrue(histJson.optBoolean("ok", false), "getRecentHistory returns ok");
+            assertEquals("https://a.test/", histJson.getJSONArray("items").getJSONObject(0).optString("url", ""),
+                "Most recent visit in history is A");
+
+            // 4. Bookmarks CRUD + scheme guard
+            int initialBmCount = new JSONObject(bridge.getBookmarks()).getJSONArray("items").length();
+            assertTrue(!new JSONObject(bridge.addBookmark("XSS", "javascript:alert(1)", "")).optBoolean("ok", true),
+                "addBookmark blocks javascript: URL");
+            assertTrue(!new JSONObject(bridge.addBookmark("File", "file:///etc/hosts", "")).optBoolean("ok", true),
+                "addBookmark blocks file:// URL");
+            assertTrue(new JSONObject(bridge.addBookmark("Example", "https://example.com", "Dev")).optBoolean("ok", false),
+                "addBookmark accepts https:// URL");
+            JSONArray bmItems = new JSONObject(bridge.getBookmarks()).getJSONArray("items");
+            assertEquals(Integer.valueOf(initialBmCount + 1), Integer.valueOf(bmItems.length()), "Bookmark added");
+            assertEquals("https://example.com", bmItems.getJSONObject(0).optString("url", ""), "Added bookmark is at index 0");
+            assertEquals("Dev", bmItems.getJSONObject(0).optString("folder", ""), "Bookmark folder preserved");
+            JSONObject rmRes = new JSONObject(bridge.removeBookmark("https://example.com"));
+            assertTrue(rmRes.optBoolean("ok", false), "removeBookmark succeeds");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(rmRes.optInt("removed", 0)), "removeBookmark removed 1 item");
+            assertEquals(Integer.valueOf(initialBmCount),
+                Integer.valueOf(new JSONObject(bridge.getBookmarks()).getJSONArray("items").length()),
+                "Bookmark count restored after removal");
+
+            // 5. Search Engine get/set
+            assertTrue(new JSONObject(bridge.setSearchEngine("google")).optBoolean("ok", false),
+                "setSearchEngine('google') succeeds");
+            assertEquals("google", new JSONObject(bridge.getSearchEngine()).optString("code", ""),
+                "Active search engine updated to google");
+            assertTrue(new JSONObject(bridge.setSearchEngine("ddg")).optBoolean("ok", false),
+                "setSearchEngine('ddg') alias succeeds");
+            assertEquals("duckduckgo", new JSONObject(bridge.getSearchEngine()).optString("code", ""),
+                "Active search engine updated to duckduckgo");
+            assertTrue(!new JSONObject(bridge.setSearchEngine("nonexistent_engine")).optBoolean("ok", true),
+                "Unknown search engine rejected");
+
+            // 6. Persistent Storage + Quota Guard
+            assertTrue(new JSONObject(bridge.storageSet("todos", "{\"v\":[1,2,3]}")).optBoolean("ok", false),
+                "storageSet array succeeds");
+            JSONObject gotTodos = new JSONObject(bridge.storageGet("todos"));
+            assertTrue(gotTodos.optBoolean("found", false), "storageGet finds stored key");
+            assertEquals(Integer.valueOf(3), Integer.valueOf(gotTodos.getJSONArray("value").length()),
+                "storageGet returns stored array");
+            JSONArray keysArr = new JSONObject(bridge.storageKeys()).getJSONArray("keys");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(keysArr.length()), "storageKeys lists 1 key");
+
+            // Reload from disk with a fresh HomepageBridge instance & test multi-tab shared cache
+            HomepageBridge reloaded = new HomepageBridge(null, host);
+            reloaded.setTrustedHomepageActive(true);
+            JSONObject reloadedTodos = new JSONObject(reloaded.storageGet("todos"));
+            assertTrue(reloadedTodos.optBoolean("found", false), "Persisted homepage/storage.json survives reload");
+
+            // Multi-tab non-clobbering check: bridge writes "shared", reloaded reads it and writes "other"
+            assertTrue(new JSONObject(bridge.storageSet("shared", "{\"v\":\"fromA\"}")).optBoolean("ok", false),
+                "Tab A writes shared key");
+            assertEquals("fromA", new JSONObject(reloaded.storageGet("shared")).optString("value", ""),
+                "Tab B sees Tab A's newly written key without stale cache");
+            assertTrue(new JSONObject(reloaded.storageSet("other", "{\"v\":\"fromB\"}")).optBoolean("ok", false),
+                "Tab B writes other key");
+            assertEquals("fromA", new JSONObject(bridge.storageGet("shared")).optString("value", ""),
+                "Tab A key is not clobbered by Tab B write");
+            assertEquals("fromB", new JSONObject(bridge.storageGet("other")).optString("value", ""),
+                "Tab A sees Tab B's key");
+            bridge.storageRemove("shared");
+            bridge.storageRemove("other");
+
+            // Oversized > 2MB payload must fail with QUOTA_EXCEEDED without losing existing keys
+            char[] bigChars = new char[HomepageBridge.MAX_STORAGE_BYTES + 1024];
+            Arrays.fill(bigChars, 'x');
+            JSONObject quotaRes = new JSONObject(bridge.storageSet("huge", "{\"v\":\"" + new String(bigChars) + "\"}"));
+            assertTrue(!quotaRes.optBoolean("ok", true), "Oversized storageSet rejected");
+            assertEquals("QUOTA_EXCEEDED", quotaRes.optString("code", ""), "Oversized storageSet returns QUOTA_EXCEEDED");
+            assertTrue(new JSONObject(bridge.storageGet("todos")).optBoolean("found", false),
+                "Existing storage key preserved after quota rejection");
+
+            assertTrue(new JSONObject(bridge.storageRemove("todos")).optBoolean("ok", false),
+                "storageRemove succeeds");
+            assertTrue(!new JSONObject(bridge.storageGet("todos")).optBoolean("found", true),
+                "Removed key is no longer found");
+
+            // 7. Fetch SSRF / scheme guard + panel/search dispatch
+            assertTrue(!new JSONObject(bridge.startFetch("bad/id", "https://example.com", "{}")).optBoolean("ok", true),
+                "startFetch rejects invalid reqId");
+            assertTrue(!new JSONObject(bridge.startFetch("r1", "file:///etc/passwd", "{}")).optBoolean("ok", true),
+                "startFetch rejects file:// URL");
+            assertTrue(!new JSONObject(bridge.startFetch("r2", "http://127.0.0.1:3090/mcp", "{}")).optBoolean("ok", true),
+                "startFetch rejects loopback MCP port");
+            assertTrue(new JSONObject(bridge.openPanel("history")).optBoolean("ok", false),
+                "openPanel('history') succeeds");
+            assertEquals("history", lastPanelHolder[0], "Host openPanel received 'history'");
+            assertTrue(new JSONObject(bridge.search("acid test")).optBoolean("ok", false),
+                "search() dispatches");
+            assertEquals("acid test", lastSearchHolder[0], "Host navigateSearch received query");
+
+            // 8. Client JS shim contains expected APIs
+            String shimJs = HomepageBridge.buildClientShimJs(true, "dark", "en");
+            assertTrue(shimJs.contains("window.acidHome"), "Client shim defines window.acidHome");
+            assertTrue(shimJs.contains("onThemeChange"), "Client shim defines onThemeChange");
+            assertTrue(shimJs.contains("fetchJson"), "Client shim defines fetchJson");
+            assertTrue(shimJs.contains("data-acid-theme"), "Client shim sets data-acid-theme");
+            assertTrue(shimJs.contains("acid-theme-aware"), "Client shim checks acid-theme-aware");
+
+            // 9. syncDefaultHomepageFile preserves custom homepages (with quote-text or >512KB)
+            File homeFile = new File(new File(wsDir, "homepage"), "index.html");
+            String bundled = "<!DOCTYPE html>\n<!-- ACID_DEFAULT_HOMEPAGE -->\n<html>v2</html>";
+            assertTrue(BrowserDataStore.syncDefaultHomepageFile(homeFile, bundled),
+                "Missing homepage/index.html is initialized");
+            assertEquals(bundled, AcidIo.readFileUtf8(homeFile), "Initialized homepage matches bundled template");
+
+            String oldOfficial = "<!DOCTYPE html>\n<!-- ACID_DEFAULT_HOMEPAGE -->\n<html>v1</html>";
+            AcidIo.writeFileUtf8(homeFile, oldOfficial);
+            assertTrue(BrowserDataStore.syncDefaultHomepageFile(homeFile, bundled),
+                "Official homepage with marker upgrades on restart");
+            assertEquals(bundled, AcidIo.readFileUtf8(homeFile), "Upgraded official homepage matches v2");
+
+            String customWithQuote = "<!DOCTYPE html><html><div id=\"quote-text\">你可以让Agent帮你自定义主页</div></html>";
+            AcidIo.writeFileUtf8(homeFile, customWithQuote);
+            assertTrue(!BrowserDataStore.syncDefaultHomepageFile(homeFile, bundled),
+                "Custom homepage without marker is NOT overwritten even with default quote-text");
+            assertEquals(customWithQuote, AcidIo.readFileUtf8(homeFile), "Custom homepage content preserved");
+
+            char[] largeHtmlBody = new char[600 * 1024];
+            Arrays.fill(largeHtmlBody, 'a');
+            String largeCustom = "<!DOCTYPE html><html><body>" + new String(largeHtmlBody) + "</body></html>";
+            AcidIo.writeFileUtf8(homeFile, largeCustom);
+            assertTrue(!BrowserDataStore.syncDefaultHomepageFile(homeFile, bundled),
+                "Large (>512KB) custom homepage is NOT mistaken as empty and overwritten");
+            assertEquals(largeCustom.length(), AcidIo.readFileUtf8(homeFile).length(),
+                "Large custom homepage length preserved intact");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(wsDir);
         }
     }
 }

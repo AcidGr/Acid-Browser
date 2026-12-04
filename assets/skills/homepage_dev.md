@@ -51,9 +51,12 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+    <script src="https://acid-favicon.local/preload.js"></script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <meta name="color-scheme" content="light dark">
+    <!-- 声明由主页自行接管深色模式：禁用原生 #000000 强制覆盖和算法反色 -->
+    <meta name="acid-theme-aware" content="true">
 </head>
 </html>
 ```
@@ -81,42 +84,90 @@ function doSearch(keyword) {
 
 ---
 
-## 6. 书签集成
+## 6. 特权主页 API（`window.acidHome`）
 
-书签数据存放在工作区根目录的 `../bookmarks.json`。
+浏览器在可信本地主页（`<workspace>/homepage/**`）自动挂载高权限原生桥 `window.acidHome`（`v1.0`）。通过 `preload.js` 可在首屏第 0 毫秒同步使用，未引入 `preload.js` 时也会在加载阶段自动注入。
 
-浏览器在书签变化时调用 `window.__updateAcidBookmarks(bookmarksArray)` 推送最新数据。
+> 浏览器保留本地文件安全隔离（禁止跨 `file://` 目录随意 XHR），请统一使用 `window.acidHome` 读写书签、历史与发起免 CORS 请求，**不要**使用过时的 `XMLHttpRequest('GET', '../bookmarks.json')`。
 
-### 必须实现
+### 6.1 书签读取、实时同步与增删
 
 ```javascript
+function renderBookmarks(list) { /* 渲染书签网格 */ }
+
+// 1. 首次加载：优先使用 preload 注入数据，或直接调用 acidHome.getBookmarks()
+if (Array.isArray(window.__INITIAL_BOOKMARKS)) {
+    renderBookmarks(window.__INITIAL_BOOKMARKS);
+} else if (window.acidHome) {
+    renderBookmarks(window.acidHome.getBookmarks());
+}
+
+// 2. 浏览器书签变更时实时推送
 window.__updateAcidBookmarks = function (list) {
     renderBookmarks(list);
 };
 
-// 首次加载时读取本地数据
-function loadBookmarks() {
-    var xhr = new XMLHttpRequest();
-    xhr.open('GET', '../bookmarks.json', true);
-    xhr.onload = function () {
-        try {
-            renderBookmarks(JSON.parse(xhr.responseText));
-        } catch (e) {}
-    };
-    xhr.send();
-}
-
-loadBookmarks();
-window.addEventListener('focus', loadBookmarks);
+// 3. 在主页中直接增删书签（仅限 http/https）
+// acidHome.addBookmark('GitHub', 'https://github.com', '开发/开源');
+// acidHome.removeBookmark('https://github.com');
 ```
 
-`bookmarks.json` 结构（`folder` 与 `time` 为可选字段）：
-
+每个书签对象结构（`folder`、`time`、`cachedIcon` 为可选字段）：
 ```json
-[
-  { "title": "知乎", "url": "https://www.zhihu.com" },
-  { "title": "GitHub", "url": "https://github.com", "folder": "开发/开源", "time": 1732523600000 }
-]
+{
+  "title": "GitHub",
+  "url": "https://github.com",
+  "folder": "开发/开源",
+  "time": 1732523600000,
+  "cachedIcon": "data:image/png;base64,..."
+}
+```
+
+### 6.2 最近访问历史、常用站点、标签页与下载
+
+```javascript
+if (window.acidHome) {
+    const recent = acidHome.getRecentHistory(12); // [{ title, url, time, cachedIcon? }]
+    const topSites = acidHome.getTopSites(8);     // [{ title, url, time, visits, cachedIcon? }]
+    const tabs = acidHome.getTabs();              // [{ id, title, url, active, isHome }]
+    const downloads = acidHome.getDownloads(10);  // [{ id, fileName, url, status, ... }]
+}
+```
+
+### 6.3 搜索引擎与原生面板联动
+
+```javascript
+if (window.acidHome) {
+    const se = acidHome.getSearchEngine();        // { index, code, name, customUrl, engines }
+    // acidHome.setSearchEngine('google');        // 支持 code ('google'|'baidu'|'bing'|'duckduckgo'|'custom') 或下标
+    // acidHome.search('关键词');                 // 立即触发原生搜索
+    // acidHome.openTab('https://github.com', false); // 前台/后台新建标签页
+    // acidHome.openPanel('history');             // 可选: bookmarks | history | downloads | settings | agent | tabs | userscripts | skills | adblock | mcp | about
+}
+```
+
+### 6.4 免 CORS 网络请求（替代跨域 fetch）
+
+浏览器通过原生 HTTP 代发公网 `http://` / `https://` 请求（限制单次响应 2 MB、超时上限 20 秒），彻底不受 WebView `file://` CORS 限制：
+
+```javascript
+// 直接获取文本响应：{ ok, okStatus, status, url, text, headers }
+const resp = await acidHome.fetch('https://wttr.in/?format=j1');
+
+// 或直接解析 JSON（非 2xx 自动 reject）：
+const weather = await acidHome.fetchJson('https://wttr.in/?format=j1');
+const quote = await acidHome.fetchJson('https://v1.hitokoto.cn/?c=d&max_length=30');
+```
+
+### 6.5 专属持久化存储（`homepage/storage.json`）
+
+不受 WebView `localStorage` 配额或清理缓存影响，保存在工作区 `homepage/storage.json`（上限 2 MB）：
+
+```javascript
+acidHome.storageSet('todos', [{ text: '写代码', done: false }]);
+const todos = acidHome.storageGet('todos', []);
+const keys = acidHome.storageKeys();
+acidHome.storageRemove('todos');
 ```
 
 ### 可滚动书签区
@@ -136,23 +187,13 @@ body { height: 100vh; margin: 0; display: flex; flex-direction: column; overflow
 
 ### 图标
 
-按域名缓存已验证可用的图标地址到 `localStorage` 的 `acid_favicon_verified_v1`，避免每次加载重复探测 404。
-
-```javascript
-function faviconFor(host) {
-    var cache = JSON.parse(localStorage.getItem('acid_favicon_verified_v1') || '{}');
-    if (cache[host]) return cache[host];
-    return 'https://' + host + '/favicon.ico';
-}
-```
-
-图标不可用时用首字母色块替代。
+优先使用 `item.cachedIcon`（来自 `getBookmarks` / `getRecentHistory` / `getTopSites`），缺失时再通过内置代理加载 `https://acid-favicon.local/icon?host=<域名>`，失败则降级为首字母色块。
 
 ---
 
-## 7. 深色模式
+## 7. 深色模式（支持跟随系统 / 浅色 / 深色三态）
 
-用 CSS 变量配合 `prefers-color-scheme`：
+必须在 `<head>` 中加入 `<meta name="acid-theme-aware" content="true">`，原生就会停止注入 `#000000` 强制样式和算法反色，并在 `<html>` 实时同步 `data-acid-theme="dark" | "light"`：
 
 ```css
 :root {
@@ -162,8 +203,15 @@ function faviconFor(host) {
     --muted: #64748B;
 }
 
+:root[data-acid-theme="dark"] {
+    --bg: #0A0E14;
+    --card: rgba(18, 24, 34, 0.85);
+    --text: #F1F5F9;
+    --muted: #94A3B8;
+}
+
 @media (prefers-color-scheme: dark) {
-    :root {
+    :root:not([data-acid-theme="light"]) {
         --bg: #0A0E14;
         --card: rgba(18, 24, 34, 0.85);
         --text: #F1F5F9;
@@ -172,11 +220,22 @@ function faviconFor(host) {
 }
 ```
 
+如需在 JS 中感知主题切换（例如更新 Canvas / 图表颜色）：
+
+```javascript
+if (window.acidHome) {
+    const cur = acidHome.getTheme(); // { dark: boolean, theme: 'dark'|'light', mode: 'system'|'light'|'dark' }
+    acidHome.onThemeChange(function (info) {
+        console.log('主题变化:', info.dark, info.mode);
+    });
+}
+```
+
 ---
 
-## 8. 可用接口
+## 8. 推荐免密钥公网接口（请通过 `acidHome.fetchJson(...)` 请求）
 
-主页从 `file:///` 源发起跨域 `fetch` 不受限制，可直接使用以下免密钥接口。
+使用 `window.acidHome.fetchJson(url)` 即可在主页内无 CORS 限制地调用以下免密钥接口：
 
 ### 一言（随机句子）
 

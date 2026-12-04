@@ -1739,6 +1739,8 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                 mController.setDarkMode(mIsDarkMode);
             }
             applyTheme(mIsDarkMode);
+        } else if (mController != null) {
+            mController.pushThemeToActiveHomeTabs();
         }
     }
 
@@ -2366,6 +2368,62 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                 }
             }
         });
+    }
+
+    private static final java.util.Set<String> SUPPORTED_HOMEPAGE_PANELS = new java.util.HashSet<String>(
+        java.util.Arrays.asList(
+            "bookmarks", "history", "downloads", "settings", "agent",
+            "tabs", "userscripts", "skills", "adblock", "mcp", "about"
+        )
+    );
+
+    @Override
+    public boolean onHomepagePanelRequested(final String panel) {
+        if (panel == null || panel.trim().isEmpty()) return false;
+        final String key = panel.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!SUPPORTED_HOMEPAGE_PANELS.contains(key)) return false;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                if ("bookmarks".equals(key) || "history".equals(key)) {
+                    int tab = "history".equals(key)
+                        ? BookmarksHistorySheet.TAB_HISTORY
+                        : BookmarksHistorySheet.TAB_BOOKMARKS;
+                    BrowserController.TabSession cur = mController != null ? mController.getActiveTab() : null;
+                    if (mBookmarksHistorySheet != null) {
+                        mBookmarksHistorySheet.prepareTab(
+                            tab,
+                            cur != null ? cur.title : "",
+                            cur != null ? cur.url : ""
+                        );
+                        mOverlayStack.openRootModal(mBookmarksHistorySheet);
+                    }
+                } else if ("downloads".equals(key)) {
+                    if (mDownloadsSheet != null) mOverlayStack.openRootModal(mDownloadsSheet);
+                } else if ("settings".equals(key)) {
+                    if (mSettingsSheet != null) {
+                        mSettingsSheet.setMcpRunning(mHttpServer != null && mHttpServer.isRunning());
+                        mOverlayStack.openRootModal(mSettingsSheet);
+                    }
+                } else if ("agent".equals(key)) {
+                    if (mAgentFloatingView != null) mAgentFloatingView.show();
+                } else if ("tabs".equals(key)) {
+                    if (mTabsOverview != null) mTabsOverview.toggle();
+                } else if ("userscripts".equals(key)) {
+                    if (mUserscriptSheet != null) mOverlayStack.openRootModal(mUserscriptSheet);
+                } else if ("skills".equals(key)) {
+                    if (mSkillSheet != null) mOverlayStack.openRootModal(mSkillSheet);
+                } else if ("adblock".equals(key)) {
+                    if (mAdBlockSheet != null) mOverlayStack.openRootModal(mAdBlockSheet);
+                } else if ("mcp".equals(key)) {
+                    if (mMcpSheet != null) mOverlayStack.openRootModal(mMcpSheet);
+                } else if ("about".equals(key)) {
+                    if (mAboutSheet != null) mOverlayStack.openRootModal(mAboutSheet);
+                }
+            }
+        });
+        return true;
     }
 
     @Override

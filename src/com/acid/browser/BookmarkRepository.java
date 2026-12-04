@@ -430,6 +430,36 @@ public class BookmarkRepository {
     }
 
     /**
+     * Removes all bookmarks matching {@code url} (trimmed exact match) in one atomic transaction.
+     */
+    public int removeBookmarkByUrl(String url) {
+        if (TextUtils.isEmpty(url)) return 0;
+        String target = url.trim();
+        if (target.isEmpty()) return 0;
+        int removed = 0;
+        PendingFlush flush = null;
+        synchronized (this) {
+            List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            List<BrowserDataStore.EntryItem> remaining = new ArrayList<BrowserDataStore.EntryItem>(list.size());
+            for (int i = 0; i < list.size(); i++) {
+                BrowserDataStore.EntryItem item = list.get(i);
+                if (item == null) continue;
+                String itemUrl = item.url != null ? item.url.trim() : "";
+                if (target.equals(itemUrl)) {
+                    removed++;
+                } else {
+                    remaining.add(item);
+                }
+            }
+            if (removed > 0) {
+                flush = commitListLocked(remaining, true);
+            }
+        }
+        dispatchFlush(flush, true);
+        return removed;
+    }
+
+    /**
      * Moves multiple bookmarks identified by backing indices into {@code targetFolder}
      * (or uncategorized when empty) in a single atomic transaction.
      */

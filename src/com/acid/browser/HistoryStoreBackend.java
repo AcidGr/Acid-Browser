@@ -29,6 +29,23 @@ import java.util.Set;
  */
 interface HistoryStoreBackend {
 
+    /**
+     * Immutable summary of a frequently visited site ordered by visit frequency and recency.
+     */
+    final class TopSiteEntry {
+        public final String title;
+        public final String url;
+        public final long lastVisitTime;
+        public final int visitCount;
+
+        public TopSiteEntry(String title, String url, long lastVisitTime, int visitCount) {
+            this.title = title != null ? title : "";
+            this.url = url != null ? url : "";
+            this.lastVisitTime = lastVisitTime;
+            this.visitCount = visitCount;
+        }
+    }
+
     void upsert(String url, String title, long lastVisitTime);
 
     void upsertBatchIfAbsent(List<BrowserDataStore.EntryItem> entries);
@@ -36,6 +53,10 @@ interface HistoryStoreBackend {
     List<BrowserDataStore.EntryItem> queryPage(int limit, int offset, String searchQuery);
 
     List<BrowserDataStore.EntryItem> queryAll();
+
+    default List<TopSiteEntry> queryTopSites(int limit) {
+        return Collections.emptyList();
+    }
 
     int count(String searchQuery);
 
@@ -268,6 +289,29 @@ interface HistoryStoreBackend {
                 );
                 while (c.moveToNext()) {
                     result.add(new BrowserDataStore.EntryItem(c.getString(0), c.getString(1), c.getLong(2)));
+                }
+            } finally {
+                if (c != null) c.close();
+            }
+            return result;
+        }
+
+        @Override
+        public List<TopSiteEntry> queryTopSites(int limit) {
+            if (limit <= 0) return new ArrayList<TopSiteEntry>();
+            SQLiteDatabase db = getReadableDatabase();
+            List<TopSiteEntry> result = new ArrayList<TopSiteEntry>(Math.min(limit, 32));
+            Cursor c = null;
+            try {
+                c = db.rawQuery(
+                    "SELECT " + COL_TITLE + ", " + COL_URL + ", " + COL_LAST_VISIT_TIME + ", " + COL_VISIT_COUNT
+                        + " FROM " + TABLE_HISTORY
+                        + " ORDER BY " + COL_VISIT_COUNT + " DESC, " + COL_LAST_VISIT_TIME + " DESC, rowid DESC"
+                        + " LIMIT ?",
+                    new String[]{String.valueOf(limit)}
+                );
+                while (c.moveToNext()) {
+                    result.add(new TopSiteEntry(c.getString(0), c.getString(1), c.getLong(2), c.getInt(3)));
                 }
             } finally {
                 if (c != null) c.close();
@@ -509,6 +553,31 @@ interface HistoryStoreBackend {
             for (int i = 0; i < sorted.size(); i++) {
                 Row r = sorted.get(i);
                 out.add(new BrowserDataStore.EntryItem(r.title, r.url, r.lastVisitTime));
+            }
+            return out;
+        }
+
+        @Override
+        public List<TopSiteEntry> queryTopSites(int limit) {
+            if (limit <= 0) return new ArrayList<TopSiteEntry>();
+            List<Row> rows = new ArrayList<Row>(mRows.values());
+            Collections.sort(rows, new Comparator<Row>() {
+                @Override
+                public int compare(Row a, Row b) {
+                    if (a.visitCount != b.visitCount) {
+                        return a.visitCount > b.visitCount ? -1 : 1;
+                    }
+                    if (a.lastVisitTime != b.lastVisitTime) {
+                        return a.lastVisitTime > b.lastVisitTime ? -1 : 1;
+                    }
+                    return a.seq > b.seq ? -1 : (a.seq < b.seq ? 1 : 0);
+                }
+            });
+            int end = Math.min(rows.size(), limit);
+            List<TopSiteEntry> out = new ArrayList<TopSiteEntry>(end);
+            for (int i = 0; i < end; i++) {
+                Row r = rows.get(i);
+                out.add(new TopSiteEntry(r.title, r.url, r.lastVisitTime, r.visitCount));
             }
             return out;
         }

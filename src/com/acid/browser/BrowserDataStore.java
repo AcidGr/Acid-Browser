@@ -184,22 +184,46 @@ public class BrowserDataStore {
         return mWorkspaceDir;
     }
 
+    public static final String DEFAULT_HOMEPAGE_MARKER = "<!-- ACID_DEFAULT_HOMEPAGE -->";
+    private static final int MAX_OFFICIAL_HOMEPAGE_BYTES = 512 * 1024;
+
     public void syncDefaultHomepage() {
         if (mWorkspaceDir == null || mContext == null) return;
         File homepageDir = new File(mWorkspaceDir, "homepage");
         File targetIndex = new File(homepageDir, "index.html");
-        String existing = (targetIndex.exists() && targetIndex.length() > 0)
-            ? AcidIo.readFileUtf8OrEmpty(targetIndex, 256 * 1024)
-            : "";
-        boolean shouldSync = existing.isEmpty()
-            || existing.contains("<!-- ACID_DEFAULT_HOMEPAGE -->")
-            || existing.contains("id=\"quote-text\">你可以让Agent帮你自定义主页</div>");
-        if (shouldSync) {
-            String html = AcidIo.readAssetUtf8OrEmpty(mContext, "homepage/index.html");
-            if (!html.isEmpty() && !html.equals(existing)) {
-                AcidIo.writeFileUtf8Safe(targetIndex, html);
-            }
+        if (!needsDefaultHomepageSync(targetIndex)) return;
+        String bundledHtml = AcidIo.readAssetUtf8OrEmpty(mContext, "homepage/index.html");
+        syncDefaultHomepageFile(targetIndex, bundledHtml);
+    }
+
+    static boolean needsDefaultHomepageSync(File targetIndex) {
+        if (targetIndex == null) return false;
+        if (!targetIndex.exists() || targetIndex.length() == 0) {
+            return true;
         }
+        if (targetIndex.length() > MAX_OFFICIAL_HOMEPAGE_BYTES) {
+            return false;
+        }
+        String existing = AcidIo.readFileUtf8OrEmpty(targetIndex, MAX_OFFICIAL_HOMEPAGE_BYTES);
+        return !existing.isEmpty() && existing.contains(DEFAULT_HOMEPAGE_MARKER);
+    }
+
+    static boolean syncDefaultHomepageFile(File targetIndex, String bundledHtml) {
+        if (targetIndex == null || bundledHtml == null || bundledHtml.isEmpty()) return false;
+        if (!targetIndex.exists() || targetIndex.length() == 0) {
+            return AcidIo.writeFileUtf8Safe(targetIndex, bundledHtml);
+        }
+        if (targetIndex.length() > MAX_OFFICIAL_HOMEPAGE_BYTES) {
+            return false;
+        }
+        String existing = AcidIo.readFileUtf8OrEmpty(targetIndex, MAX_OFFICIAL_HOMEPAGE_BYTES);
+        if (existing.isEmpty()) {
+            return false;
+        }
+        if (existing.contains(DEFAULT_HOMEPAGE_MARKER) && !bundledHtml.equals(existing)) {
+            return AcidIo.writeFileUtf8Safe(targetIndex, bundledHtml);
+        }
+        return false;
     }
 
     public synchronized void startWatchingSettingsFile() {
@@ -955,6 +979,10 @@ public class BrowserDataStore {
         return mBookmarkRepo.removeBookmarksByIndices(indices);
     }
 
+    public int removeBookmarkByUrl(String url) {
+        return mBookmarkRepo.removeBookmarkByUrl(url);
+    }
+
     public int moveBookmarksToFolder(Set<Integer> indices, String targetFolder) {
         return mBookmarkRepo.moveBookmarksToFolder(indices, targetFolder);
     }
@@ -993,6 +1021,10 @@ public class BrowserDataStore {
 
     public List<EntryItem> loadHistoryPage(int limit, int offset, String searchQuery) {
         return mHistoryRepo.loadHistoryPage(limit, offset, searchQuery);
+    }
+
+    public List<HistoryStoreBackend.TopSiteEntry> loadTopSites(int limit) {
+        return mHistoryRepo.loadTopSites(limit);
     }
 
     public int getHistoryCount(String searchQuery) {

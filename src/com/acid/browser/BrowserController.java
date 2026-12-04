@@ -83,6 +83,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         void onHideCustomView();
         /** 网页(input type=file)请求选文件：宿主 Activity 负责 startActivityForResult。 */
         void onFileChooserRequested(Intent intent, int requestCode);
+        /** 可信主页请求打开浏览器原生面板。 */
+        boolean onHomepagePanelRequested(String panel);
     }
 
     public static class TabSession {
@@ -97,6 +99,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         public volatile boolean isDesktopMode = false;
         public volatile boolean desktopViewportAppliedForNav = false;
         public volatile boolean pendingLazyLoad = false;
+        public volatile boolean homepageThemeManaged = false;
+        public HomepageBridge homepageBridge = null;
         public Bitmap snapshot = null;
 
         public TabSession(int id, WebView webView) {
@@ -175,6 +179,95 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     private View mCustomView = null;
     private WebChromeClient.CustomViewCallback mCustomViewCallback = null;
     private WindowPixelCopyCapturer mWindowPixelCopyCapturer = null;
+
+    private final HomepageBridge.Host mHomepageHost = new HomepageBridge.Host() {
+        @Override
+        public boolean isDarkMode() {
+            return mDarkMode;
+        }
+
+        @Override
+        public int getThemeMode() {
+            return mDataStore != null ? mDataStore.getThemeMode() : AcidSettings.THEME_SYSTEM;
+        }
+
+        @Override
+        public String getLanguageCode() {
+            return AcidLocale.isEn() ? "en" : "zh";
+        }
+
+        @Override
+        public BrowserDataStore getDataStore() {
+            return mDataStore;
+        }
+
+        @Override
+        public File getWorkspaceDir() {
+            return BrowserController.this.getWorkspaceDir();
+        }
+
+        @Override
+        public String getFaviconDataUriFast(String url) {
+            return mContext != null ? FaviconManager.getInstance(mContext).getFaviconDataUriFast(url) : null;
+        }
+
+        @Override
+        public org.json.JSONArray getOpenTabsJson() {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            TabSession active = mActiveTab;
+            File wsDir = getWorkspaceDir();
+            for (TabSession t : mTabs) {
+                if (t == null) continue;
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject();
+                    o.put("id", t.id);
+                    o.put("title", t.title != null ? t.title : "");
+                    o.put("url", t.url != null ? t.url : "");
+                    o.put("active", active != null && active.id == t.id);
+                    o.put("isHome", isTrustedLocalHomepageFileUrl(t.url, wsDir));
+                    arr.put(o);
+                } catch (Exception ignored) {}
+            }
+            return arr;
+        }
+
+        @Override
+        public boolean isUrlTrustedHomepage(String url) {
+            return isTrustedLocalHomepageFileUrl(url, getWorkspaceDir());
+        }
+
+        @Override
+        public void onThemeManagedChanged(HomepageBridge bridge, boolean managed) {
+            TabSession tab = findTabByHomepageBridge(bridge);
+            if (tab == null) return;
+            tab.homepageThemeManaged = managed;
+            applyDarkModeToTab(tab);
+            if (!tab.pendingLazyLoad && tab.webView != null) {
+                injectDarkModeCss(tab.webView);
+            }
+        }
+
+        @Override
+        public boolean openPanel(String panelName) {
+            return mListener != null && mListener.onHomepagePanelRequested(panelName);
+        }
+
+        @Override
+        public boolean openTab(String url, boolean background) {
+            if (url == null || url.trim().isEmpty()) return false;
+            return createNewTab(url.trim(), !background) != null;
+        }
+
+        @Override
+        public void navigateSearch(HomepageBridge bridge, String query) {
+            if (query == null || query.trim().isEmpty()) return;
+            TabSession tab = findTabByHomepageBridge(bridge);
+            if (tab == null) tab = mActiveTab;
+            if (tab != null) {
+                loadUrlWithTab(tab, "acid://search?q=" + Uri.encode(query.trim()));
+            }
+        }
+    };
 
     /** 文件选择器请求码：宿主 Activity 用它把结果路由回 onFileChooserResult。 */
     public static final int REQUEST_CODE_FILE_CHOOSER = 0x4643;
@@ -666,6 +759,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             mActiveTab = null;
         }
 
+        if (toRemove.homepageBridge != null) {
+            toRemove.homepageBridge.bumpNavGeneration();
+            toRemove.homepageBridge.setTrustedHomepageActive(false);
+        }
         if (toRemove.snapshot != null && !toRemove.snapshot.isRecycled()) {
             try { toRemove.snapshot.recycle(); } catch (Throwable ignored) {}
             toRemove.snapshot = null;
@@ -1060,6 +1157,12 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         if (mUserscriptManager != null) {
             mUserscriptManager.attachToWebView(wv);
         }
+        // Attach Privileged Homepage Bridge (only active when URL is a trusted local homepage)
+        HomepageBridge homeBridge = new HomepageBridge(mMainHandler, mHomepageHost);
+        homeBridge.attachWebView(wv);
+        homeBridge.setTrustedHomepageActive(isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir()));
+        tab.homepageBridge = homeBridge;
+        wv.addJavascriptInterface(homeBridge, HomepageBridge.JS_INTERFACE_NAME);
 
         // Track touch coordinates for floating element context menu (PopupWindow)
         final float[] lastTouch = new float[2];
@@ -1192,6 +1295,19 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 tab.isLoading = true;
+                tab.homepageThemeManaged = false;
+                boolean isTrustedHome = isTrustedLocalHomepageFileUrl(url, getWorkspaceDir());
+                if (tab.homepageBridge != null) {
+                    tab.homepageBridge.bumpNavGeneration();
+                    tab.homepageBridge.setTrustedHomepageActive(isTrustedHome);
+                }
+                applyDarkModeToTab(tab);
+                if (isTrustedHome && view != null) {
+                    view.evaluateJavascript(
+                        HomepageBridge.buildClientShimJs(mDarkMode, getThemeModeCode(), AcidLocale.isEn() ? "en" : "zh"),
+                        null
+                    );
+                }
                 mAutomationDriver.onTabNavigated(tab.id);
                 String prevUrl = tab.url;
                 tab.url = url;
@@ -1242,7 +1358,18 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 }
 
                 if (isTrustedLocalHomepageFileUrl(url, getWorkspaceDir())) {
+                    if (tab.homepageBridge != null) {
+                        tab.homepageBridge.setTrustedHomepageActive(true);
+                    }
+                    if (view != null) {
+                        view.evaluateJavascript(
+                            HomepageBridge.buildClientShimJs(mDarkMode, getThemeModeCode(), AcidLocale.isEn() ? "en" : "zh"),
+                            null
+                        );
+                    }
                     pushBookmarksToActiveHomeTabs();
+                } else if (tab.homepageBridge != null) {
+                    tab.homepageBridge.setTrustedHomepageActive(false);
                 }
 
                 commitHistoryVisit(tab);
@@ -1261,6 +1388,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     : url;
                 if (mainUrl != null && !mainUrl.isEmpty() && !mainUrl.equals(tab.url)) {
                     tab.url = mainUrl;
+                    if (tab.homepageBridge != null) {
+                        tab.homepageBridge.setTrustedHomepageActive(
+                            isTrustedLocalHomepageFileUrl(mainUrl, getWorkspaceDir())
+                        );
+                    }
                     commitHistoryVisit(tab);
                     schedulePersistTabSession();
                     if (mActiveTab != null && mActiveTab.id == tab.id && mListener != null) {
@@ -1785,14 +1917,40 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         JsDialogHelper.showPrompt(mContext, mDarkMode, url, message, defaultValue, result);
     }
 
+    private TabSession findTabByHomepageBridge(HomepageBridge bridge) {
+        if (bridge == null) return null;
+        for (TabSession t : mTabs) {
+            if (t != null && t.homepageBridge == bridge) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    private String getThemeModeCode() {
+        int mode = mDataStore != null ? mDataStore.getThemeMode() : AcidSettings.THEME_SYSTEM;
+        return HomepageBridge.themeModeCode(mode);
+    }
+
+    private void applyDarkModeToTab(TabSession tab) {
+        if (tab == null || tab.webView == null) return;
+        boolean skipForcedDark = tab.homepageThemeManaged
+            && isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir());
+        applyDarkModeToSettings(tab.webView, skipForcedDark ? false : mDarkMode, mDarkMode);
+    }
+
     private void applyDarkModeToSettings(WebView wv, boolean dark) {
-        wv.setBackgroundColor(AcidTheme.bg(dark));
+        applyDarkModeToSettings(wv, dark, dark);
+    }
+
+    private void applyDarkModeToSettings(WebView wv, boolean webViewDark, boolean bgDark) {
+        wv.setBackgroundColor(AcidTheme.bg(bgDark));
         WebSettings s = wv.getSettings();
         if (Build.VERSION.SDK_INT >= 33) {
             // Android 13+ replaces setForceDark with setAlgorithmicDarkeningAllowed (reflected for SDK 23 compile).
             try {
                 java.lang.reflect.Method setAlgoDark = s.getClass().getMethod("setAlgorithmicDarkeningAllowed", boolean.class);
-                setAlgoDark.invoke(s, Boolean.valueOf(dark));
+                setAlgoDark.invoke(s, Boolean.valueOf(webViewDark));
             } catch (Exception e) {
                 Log.w(TAG, "WebSettings.setAlgorithmicDarkeningAllowed unavailable; relying on injected dark CSS", e);
             }
@@ -1801,7 +1959,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             try {
                 java.lang.reflect.Method setForceDark = s.getClass().getMethod("setForceDark", int.class);
                 // 2 = WebSettings.FORCE_DARK_ON, 0 = WebSettings.FORCE_DARK_OFF
-                setForceDark.invoke(s, dark ? 2 : 0);
+                setForceDark.invoke(s, webViewDark ? 2 : 0);
             } catch (Exception e) {
                 // Expected on ROMs that strip the hidden API; fall back to injected CSS.
                 Log.w(TAG, "WebSettings.setForceDark unavailable; relying on injected dark CSS", e);
@@ -1820,8 +1978,24 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     private void injectDarkModeCss(WebView wv) {
         if (wv == null) return;
         boolean dark = mDarkMode;
+        String modeCode = getThemeModeCode();
         String js = "(function(){" +
             "var dark=" + (dark ? "true" : "false") + ";" +
+            "var mode=" + org.json.JSONObject.quote(modeCode) + ";" +
+            "window.__ACID_THEME=dark?'dark':'light';" +
+            "window.__ACID_THEME_MODE=mode;" +
+            "if(document.documentElement){" +
+            "  document.documentElement.setAttribute('data-acid-theme',dark?'dark':'light');" +
+            "}" +
+            "try{if(window.__updateAcidTheme){window.__updateAcidTheme(dark,mode);}}catch(e){}" +
+            "var managed=!!(document.querySelector('meta[name=\"acid-theme-aware\"][content=\"true\"]')" +
+            "  ||(document.documentElement&&document.documentElement.getAttribute('data-acid-theme-managed')==='true'));" +
+            "if(managed){" +
+            "  if(document.documentElement){document.documentElement.style.colorScheme=dark?'dark':'light';}" +
+            "  var oldEl=document.getElementById('__acid_dark_mode');" +
+            "  if(oldEl)oldEl.remove();" +
+            "  return;" +
+            "}" +
             "if(document.documentElement){" +
             "  document.documentElement.style.colorScheme=dark?'dark':'';" +
             "}" +
@@ -2166,7 +2340,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         String path = reqUri.getPath();
         if (path != null && path.endsWith("/preload.js")) {
             String lang = AcidLocale.isEn() ? "en" : "zh";
-            String js = "window.__ACID_LANG=\"" + lang + "\";window.__INITIAL_BOOKMARKS=" + buildBookmarksJsonWithCachedIcons().toString() + ";";
+            String js = HomepageBridge.buildClientShimJs(mDarkMode, getThemeModeCode(), lang)
+                + "\nwindow.__ACID_LANG=\"" + lang + "\";window.__INITIAL_BOOKMARKS=" + buildBookmarksJsonWithCachedIcons().toString() + ";";
             byte[] jsBytes = js.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             WebResourceResponse resp = new WebResourceResponse(
                 "application/javascript", "UTF-8", new java.io.ByteArrayInputStream(jsBytes)
@@ -2365,6 +2540,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             tab.lastHistoryTitle = "";
         }
         tab.url = url;
+        tab.homepageThemeManaged = false;
+        if (tab.homepageBridge != null) {
+            tab.homepageBridge.bumpNavGeneration();
+            tab.homepageBridge.setTrustedHomepageActive(isTrustedLocalHomepageFileUrl(url, getWorkspaceDir()));
+        }
         tab.webView.loadUrl(url);
         schedulePersistTabSession();
     }
@@ -2488,11 +2668,31 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     public void setDarkMode(boolean dark) {
         mDarkMode = dark;
         for (TabSession t : mTabs) {
-            applyDarkModeToSettings(t.webView, dark);
+            applyDarkModeToTab(t);
             if (!t.pendingLazyLoad) {
                 injectDarkModeCss(t.webView);
             }
         }
+    }
+
+    public void pushThemeToActiveHomeTabs() {
+        final boolean dark = mDarkMode;
+        final String modeCode = getThemeModeCode();
+        final String js = "try{window.__ACID_THEME='" + (dark ? "dark" : "light") + "';"
+            + "window.__ACID_THEME_MODE='" + modeCode + "';"
+            + "if(document.documentElement)document.documentElement.setAttribute('data-acid-theme','" + (dark ? "dark" : "light") + "');"
+            + "if(window.__updateAcidTheme){window.__updateAcidTheme(" + dark + ",'" + modeCode + "');}}catch(e){}";
+        mMainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                for (TabSession t : mTabs) {
+                    if (t != null && t.webView != null && !t.pendingLazyLoad
+                            && isTrustedLocalHomepageFileUrl(t.url, getWorkspaceDir())) {
+                        t.webView.evaluateJavascript(js, null);
+                    }
+                }
+            }
+        });
     }
 
     @Override
@@ -2755,6 +2955,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         mTabs.clear();
         mActiveTab = null;
         for (TabSession t : tabsCopy) {
+            if (t != null && t.homepageBridge != null) {
+                t.homepageBridge.bumpNavGeneration();
+                t.homepageBridge.setTrustedHomepageActive(false);
+            }
             if (t != null && t.webView != null) {
                 try {
                     if (mWebViewContainer != null) {
