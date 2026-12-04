@@ -29,10 +29,6 @@ public class SkillStorageVault {
         }
     }
 
-    public File getVaultRoot() {
-        return mVaultRoot;
-    }
-
     /**
      * Resolves an authorized subdirectory for a specific skill slug.
      * Enforces that the returned directory is strictly an immediate child of the vault root.

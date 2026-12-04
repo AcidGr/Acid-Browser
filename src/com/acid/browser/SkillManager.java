@@ -168,10 +168,6 @@ public class SkillManager {
         syncDefaultSkills();
     }
 
-    public SkillStorageVault getVault() {
-        return mVault;
-    }
-
     public File getSkillsDir() {
         return mSkillsDir;
     }

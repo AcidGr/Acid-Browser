@@ -281,10 +281,6 @@ public class BrowserDataStore {
         return mSettingsJsonFile;
     }
 
-    public File getBookmarksJsonFile() {
-        return mBookmarksJsonFile;
-    }
-
     public File getHistoryJsonFile() {
         return mHistoryJsonFile;
     }
@@ -457,22 +453,6 @@ public class BrowserDataStore {
         };
         StateSource.BoolState race = mBoolStateCache.putIfAbsent(key, created);
         return race != null ? race : created;
-    }
-
-    public static String searchEngineToString(int idx) {
-        return AcidSettings.SEARCH_ENGINE.indexToCode(idx);
-    }
-
-    public static int searchEngineFromString(String str) {
-        return AcidSettings.SEARCH_ENGINE.codeToIndex(str);
-    }
-
-    public static String homeTypeToString(int type) {
-        return AcidSettings.HOME_TYPE.indexToCode(type);
-    }
-
-    public static int homeTypeFromString(String str) {
-        return AcidSettings.HOME_TYPE.codeToIndex(str);
     }
 
     @SuppressWarnings("unchecked")
@@ -792,7 +772,6 @@ public class BrowserDataStore {
     }
 
     public boolean isClearOnExit() { return get(AcidSettings.CLEAR_ON_EXIT).booleanValue(); }
-    public void setClearOnExit(boolean val) { set(AcidSettings.CLEAR_ON_EXIT, Boolean.valueOf(val)); }
 
     public boolean isRestoreTabsOnStartup() { return get(AcidSettings.RESTORE_TABS_ON_STARTUP).booleanValue(); }
     public void setRestoreTabsOnStartup(boolean val) { set(AcidSettings.RESTORE_TABS_ON_STARTUP, Boolean.valueOf(val)); }
@@ -828,10 +807,6 @@ public class BrowserDataStore {
             + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 8);
         set(AcidSettings.MCP_AUTH_TOKEN, token);
         return token;
-    }
-
-    public void setMcpToken(String token) {
-        set(AcidSettings.MCP_AUTH_TOKEN, token != null ? token.trim() : "");
     }
 
     // =========================================================================
@@ -1122,10 +1097,6 @@ public class BrowserDataStore {
     // =========================================================================
     // Tab Session Repository Facade (Isolated from settings.json & Backups)
     // =========================================================================
-
-    public TabSessionRepository getTabSessionRepository() {
-        return mTabSessionRepo;
-    }
 
     public void saveTabSession(List<TabSessionRepository.SavedTabEntry> entries, int activeIndex) {
         mTabSessionRepo.saveTabSession(
