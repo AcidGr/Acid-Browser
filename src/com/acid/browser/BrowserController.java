@@ -100,6 +100,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         public volatile boolean desktopViewportAppliedForNav = false;
         public volatile boolean pendingLazyLoad = false;
         public volatile boolean homepageThemeManaged = false;
+        public volatile boolean trustedHomepageCommitted = false;
         public HomepageBridge homepageBridge = null;
         public Bitmap snapshot = null;
 
@@ -260,11 +261,13 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
         @Override
         public void navigateSearch(HomepageBridge bridge, String query) {
-            if (query == null || query.trim().isEmpty()) return;
+            if (query == null) return;
+            String trimmed = query.trim();
+            if (trimmed.isEmpty()) return;
             TabSession tab = findTabByHomepageBridge(bridge);
             if (tab == null) tab = mActiveTab;
             if (tab != null) {
-                loadUrlWithTab(tab, "acid://search?q=" + Uri.encode(query.trim()));
+                loadUrlWithTab(tab, resolveSearchUrl(trimmed));
             }
         }
     };
@@ -471,9 +474,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         boolean loadInitialPage,
         boolean initialDesktopMode
     ) {
-        final TabSession tab = allocateTab(!loadInitialPage ? "about:blank" : null, null, initialDesktopMode, false);
+        final TabSession tab = allocateTab(!loadInitialPage ? "about:blank" : "", null, initialDesktopMode, false);
         final int tabId = tab.id;
-        final WebView wv = tab.webView;
 
         if (switchToIt || mActiveTab == null) {
             switchToTab(tabId);
@@ -482,13 +484,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         }
 
         if (loadInitialPage) {
-            String targetUrl = (initialUrl != null && !initialUrl.isEmpty()) ? initialUrl : getHomeUrl();
-            tab.url = targetUrl;
-            if (initialUrl != null && !initialUrl.isEmpty()) {
-                loadUrlWithTab(tab, targetUrl);
-            } else {
-                wv.loadUrl(targetUrl);
-            }
+            String targetUrl = (initialUrl != null && !initialUrl.trim().isEmpty())
+                ? normalizeUrl(initialUrl)
+                : getHomeUrl();
+            loadUrlWithTab(tab, targetUrl);
         }
 
         if (mListener != null) {
@@ -725,6 +724,33 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         return switchToTab(targetTabId);
     }
 
+    private void destroyTab(TabSession tab) {
+        if (tab == null) return;
+        mTabs.remove(tab);
+        mTabHistory.remove(Integer.valueOf(tab.id));
+        tab.trustedHomepageCommitted = false;
+        if (tab.homepageBridge != null) {
+            tab.homepageBridge.bumpNavGeneration();
+            tab.homepageBridge.setTrustedHomepageActive(false);
+        }
+        if (tab.snapshot != null) {
+            if (!tab.snapshot.isRecycled()) {
+                try { tab.snapshot.recycle(); } catch (Throwable ignored) {}
+            }
+            tab.snapshot = null;
+        }
+        if (tab.webView != null) {
+            try {
+                if (mWebViewContainer != null) {
+                    mWebViewContainer.removeView(tab.webView);
+                }
+                tab.webView.stopLoading();
+                tab.webView.removeAllViews();
+                tab.webView.destroy();
+            } catch (Exception ignored) {}
+        }
+    }
+
     public boolean closeTab(int tabId) {
         TabSession toRemove = null;
         int removeIndex = -1;
@@ -759,19 +785,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             mActiveTab = null;
         }
 
-        if (toRemove.homepageBridge != null) {
-            toRemove.homepageBridge.bumpNavGeneration();
-            toRemove.homepageBridge.setTrustedHomepageActive(false);
-        }
-        if (toRemove.snapshot != null && !toRemove.snapshot.isRecycled()) {
-            try { toRemove.snapshot.recycle(); } catch (Throwable ignored) {}
-            toRemove.snapshot = null;
-        }
-        mWebViewContainer.removeView(toRemove.webView);
-        toRemove.webView.stopLoading();
-        toRemove.webView.destroy();
-        mTabs.remove(removeIndex);
-        mTabHistory.remove(Integer.valueOf(tabId));
+        destroyTab(toRemove);
 
         if (mTabs.isEmpty()) {
             // Fallback: the browser must always own one tab. Closing the last tab destroys it completely
@@ -833,18 +847,16 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 }
                 mUploadManager.cancelForTab(t.id, "tab-closed");
                 mAutomationDriver.onTabClosed(t.id);
-                if (t.snapshot != null && !t.snapshot.isRecycled()) {
-                    try { t.snapshot.recycle(); } catch (Throwable ignored) {}
-                    t.snapshot = null;
-                }
-                mWebViewContainer.removeView(t.webView);
-                t.webView.stopLoading();
-                t.webView.destroy();
-                mTabs.remove(i);
-                mTabHistory.remove(Integer.valueOf(t.id));
+                destroyTab(t);
             }
         }
-        switchToTab(keepTabId);
+        if (mTabs.isEmpty()) {
+            createNewTab(getHomeUrl(), true);
+            return;
+        }
+        if (!switchToTab(keepTabId) && mActiveTab == null && !mTabs.isEmpty()) {
+            switchToTab(mTabs.get(0).id);
+        }
         if (mListener != null) {
             mListener.onTabsChanged(mTabs.size(), mActiveTab != null ? mActiveTab.id : -1);
         }
@@ -953,11 +965,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
     public int getAgentBoundTabId() {
         return mAgentBoundTabId;
-    }
-
-    /** True when the agent's tab was closed out from under it and no new target was chosen yet. */
-    public boolean isAgentTargetLost() {
-        return mAgentTargetLost;
     }
 
     public TabSession getTabById(int tabId) {
@@ -1092,6 +1099,16 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             && (mode == AgentOverlayView.MODE_AGENT || mode == AgentOverlayView.MODE_TAKEOVER_REQUESTED);
     }
 
+    private boolean isSourceTabActivelyDrivenByAgent(int tabId) {
+        if (getControlMode() != AgentOverlayView.MODE_AGENT) {
+            return false;
+        }
+        if (mAgentBoundTabId > 0) {
+            return isTabDrivenByAgent(tabId);
+        }
+        return mActiveTab != null && mActiveTab.id == tabId;
+    }
+
     public boolean isAgentDrivingCurrentTab() {
         if (mOverviewShowing) return false;
         // A lost target means the agent has nothing to drive: report false so the overlay stops
@@ -1157,10 +1174,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         if (mUserscriptManager != null) {
             mUserscriptManager.attachToWebView(wv);
         }
-        // Attach Privileged Homepage Bridge (only active when URL is a trusted local homepage)
+        // Attach Privileged Homepage Bridge (only activated once navigation commits to a trusted homepage)
         HomepageBridge homeBridge = new HomepageBridge(mMainHandler, mHomepageHost);
         homeBridge.attachWebView(wv);
-        homeBridge.setTrustedHomepageActive(isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir()));
+        tab.trustedHomepageCommitted = false;
+        homeBridge.setTrustedHomepageActive(false);
         tab.homepageBridge = homeBridge;
         wv.addJavascriptInterface(homeBridge, HomepageBridge.JS_INTERFACE_NAME);
 
@@ -1247,7 +1265,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                                 }
                             }
                         }
-                        if (!refererTrusted && !isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir())) {
+                        if (!refererTrusted && !(tab.trustedHomepageCommitted
+                                && isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir()))) {
                             return FaviconManager.buildEmpty404Response();
                         }
                         return interceptFaviconRequest(u);
@@ -1273,9 +1292,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                         }
                         return true;
                     }
-                    if ((u.startsWith("http://") || u.startsWith("https://"))
-                            && (isTrustedLocalHomepageFileUrl(view != null ? view.getUrl() : null, getWorkspaceDir())
-                                || isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir()))) {
+                    String viewUrl = (view != null) ? view.getUrl() : null;
+                    boolean fromTrustedHome = (viewUrl != null && !viewUrl.isEmpty())
+                        ? isTrustedLocalHomepageFileUrl(viewUrl, getWorkspaceDir())
+                        : (tab.trustedHomepageCommitted && isTrustedLocalHomepageFileUrl(tab.url, getWorkspaceDir()));
+                    if ((u.startsWith("http://") || u.startsWith("https://")) && fromTrustedHome) {
                         final String targetUrl = u;
                         mMainHandler.post(new Runnable() {
                             @Override
@@ -1297,6 +1318,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 tab.isLoading = true;
                 tab.homepageThemeManaged = false;
                 boolean isTrustedHome = isTrustedLocalHomepageFileUrl(url, getWorkspaceDir());
+                tab.trustedHomepageCommitted = isTrustedHome;
                 if (tab.homepageBridge != null) {
                     tab.homepageBridge.bumpNavGeneration();
                     tab.homepageBridge.setTrustedHomepageActive(isTrustedHome);
@@ -1357,10 +1379,12 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     injectDarkModeCss(view);
                 }
 
-                if (isTrustedLocalHomepageFileUrl(url, getWorkspaceDir())) {
-                    if (tab.homepageBridge != null) {
-                        tab.homepageBridge.setTrustedHomepageActive(true);
-                    }
+                boolean isTrustedHome = isTrustedLocalHomepageFileUrl(url, getWorkspaceDir());
+                tab.trustedHomepageCommitted = isTrustedHome;
+                if (tab.homepageBridge != null) {
+                    tab.homepageBridge.setTrustedHomepageActive(isTrustedHome);
+                }
+                if (isTrustedHome) {
                     if (view != null) {
                         view.evaluateJavascript(
                             HomepageBridge.buildClientShimJs(mDarkMode, getThemeModeCode(), AcidLocale.isEn() ? "en" : "zh"),
@@ -1368,8 +1392,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                         );
                     }
                     pushBookmarksToActiveHomeTabs();
-                } else if (tab.homepageBridge != null) {
-                    tab.homepageBridge.setTrustedHomepageActive(false);
                 }
 
                 commitHistoryVisit(tab);
@@ -1388,10 +1410,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     : url;
                 if (mainUrl != null && !mainUrl.isEmpty() && !mainUrl.equals(tab.url)) {
                     tab.url = mainUrl;
+                    boolean isTrustedMain = isTrustedLocalHomepageFileUrl(mainUrl, getWorkspaceDir());
+                    tab.trustedHomepageCommitted = isTrustedMain;
                     if (tab.homepageBridge != null) {
-                        tab.homepageBridge.setTrustedHomepageActive(
-                            isTrustedLocalHomepageFileUrl(mainUrl, getWorkspaceDir())
-                        );
+                        tab.homepageBridge.setTrustedHomepageActive(isTrustedMain);
                     }
                     commitHistoryVisit(tab);
                     schedulePersistTabSession();
@@ -1438,7 +1460,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             @Override
             public boolean onJsAlert(WebView view, String url, String message, final JsResult result) {
                 emitLog("[JS_ALERT] " + message);
-                if (getControlMode() == AgentOverlayView.MODE_AGENT) {
+                if (isSourceTabActivelyDrivenByAgent(tab.id)) {
                     result.confirm();
                     return true;
                 }
@@ -1448,7 +1470,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
             @Override
             public boolean onJsConfirm(WebView view, String url, String message, final JsResult result) {
-                if (getControlMode() == AgentOverlayView.MODE_AGENT) {
+                if (isSourceTabActivelyDrivenByAgent(tab.id)) {
                     emitLog("[JS_CONFIRM] " + message + " -> AUTO_CONFIRM");
                     result.confirm();
                     return true;
@@ -1460,7 +1482,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
             @Override
             public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, final JsPromptResult result) {
-                if (getControlMode() == AgentOverlayView.MODE_AGENT) {
+                if (isSourceTabActivelyDrivenByAgent(tab.id)) {
                     emitLog("[JS_PROMPT] " + message + " -> CONFIRM(" + defaultValue + ")");
                     result.confirm(defaultValue != null ? defaultValue : "");
                     return true;
@@ -1547,7 +1569,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         wv.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(final String url, final String userAgent, final String contentDisposition, final String mimeType, final long contentLength) {
-                requestDownload(url, null, userAgent, contentDisposition, mimeType, contentLength);
+                requestDownload(tab.id, url, null, userAgent, contentDisposition, mimeType, contentLength);
             }
         });
     }
@@ -1557,6 +1579,18 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
      * for Agent perception, releases anti-touch lock, and opens the DownloadConfirmSheet.
      */
     public String requestDownload(
+        final String url,
+        final String customFileName,
+        final String userAgent,
+        final String contentDisposition,
+        final String mimeType,
+        final long contentLength
+    ) {
+        return requestDownload(-1, url, customFileName, userAgent, contentDisposition, mimeType, contentLength);
+    }
+
+    private String requestDownload(
+        final int sourceTabId,
         final String url,
         final String customFileName,
         final String userAgent,
@@ -1594,7 +1628,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         mMainHandler.post(new Runnable() {
             @Override
             public void run() {
-                if (getControlMode() == AgentOverlayView.MODE_AGENT) {
+                boolean shouldReleaseLock = (sourceTabId > 0)
+                    ? isSourceTabActivelyDrivenByAgent(sourceTabId)
+                    : (getControlMode() == AgentOverlayView.MODE_AGENT
+                        && (mAgentBoundTabId <= 0 || isAgentDrivingCurrentTab()));
+                if (shouldReleaseLock) {
                     setControlMode(AgentOverlayView.MODE_HUMAN, "");
                 }
                 if (mListener != null) {
@@ -1685,12 +1723,13 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         }
         // Intercept known cloud-drive direct CDN file streams before WebView sends Chrome UA (which gets HTTP 403)
         if (DownloadCoordinator.isCloudDriveDirectStreamUrl(url)) {
-            requestDownload(url, null, null, null, null, -1);
+            requestDownload(tab != null ? tab.id : -1, url, null, null, null, null, -1);
             return true;
         }
         if (lower.startsWith("file://")) {
             File wsDir = getWorkspaceDir();
-            boolean tabTrusted = (tab != null && isTrustedLocalHomepageFileUrl(tab.url, wsDir));
+            boolean tabTrusted = (tab != null && tab.trustedHomepageCommitted
+                && isTrustedLocalHomepageFileUrl(tab.url, wsDir));
             String webUrl = (tab != null && tab.webView != null) ? tab.webView.getUrl() : null;
             boolean webTrusted = (webUrl == null || webUrl.isEmpty() || isTrustedLocalHomepageFileUrl(webUrl, wsDir));
             if (!tabTrusted || !webTrusted) {
@@ -1834,10 +1873,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         } catch (Throwable ignored) {}
     }
 
-    public boolean isIncognitoMode() {
-        return mIncognitoMode;
-    }
-
     /**
      * Flushes pending cookies to disk, at most once per {@link #COOKIE_FLUSH_THROTTLE_MS}.
      *
@@ -1964,14 +1999,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 // Expected on ROMs that strip the hidden API; fall back to injected CSS.
                 Log.w(TAG, "WebSettings.setForceDark unavailable; relying on injected dark CSS", e);
             }
-
-            try {
-                java.lang.reflect.Method setForceDarkStrategy = s.getClass().getMethod("setForceDarkStrategy", int.class);
-                // 1 = DARK_STRATEGY_USER_AGENT_DARKENING_ONLY (智能变暗，不影响图片和原色)
-                setForceDarkStrategy.invoke(s, 1);
-            } catch (Exception e) {
-                Log.w(TAG, "WebSettings.setForceDarkStrategy unavailable", e);
-            }
         }
     }
 
@@ -2036,6 +2063,17 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         return cleanUrl.endsWith(".user.js");
     }
 
+    private String resolveSearchUrl(String query) {
+        if (mDataStore != null) {
+            return mDataStore.buildSearchUrl(query);
+        }
+        try {
+            return "https://www.google.com/search?q=" + java.net.URLEncoder.encode(query, "UTF-8");
+        } catch (Exception e) {
+            return "https://www.google.com/search?q=" + query;
+        }
+    }
+
     @Override
     public String normalizeUrl(String raw) {
         if (raw == null) return getHomeUrl();
@@ -2065,14 +2103,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 query = "";
             }
             if (!query.isEmpty()) {
-                if (mDataStore != null) {
-                    return mDataStore.buildSearchUrl(query);
-                }
-                try {
-                    return "https://www.google.com/search?q=" + java.net.URLEncoder.encode(query, "UTF-8");
-                } catch (Exception e) {
-                    return "https://www.google.com/search?q=" + query;
-                }
+                return resolveSearchUrl(query);
             }
             return getHomeUrl();
         }
@@ -2092,14 +2123,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         }
 
         if (trimmed.contains(" ") || !trimmed.contains(".")) {
-            if (mDataStore != null) {
-                return mDataStore.buildSearchUrl(trimmed);
-            }
-            try {
-                return "https://www.google.com/search?q=" + java.net.URLEncoder.encode(trimmed, "UTF-8");
-            } catch (Exception e) {
-                return "https://www.google.com/search?q=" + trimmed;
-            }
+            return resolveSearchUrl(trimmed);
         }
 
         if (shouldDefaultToHttp(trimmed)) {
@@ -2534,16 +2558,19 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     public void loadUrlWithTab(TabSession tab, String url) {
         if (tab == null || tab.webView == null || url == null) return;
         tab.pendingLazyLoad = false;
-        if (!url.equals(tab.url)) {
-            tab.title = url;
-            tab.lastHistoryUrl = "";
-            tab.lastHistoryTitle = "";
-        }
-        tab.url = url;
         tab.homepageThemeManaged = false;
+        tab.trustedHomepageCommitted = false;
         if (tab.homepageBridge != null) {
             tab.homepageBridge.bumpNavGeneration();
-            tab.homepageBridge.setTrustedHomepageActive(isTrustedLocalHomepageFileUrl(url, getWorkspaceDir()));
+            tab.homepageBridge.setTrustedHomepageActive(false);
+        }
+        if (!isTrustedLocalHomepageFileUrl(url, getWorkspaceDir())) {
+            if (!url.equals(tab.url)) {
+                tab.title = url;
+                tab.lastHistoryUrl = "";
+                tab.lastHistoryTitle = "";
+            }
+            tab.url = url;
         }
         tab.webView.loadUrl(url);
         schedulePersistTabSession();
@@ -2822,7 +2849,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             return true;
         }
 
-        if (getControlMode() == AgentOverlayView.MODE_AGENT) {
+        if (isSourceTabActivelyDrivenByAgent(tabId)) {
             // Agent 无人值守地驱动页面；弹系统选择器会让它卡死在等结果那一步。
             emitLog("[FILE_CHOOSER] 网页请求选择文件，Agent 模式自动取消（需要上传请切回人工模式或使用 upload 动作）");
             try {
@@ -2953,22 +2980,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         }
         List<TabSession> tabsCopy = new ArrayList<TabSession>(mTabs);
         mTabs.clear();
+        mTabHistory.clear();
         mActiveTab = null;
         for (TabSession t : tabsCopy) {
-            if (t != null && t.homepageBridge != null) {
-                t.homepageBridge.bumpNavGeneration();
-                t.homepageBridge.setTrustedHomepageActive(false);
-            }
-            if (t != null && t.webView != null) {
-                try {
-                    if (mWebViewContainer != null) {
-                        mWebViewContainer.removeView(t.webView);
-                    }
-                    t.webView.stopLoading();
-                    t.webView.removeAllViews();
-                    t.webView.destroy();
-                } catch (Exception ignored) {}
-            }
+            destroyTab(t);
         }
         if (mDownloadCoordinator != null) {
             mDownloadCoordinator.destroy();

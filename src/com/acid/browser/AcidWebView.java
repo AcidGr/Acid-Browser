@@ -32,10 +32,6 @@ public class AcidWebView extends WebView {
         public final boolean allowIme;
         public final boolean blockProgrammaticFocus;
 
-        public IsolationPolicy(boolean allowFocus, boolean allowIme) {
-            this(allowFocus, allowIme, !allowFocus);
-        }
-
         public IsolationPolicy(boolean allowFocus, boolean allowIme, boolean blockProgrammaticFocus) {
             this.allowFocus = allowFocus;
             this.allowIme = allowIme;

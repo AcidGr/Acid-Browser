@@ -135,11 +135,6 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         public boolean showInAppToast(String translatedMessage, int level, long durationMs) {
             return renderInAppToast(translatedMessage, level, durationMs);
         }
-
-        @Override
-        public void dismissInAppToast() {
-            hideInAppToastImmediately();
-        }
     };
 
     /**
@@ -714,33 +709,76 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
                 @Override
                 public void onClearDataRequested(
-                    boolean clearCache,
-                    boolean clearCookies,
-                    boolean clearHistory,
-                    boolean clearStorage,
-                    boolean clearWorkspace
+                    final boolean clearCache,
+                    final boolean clearCookies,
+                    final boolean clearHistory,
+                    final boolean clearStorage,
+                    final boolean clearWorkspace
                 ) {
-                    int wsDeleted = 0;
-                    if (clearWorkspace && mController != null) {
-                        wsDeleted = mDataStore.clearWorkspaceTempFiles(mController.getWorkspaceDir());
+                    if (mDataStore == null) return;
+                    if (clearCache && mController != null) {
+                        mController.clearAllCache();
                     }
-                    int cleaned = mDataStore.clearBrowsingData(
-                        mController, clearCache, clearCookies, clearHistory, clearStorage, false
-                    );
-                    if (clearWorkspace && mController != null) {
-                        cleaned++;
+                    if (clearHistory && mController != null) {
+                        mController.clearAllHistory();
                     }
-                    if (mSettingsSheet != null) mSettingsSheet.refresh();
-                    String msg;
-                    if (clearWorkspace) {
-                        String wsDetail = wsDeleted > 0
-                            ? ("清理 " + wsDeleted + " 个工作区临时项")
-                            : "工作区无临时残留";
-                        msg = "已清除 " + cleaned + " 类数据 (" + wsDetail + "，配置与脚本已保留)";
-                    } else {
-                        msg = "已清除所选浏览数据 (" + cleaned + " 类)";
+                    boolean clearedStorageOnUi = false;
+                    if (clearStorage) {
+                        try {
+                            android.webkit.WebStorage.getInstance().deleteAllData();
+                            android.webkit.GeolocationPermissions.getInstance().clearAll();
+                            clearedStorageOnUi = true;
+                        } catch (Exception e) {
+                            Log.w(TAG, "Failed to clear web storage", e);
+                        }
                     }
-                    AcidFeedback.ok(BrowserActivity.this, msg);
+                    final boolean finalClearedStorage = clearedStorageOnUi;
+                    final java.io.File wsDir = (clearWorkspace && mController != null)
+                        ? mController.getWorkspaceDir() : null;
+                    final BrowserDataStore dataStore = mDataStore;
+                    AcidAsync.run(new AcidAsync.Task<int[]>() {
+                        @Override
+                        public int[] execute() {
+                            int wsDeleted = 0;
+                            if (clearWorkspace && wsDir != null) {
+                                wsDeleted = dataStore.clearWorkspaceTempFiles(wsDir);
+                            }
+                            int cleaned = dataStore.clearBrowsingData(
+                                null, clearCache, clearCookies, clearHistory, false, false
+                            );
+                            if (finalClearedStorage) {
+                                cleaned++;
+                            }
+                            if (clearWorkspace && wsDir != null) {
+                                cleaned++;
+                            }
+                            return new int[] { cleaned, wsDeleted };
+                        }
+                    }, new AcidAsync.Callback<int[]>() {
+                        @Override
+                        public void onSuccess(int[] result) {
+                            if (isFinishing() || isDestroyed()) return;
+                            int cleaned = (result != null && result.length > 0) ? result[0] : 0;
+                            int wsDeleted = (result != null && result.length > 1) ? result[1] : 0;
+                            if (mSettingsSheet != null) mSettingsSheet.refresh();
+                            String msg;
+                            if (clearWorkspace) {
+                                String wsDetail = wsDeleted > 0
+                                    ? ("清理 " + wsDeleted + " 个工作区临时项")
+                                    : "工作区无临时残留";
+                                msg = "已清除 " + cleaned + " 类数据 (" + wsDetail + "，配置与脚本已保留)";
+                            } else {
+                                msg = "已清除所选浏览数据 (" + cleaned + " 类)";
+                            }
+                            AcidFeedback.ok(BrowserActivity.this, msg);
+                        }
+
+                        @Override
+                        public void onError(Exception e) {
+                            if (isFinishing() || isDestroyed()) return;
+                            AcidFeedback.error(BrowserActivity.this, "清除浏览数据失败");
+                        }
+                    });
                 }
 
                 @Override
@@ -1887,32 +1925,46 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         }
     }
 
-    private void startMcpServerInternal() {
+    private void syncMcpUiState(boolean running) {
+        updateMenuSheetCards();
+        if (mSettingsSheet != null) {
+            mSettingsSheet.setMcpRunning(running);
+            mSettingsSheet.refresh();
+        }
+        if (mMcpSheet != null) {
+            mMcpSheet.renderContent();
+        }
+    }
+
+    private void startMcpServerWithFeedback(final boolean isRestart) {
         if (mHttpServer == null) return;
         final boolean lan = mDataStore.isMcpLanEnabled();
+        final int port = HttpControlServer.DEFAULT_PORT;
         mHttpServer.start(new HttpControlServer.StartCallback() {
             @Override
             public void onStartResult(boolean success, String errorMessage) {
                 if (isFinishing() || isDestroyed()) return;
+                String verb = isRestart ? "重启" : "启动";
                 if (success) {
-                    mDataStore.setMcpServerEnabled(true);
+                    if (!isRestart) {
+                        mDataStore.setMcpServerEnabled(true);
+                    }
                     AcidFeedback.ok(BrowserActivity.this,
-                        "MCP 服务已启动 (" + (lan ? "0.0.0.0:3090 局域网模式" : "127.0.0.1:3090 本机模式") + ")");
+                        "MCP 服务已" + verb + " (" + (lan ? "0.0.0.0:" : "127.0.0.1:") + port
+                            + (lan ? " 局域网模式" : " 本机模式") + ")");
                 } else {
                     mDataStore.setMcpServerEnabled(false);
                     AcidFeedback.error(BrowserActivity.this,
-                        "MCP 服务启动失败" + (errorMessage != null && !errorMessage.isEmpty() ? ": " + errorMessage : ""));
+                        "MCP 服务" + verb + "失败"
+                            + (errorMessage != null && !errorMessage.isEmpty() ? ": " + errorMessage : ""));
                 }
-                updateMenuSheetCards();
-                if (mSettingsSheet != null) {
-                    mSettingsSheet.setMcpRunning(success);
-                    mSettingsSheet.refresh();
-                }
-                if (mMcpSheet != null) {
-                    mMcpSheet.renderContent();
-                }
+                syncMcpUiState(success);
             }
         });
+    }
+
+    private void startMcpServerInternal() {
+        startMcpServerWithFeedback(false);
     }
 
     private void stopMcpServerInternal() {
@@ -1921,49 +1973,17 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             mHttpServer.stop();
         }
         mDataStore.setMcpServerEnabled(false);
-        AcidFeedback.info(this, "MCP 服务已停止 (3090 端口已释放)");
-        updateMenuSheetCards();
-        if (mSettingsSheet != null) {
-            mSettingsSheet.setMcpRunning(false);
-            mSettingsSheet.refresh();
-        }
-        if (mMcpSheet != null) {
-            mMcpSheet.renderContent();
-        }
+        AcidFeedback.info(this, "MCP 服务已停止 (" + HttpControlServer.DEFAULT_PORT + " 端口已释放)");
+        syncMcpUiState(false);
     }
 
     private void restartMcpServerInternal() {
         if (mHttpServer == null) return;
         if (mHttpServer.isRunning()) {
             mHttpServer.stop();
-            final boolean lan = mDataStore.isMcpLanEnabled();
-            mHttpServer.start(new HttpControlServer.StartCallback() {
-                @Override
-                public void onStartResult(boolean success, String errorMessage) {
-                    if (isFinishing() || isDestroyed()) return;
-                    if (success) {
-                        AcidFeedback.ok(BrowserActivity.this,
-                            "MCP 服务已重启 (" + (lan ? "0.0.0.0:3090 局域网模式" : "127.0.0.1:3090 本机模式") + ")");
-                    } else {
-                        mDataStore.setMcpServerEnabled(false);
-                        AcidFeedback.error(BrowserActivity.this,
-                            "MCP 服务重启失败" + (errorMessage != null && !errorMessage.isEmpty() ? ": " + errorMessage : ""));
-                    }
-                    updateMenuSheetCards();
-                    if (mSettingsSheet != null) {
-                        mSettingsSheet.setMcpRunning(success);
-                        mSettingsSheet.refresh();
-                    }
-                    if (mMcpSheet != null) {
-                        mMcpSheet.renderContent();
-                    }
-                }
-            });
+            startMcpServerWithFeedback(true);
         } else {
-            updateMenuSheetCards();
-            if (mMcpSheet != null) {
-                mMcpSheet.renderContent();
-            }
+            syncMcpUiState(false);
         }
     }
 
@@ -2534,7 +2554,15 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             setFullscreenMode(false);
             return;
         }
-        if (blockIfChromeLocked()) {
+        if (isChromeLockedByAgent()) {
+            BrowserController.TabSession active = mController != null ? mController.getActiveTab() : null;
+            if (active != null && mController.isTabDrivenByAgent(active.id)
+                    && mController.getTabs().size() > 1
+                    && mController.switchToPreviousTab(active.id)) {
+                AcidFeedback.info(this, "Agent 仍在后台继续操作原标签页");
+                return;
+            }
+            AgentLockChromeOverlay.showLockedHint(this);
             return;
         }
         if (mController != null) {
@@ -2543,7 +2571,10 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                 return;
             }
             if (result == BrowserController.BackNavigationResult.SWITCHED_AWAY_FROM_AGENT_TAB) {
-                AcidFeedback.info(this, "Agent 仍在后台继续操作原标签页");
+                String msg = (mController.getControlMode() == AgentOverlayView.MODE_TAKEOVER_REQUESTED)
+                    ? "等待人工接管协助"
+                    : "Agent 仍在后台继续操作原标签页";
+                AcidFeedback.info(this, msg);
                 return;
             }
         }
@@ -2633,7 +2664,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             if (mController != null) {
                 mController.suppressTabSessionPersistence();
             }
-            mDataStore.clearBrowsingData(mController, true, true, false, true, false);
+            mDataStore.clearBrowsingData(mController, true, true, true, true, false);
             mDataStore.clearTabSession();
         }
         if (mDownloadReceiver != null) {

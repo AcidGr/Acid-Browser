@@ -85,5 +85,11 @@ fi
     --out "build/Acid-browser.apk" \
     "build/apk/aligned.apk"
 
+echo "[Acid-browser] 7. Verifying signed APK integrity..."
+"$APKSIGNER" verify "build/Acid-browser.apk"
+if [ "${SKIP_TESTS:-0}" != "1" ] && [ -x "./test.sh" ]; then
+    FROM_BUILD_SH=1 REQUIRE_APK=1 ./test.sh
+fi
+
 echo "[Acid-browser] Build successful: build/Acid-browser.apk"
 ls -lh build/Acid-browser.apk

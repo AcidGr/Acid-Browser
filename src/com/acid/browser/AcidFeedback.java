@@ -1,8 +1,6 @@
 package com.acid.browser;
 
 import android.content.Context;
-import android.os.Handler;
-import android.os.Looper;
 import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
@@ -26,7 +24,6 @@ public final class AcidFeedback {
 
     public interface InAppToastHost {
         boolean showInAppToast(String translatedMessage, int level, long durationMs);
-        void dismissInAppToast();
     }
 
     private static Toast sCurrentToast = null;
@@ -68,26 +65,6 @@ public final class AcidFeedback {
         show(context, message, LEVEL_ERROR, Toast.LENGTH_LONG);
     }
 
-    private static volatile Handler sMainHandler;
-
-    private static void runOnMain(Runnable action) {
-        try {
-            Looper mainLooper = Looper.getMainLooper();
-            if (mainLooper == null || Looper.myLooper() == mainLooper) {
-                action.run();
-            } else {
-                Handler h = sMainHandler;
-                if (h == null || h.getLooper() != mainLooper) {
-                    h = new Handler(mainLooper);
-                    sMainHandler = h;
-                }
-                h.post(action);
-            }
-        } catch (Throwable ignored) {
-            // Safe no-op in headless/JVM test environments
-        }
-    }
-
     private static void show(final Context context, final String message, final int level, final int toastDuration) {
         if (context == null || message == null || message.isEmpty()) return;
         final String translated = AcidLocale.tr(message);
@@ -99,7 +76,7 @@ public final class AcidFeedback {
             return;
         }
 
-        runOnMain(new Runnable() {
+        AcidAsync.postToMain(new Runnable() {
             @Override
             public void run() {
                 showOnMain(appCtx, translated, level, toastDuration, durationMs);
