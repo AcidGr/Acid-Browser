@@ -68,7 +68,6 @@ public class WebAutomationDriver {
     }
 
     /** Outcome of {@link #resolveNavigationTarget}. */
-    public static final int NAV_ACTIVE_TAB = 0;
     public static final int NAV_BOUND_TAB = 1;
     public static final int NAV_NO_TARGET = 2;
 
@@ -1020,16 +1019,6 @@ public class WebAutomationDriver {
 
         mHost.emitLog("[NAV] Navigated -> " + targetUrl);
         return observeSync(mHost.isSomEnabled(), true, false);
-    }
-
-    public JSONObject clickRefSync(final String targetRef, final boolean useNativeMotionEvent) {
-        JSONObject opts = new JSONObject();
-        try {
-            opts.put("ref", targetRef);
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to encode click ref: " + targetRef, e);
-        }
-        return clickTargetSync(opts, useNativeMotionEvent);
     }
 
     public JSONObject clickTargetSync(final JSONObject targetOpts, final boolean useNativeMotionEvent) {

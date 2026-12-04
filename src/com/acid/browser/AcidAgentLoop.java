@@ -127,14 +127,6 @@ public class AcidAgentLoop {
         return mStopRequested;
     }
 
-    public int getMaxLoopSteps() {
-        return mMaxLoopSteps;
-    }
-
-    public void setMaxLoopSteps(int maxSteps) {
-        mMaxLoopSteps = Math.max(1, maxSteps);
-    }
-
     // =========================================================================
     // Multi-Session Management Operations
     // =========================================================================
@@ -301,10 +293,6 @@ public class AcidAgentLoop {
         });
     }
 
-    public int getRunGeneration() {
-        return mRunGeneration.get();
-    }
-
     /**
      * Resolves and transitions any dangling transient UI bubbles (e.g. isRunning == true) into a
      * definitive closed state upon user stoppage, takeover, or unexpected abort.
@@ -456,10 +444,6 @@ public class AcidAgentLoop {
     /**
      * Starts a new user task turn, rejecting if a loop is already running.
      */
-    public void submitUserTask(final String userPrompt) {
-        submitUserTask(userPrompt, null);
-    }
-
     public void submitUserTask(
         final String rawUserPrompt,
         final List<AgentAttachmentHelper.AttachmentItem> rawAttachments

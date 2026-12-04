@@ -1785,19 +1785,6 @@
         };
     }
 
-    function fillForm(fields, submitLast) {
-        if (!Array.isArray(fields)) {
-            return { ok: false, error: 'INVALID_FIELDS' };
-        }
-        const results = [];
-        for (let i = 0; i < fields.length; i++) {
-            const f = fields[i];
-            const isLast = (i === fields.length - 1) && !!submitLast;
-            results.push(fill(f, f.text || f.value || '', f.clear !== false, isLast || !!f.submit));
-        }
-        return { ok: true, results: results, revision: documentRevision };
-    }
-
     // 11. Select Option in <select> Dropdown
     function selectOption(targetOpts, valueOrLabel) {
         const resolved = resolveTargetElement(targetOpts);
@@ -2008,7 +1995,6 @@
         prepareClick: prepareClick,
         jsClick: jsClick,
         fill: fill,
-        fillForm: fillForm,
         selectOption: selectOption,
         scroll: scroll,
         setSomHighlight: setSomHighlight,

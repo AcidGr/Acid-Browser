@@ -150,10 +150,6 @@ public class AcidSessionStore {
         public List<UiMessageItem> getUiItemsSnapshot() {
             return new ArrayList<UiMessageItem>(uiItems);
         }
-
-        public List<JSONObject> getApiMessagesSnapshot() {
-            return new ArrayList<JSONObject>(apiMessages);
-        }
     }
 
     private final Context mContext;

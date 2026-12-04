@@ -142,18 +142,6 @@ public class AcidModelStore {
             defaultModels.add(new ModelEntry(id, name, true));
             return this;
         }
-
-        public CatalogProviderPreset addModel(String id, String name, boolean supportsReasoning) {
-            return addModel(id, name);
-        }
-
-        public ModelEntry findModel(String modelId) {
-            if (modelId == null) return null;
-            for (ModelEntry m : defaultModels) {
-                if (modelId.equals(m.id)) return m;
-            }
-            return null;
-        }
     }
 
     /**
