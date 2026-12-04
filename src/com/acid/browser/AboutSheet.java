@@ -48,11 +48,35 @@ public class AboutSheet extends AcidBottomSheetView {
 
     private final OnAboutActionListener mListener;
     private boolean mShowingAlipay = false;
+    private AcidAsync.Handle mUpdateCheckHandle = null;
+    private AcidWidgets.LoadingButton mBtnCheckUpdate = null;
 
     public AboutSheet(Context context, OnAboutActionListener listener) {
         super(context);
         mListener = listener;
         setRootPage(buildAboutPage());
+    }
+
+    private void cancelUpdateCheck() {
+        if (mUpdateCheckHandle != null) {
+            mUpdateCheckHandle.cancel();
+            mUpdateCheckHandle = null;
+        }
+        if (mBtnCheckUpdate != null) {
+            mBtnCheckUpdate.reset();
+        }
+    }
+
+    @Override
+    public void dismiss() {
+        cancelUpdateCheck();
+        super.dismiss();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelUpdateCheck();
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -98,10 +122,13 @@ public class AboutSheet extends AcidBottomSheetView {
                     new AcidWidgets.LoadingButton.OnAsyncActionListener() {
                         @Override
                         public void onTrigger(final AcidWidgets.LoadingButton button) {
+                            cancelUpdateCheck();
                             button.setLoading();
-                            AppUpdateChecker.checkAsync(ctx, new AppUpdateChecker.Callback() {
+                            mUpdateCheckHandle = AppUpdateChecker.checkAsync(ctx, new AppUpdateChecker.Callback() {
                                 @Override
                                 public void onResult(AppUpdateChecker.UpdateInfo info) {
+                                    mUpdateCheckHandle = null;
+                                    if (!isShowing() || !isAttachedToWindow()) return;
                                     button.reset();
                                     if (info.hasUpdate) {
                                         showUpdateDialog(info);
@@ -112,6 +139,8 @@ public class AboutSheet extends AcidBottomSheetView {
 
                                 @Override
                                 public void onError(String message) {
+                                    mUpdateCheckHandle = null;
+                                    if (!isShowing() || !isAttachedToWindow()) return;
                                     button.reset();
                                     AcidFeedback.warn(ctx, message);
                                 }
@@ -119,6 +148,7 @@ public class AboutSheet extends AcidBottomSheetView {
                         }
                     }
                 );
+                mBtnCheckUpdate = btnCheckUpdate;
                 LinearLayout.LayoutParams cuLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 );

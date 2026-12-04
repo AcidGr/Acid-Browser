@@ -308,15 +308,23 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
                     mDownX = ev.getX();
                     break;
                 case MotionEvent.ACTION_UP:
+                    super.onTouchEvent(ev);
                     snapToTargetPage(ev.getX() - mDownX);
                     recycleVelocityTracker();
                     return true;
                 case MotionEvent.ACTION_CANCEL:
+                    super.onTouchEvent(ev);
                     goToPage(mCurrentPage);
                     recycleVelocityTracker();
                     return true;
             }
             return super.onTouchEvent(ev);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            recycleVelocityTracker();
+            super.onDetachedFromWindow();
         }
 
         private void snapToTargetPage(float deltaX) {

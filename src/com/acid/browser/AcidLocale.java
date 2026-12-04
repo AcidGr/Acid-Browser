@@ -1045,6 +1045,10 @@ public final class AcidLocale {
         EN_MAP.put("空白页面", "Blank Page");
 
         // Bookmarks & History
+        EN_MAP.put("今天", "Today");
+        EN_MAP.put("昨天", "Yesterday");
+        EN_MAP.put("最近 7 天", "Last 7 Days");
+        EN_MAP.put("更早以前", "Earlier");
         EN_MAP.put("书签与历史", "Bookmarks & History");
         EN_MAP.put("收藏当前页", "Bookmark Page");
         EN_MAP.put("暂无书签收藏", "No bookmarks yet");

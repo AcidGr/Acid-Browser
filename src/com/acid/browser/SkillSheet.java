@@ -28,33 +28,51 @@ import java.util.Locale;
 public class SkillSheet extends AcidBottomSheetView {
 
     private final SkillManager mManager;
+    private final SkillManager.OnSkillsChangedListener mSkillsListener;
     private boolean mSuppressRefreshOnToggle = false;
 
     public SkillSheet(Context context, SkillManager manager) {
         super(context);
         mManager = manager;
-        if (mManager != null) {
-            mManager.addListener(new SkillManager.OnSkillsChangedListener() {
-                @Override
-                public void onSkillsChanged() {
-                    if (mSuppressRefreshOnToggle) return;
-                    post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (mSuppressRefreshOnToggle) return;
-                            if (isShowing()) {
-                                if (getPageDepth() <= 1) {
-                                    setRootPage(buildSkillsListPage());
-                                } else {
-                                    refreshActivePage();
-                                }
+        mSkillsListener = new SkillManager.OnSkillsChangedListener() {
+            @Override
+            public void onSkillsChanged() {
+                if (mSuppressRefreshOnToggle) return;
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (mSuppressRefreshOnToggle) return;
+                        if (isAttachedToWindow() && isShowing()) {
+                            if (getPageDepth() <= 1) {
+                                setRootPage(buildSkillsListPage());
+                            } else {
+                                refreshActivePage();
                             }
                         }
-                    });
-                }
-            });
+                    }
+                });
+            }
+        };
+        if (mManager != null) {
+            mManager.addListener(mSkillsListener);
         }
         setRootPage(buildSkillsListPage());
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (mManager != null && mSkillsListener != null) {
+            mManager.addListener(mSkillsListener);
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (mManager != null && mSkillsListener != null) {
+            mManager.removeListener(mSkillsListener);
+        }
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -528,6 +546,7 @@ public class SkillSheet extends AcidBottomSheetView {
                             post(new Runnable() {
                                 @Override
                                 public void run() {
+                                    if (!isAttachedToWindow() || !isShowing()) return;
                                     if (res.success) {
                                         String msg = res.fileCount > 1
                                             ? "已导入技能包「" + res.title + "」(共 " + res.fileCount + " 个文件)"

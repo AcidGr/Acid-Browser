@@ -259,6 +259,9 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
                 .setDuration(180)
                 .start();
         } else {
+            if (Build.VERSION.SDK_INT >= 12) {
+                mDrawerPanel.animate().cancel();
+            }
             mDrawerPanel.setTranslationY(finalY);
         }
     }
