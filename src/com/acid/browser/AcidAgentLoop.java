@@ -62,6 +62,8 @@ public class AcidAgentLoop {
     private volatile boolean mPausedForTakeover = false;
     private volatile int mMaxLoopSteps = DEFAULT_MAX_LOOP_STEPS;
     private volatile Thread mWorkerThread = null;
+    private final Object mWorkerLock = new Object();
+    private final java.util.Set<Thread> mActiveWorkers = new java.util.HashSet<Thread>();
     private volatile HttpURLConnection mActiveConnection = null;
     private final java.util.concurrent.atomic.AtomicInteger mRunGeneration = new java.util.concurrent.atomic.AtomicInteger(0);
 
@@ -575,93 +577,152 @@ public class AcidAgentLoop {
         final Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                if (prevWorker != null && prevWorker.isAlive() && Thread.currentThread() != prevWorker) {
-                    long waitDeadline = System.currentTimeMillis() + 12000L;
-                    while (prevWorker.isAlive() && !isRunCancelled(runGen) && System.currentTimeMillis() < waitDeadline) {
-                        disconnectQuietly(mActiveConnection);
-                        try {
-                            prevWorker.interrupt();
-                        } catch (Exception ignored) {}
-                        try {
-                            prevWorker.join(250);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            break;
+                boolean timedOutWaitingPrev = false;
+                try {
+                    if (prevWorker != null && prevWorker.isAlive() && Thread.currentThread() != prevWorker) {
+                        long waitDeadline = System.currentTimeMillis() + 12000L;
+                        while (prevWorker.isAlive() && !isRunCancelled(runGen) && System.currentTimeMillis() < waitDeadline) {
+                            disconnectQuietly(mActiveConnection);
+                            try {
+                                prevWorker.interrupt();
+                            } catch (Exception ignored) {}
+                            try {
+                                prevWorker.join(250);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                        if (prevWorker.isAlive()) {
+                            timedOutWaitingPrev = true;
+                            final boolean cancelled;
+                            final boolean shouldReleaseNow;
+                            synchronized (mWorkerLock) {
+                                boolean prevStillActive = mActiveWorkers.contains(prevWorker);
+                                if (mWorkerThread == Thread.currentThread()) {
+                                    mWorkerThread = prevStillActive ? prevWorker : null;
+                                }
+                                mActiveWorkers.remove(Thread.currentThread());
+                                cancelled = isRunCancelled(runGen);
+                                if (!cancelled) {
+                                    mRunning = false;
+                                }
+                                shouldReleaseNow = !prevStillActive && mActiveWorkers.isEmpty();
+                            }
+                            if (!cancelled) {
+                                String preview = effectivePrompt.length() > 80
+                                    ? effectivePrompt.substring(0, 80) + "..."
+                                    : effectivePrompt;
+                                addErrorItem(session, "上一轮请求仍在清理连接，以下指令暂未执行，请稍后重试：\n" + preview);
+                                final boolean paused = mPausedForTakeover;
+                                mMainHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (mRunGeneration.get() == runGen) {
+                                            // Do not unbind the tab or reset control mode while prevWorker is still active;
+                                            // if prevWorker already exited, release now, otherwise prevWorker's finally will release.
+                                            if (!paused && shouldReleaseNow) {
+                                                if (mController != null) {
+                                                    mController.setAgentBoundTabId(-1);
+                                                }
+                                                resetControlModeIfOwned();
+                                            }
+                                            if (mListener != null) {
+                                                mListener.onLoopStateChanged(false, paused, 0);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            return;
                         }
                     }
-                    if (prevWorker.isAlive()) {
-                        if (mWorkerThread == Thread.currentThread()) {
-                            mWorkerThread = prevWorker;
+                    if (isRunCancelled(runGen)) {
+                        return;
+                    }
+
+                    if (wasRunning) {
+                        closePendingRunningUiItems(session, "[已收到新指令]");
+                    }
+
+                    if (bindTabId > 0 && mController.getAgentBoundTabId() != bindTabId) {
+                        mController.setAgentBoundTabId(bindTabId);
+                    }
+
+                    // Create and display User UI bubble after previous worker has unwound cleanly
+                    AcidSessionStore.UiMessageItem userItem = new AcidSessionStore.UiMessageItem();
+                    userItem.type = AcidSessionStore.TYPE_USER;
+                    userItem.text = trimmedPrompt;
+                    if (!attachments.isEmpty()) {
+                        userItem.attachments.addAll(attachments);
+                    }
+                    userItem.timestamp = System.currentTimeMillis();
+                    synchronized (mSessionStore) {
+                        if (isRunCancelled(runGen)) {
+                            return;
                         }
-                        if (!isRunCancelled(runGen)) {
-                            mRunning = false;
-                            String preview = effectivePrompt.length() > 80
-                                ? effectivePrompt.substring(0, 80) + "..."
-                                : effectivePrompt;
-                            addErrorItem(session, "上一轮请求仍在清理连接，以下指令暂未执行，请稍后重试：\n" + preview);
-                            final boolean paused = mPausedForTakeover;
+                        if (mSessionStore.getActiveSession() == session) {
+                            mSessionStore.updateTitleIfDefault(titleSeed);
+                        }
+                        session.uiItems.add(userItem);
+                        mSessionStore.saveSession(session);
+                    }
+                    notifyItemAdded(userItem);
+
+                    // Run history alignment after previous worker unwinds so turns never overlap on apiMessages.
+                    sanitizeAndAlignApiMessages(session, mSessionStore);
+                    if (isRunCancelled(runGen)) {
+                        return;
+                    }
+                    runAgentLoopInternal(session, effectivePrompt, attachments, runGen);
+                } finally {
+                    if (!timedOutWaitingPrev) {
+                        final boolean shouldReleaseOrphanedBinding;
+                        final int observedGen;
+                        synchronized (mWorkerLock) {
+                            mActiveWorkers.remove(Thread.currentThread());
+                            if (mWorkerThread == Thread.currentThread()) {
+                                mWorkerThread = null;
+                            }
+                            observedGen = mRunGeneration.get();
+                            shouldReleaseOrphanedBinding = (observedGen != runGen)
+                                && !mRunning
+                                && !mPausedForTakeover
+                                && mActiveWorkers.isEmpty();
+                        }
+                        if (shouldReleaseOrphanedBinding) {
+                            closePendingRunningUiItems(session, null);
                             mMainHandler.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (mRunGeneration.get() == runGen) {
-                                        // Do not unbind the tab or reset control mode while prevWorker is still alive;
-                                        // only release if prevWorker has exited by the time this UI runnable executes.
-                                        if (!paused && !prevWorker.isAlive()) {
+                                    if (mRunGeneration.get() == observedGen && !mRunning && !mPausedForTakeover) {
+                                        if (mController != null) {
                                             mController.setAgentBoundTabId(-1);
-                                            resetControlModeIfOwned();
                                         }
-                                        if (mListener != null) {
-                                            mListener.onLoopStateChanged(false, paused, 0);
-                                        }
+                                        resetControlModeIfOwned();
                                     }
                                 }
                             });
                         }
-                        return;
                     }
                 }
-                if (isRunCancelled(runGen)) {
-                    return;
-                }
-
-                if (wasRunning) {
-                    closePendingRunningUiItems(session, "[已收到新指令]");
-                }
-
-                if (bindTabId > 0 && mController.getAgentBoundTabId() != bindTabId) {
-                    mController.setAgentBoundTabId(bindTabId);
-                }
-
-                // Create and display User UI bubble after previous worker has unwound cleanly
-                AcidSessionStore.UiMessageItem userItem = new AcidSessionStore.UiMessageItem();
-                userItem.type = AcidSessionStore.TYPE_USER;
-                userItem.text = trimmedPrompt;
-                if (!attachments.isEmpty()) {
-                    userItem.attachments.addAll(attachments);
-                }
-                userItem.timestamp = System.currentTimeMillis();
-                synchronized (mSessionStore) {
-                    if (isRunCancelled(runGen)) {
-                        return;
-                    }
-                    if (mSessionStore.getActiveSession() == session) {
-                        mSessionStore.updateTitleIfDefault(titleSeed);
-                    }
-                    session.uiItems.add(userItem);
-                    mSessionStore.saveSession(session);
-                }
-                notifyItemAdded(userItem);
-
-                // Run history alignment after previous worker unwinds so turns never overlap on apiMessages.
-                sanitizeAndAlignApiMessages(session, mSessionStore);
-                if (isRunCancelled(runGen)) {
-                    return;
-                }
-                runAgentLoopInternal(session, effectivePrompt, attachments, runGen);
             }
         }, "AcidAgentLoopThread");
-        mWorkerThread = worker;
-        worker.start();
+        synchronized (mWorkerLock) {
+            mWorkerThread = worker;
+            mActiveWorkers.add(worker);
+        }
+        try {
+            worker.start();
+        } catch (Throwable t) {
+            synchronized (mWorkerLock) {
+                mActiveWorkers.remove(worker);
+                if (mWorkerThread == worker) {
+                    mWorkerThread = prevWorker;
+                }
+            }
+            throw t;
+        }
     }
 
     public void resumeFromTakeover() {
@@ -717,7 +778,7 @@ public class AcidAgentLoop {
             "- **Deterministic Waiting**: When interacting with dynamic SPAs, waiting for AJAX requests, or waiting for a confirmation message/selector, use `browser(action='wait', condition='stable'|'selector'|'text'|'gone'|'ms', ...)` instead of busy looping.\n" +
             "- **Desktop vs Mobile Identity**: If a mobile webpage blocks content, hides buttons, or forces app download banners, immediately call `browser(action='set_mode', mode='desktop')` to switch to 1280px PC mode.\n" +
             "- **Sandbox & Local Reports**: You can save scraped data, write local HTML pages into the workspace via `write`, and display them directly in the browser via `browser(action='navigate', url='workspace://report.html')`.\n" +
-            "- **Custom Homepage Authoring & Styling**: The active browser homepage is stored at `homepage/index.html` in your workspace (`workspace/homepage/index.html`). When asked to design, customize, or modify the homepage, you MUST FIRST call `read(file_path='skills/homepage_dev.md')` to load the interactive discovery SOP (strictly ask clarifying preference questions before coding!) and recommended zero-key APIs.\n" +
+            "- **Custom Homepage Authoring & Styling**: The active browser homepage is stored at `homepage/index.html` in your workspace (`" + wsPath + "/homepage/index.html`). When asked to design, customize, or modify the homepage, you MUST FIRST call `read(file_path='skills/homepage_dev.md')` to load the interactive discovery SOP (strictly ask clarifying preference questions before coding!) and recommended zero-key APIs.\n" +
             "- **Persistent Features & Userscripts**: When the user requests a reusable feature (e.g. reading mode, layout tweaks, automation), use `write(file_path='userscripts/<name>.user.js', content='...')` rather than one-off `eval`. Consult `skills/userscript_dev.md` for header metadata.\n" +
             "- **Ad & Nuisance Blocking**: When the user asks you to block ads, popups, or nuisance overlays on the current site, inspect the element via `browser(action='observe')`, derive the standard ABP syntax rule (e.g. `domain.com##.ad-class` or `||ad-domain.com^`), and append it to `adblock/custom_rules.txt` using `edit` or `write` for permanent hot-reloaded blocking. You can also run `browser(action='eval', code='document.querySelector(\"...\").remove()')` to make it disappear instantly.\n" +
             "- **Browser Settings Configuration & Hot-Reload**: The full browser settings are stored in `settings.json` in your workspace (`" + wsPath + "/settings.json`). You can read it via `read(file_path='settings.json')` and modify settings (" + AcidSettings.describeJsonSchemaForPrompt() + ") via `write` or `edit`. Any change to `settings.json` automatically live-reloads into the active browser instance without restarting.\n" +

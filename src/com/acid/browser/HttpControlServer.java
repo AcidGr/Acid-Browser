@@ -16,6 +16,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -543,6 +544,16 @@ public class HttpControlServer {
             // 0. Authentication Verification
             boolean authEnabled = mController != null && mController.getDataStore() != null
                 && mController.getDataStore().isMcpAuthEnabled();
+            boolean lanBound = mLanBound;
+            boolean isLoopbackPeer = isLoopbackSocket(socket);
+
+            // When LAN access is enabled, never allow unauthenticated requests from non-loopback peers
+            // (even if the client spoofs Host: 127.0.0.1). Require MCP token authentication to be enabled.
+            if (lanBound && !authEnabled && !isLoopbackPeer) {
+                sendLanAuthRequiredResponse(os);
+                socket.close();
+                return;
+            }
 
             // CORS preflight
             if ("OPTIONS".equals(method)) {
@@ -559,7 +570,7 @@ public class HttpControlServer {
                 String expectedToken = mController.getDataStore().getOrCreateMcpToken();
                 String clientToken = null;
                 String authHeader = headers.get("authorization");
-                if (authHeader != null && authHeader.toLowerCase().startsWith("bearer ")) {
+                if (authHeader != null && authHeader.toLowerCase(Locale.ROOT).startsWith("bearer ")) {
                     clientToken = authHeader.substring(7).trim();
                 } else if (headers.containsKey("x-acid-mcp-token")) {
                     clientToken = headers.get("x-acid-mcp-token").trim();
@@ -567,7 +578,8 @@ public class HttpControlServer {
                     clientToken = query.get("token").trim();
                 }
 
-                if (clientToken == null || !clientToken.equals(expectedToken)) {
+                if (expectedToken == null || expectedToken.isEmpty()
+                        || !constantTimeTokenEquals(clientToken, expectedToken)) {
                     sendUnauthorizedResponse(os);
                     socket.close();
                     return;
@@ -734,6 +746,7 @@ public class HttpControlServer {
             case 202: statusText = "Accepted"; break;
             case 400: statusText = "Bad Request"; break;
             case 401: statusText = "Unauthorized"; break;
+            case 403: statusText = "Forbidden"; break;
             case 404: statusText = "Not Found"; break;
             case 413: statusText = "Payload Too Large"; break;
             case 431: statusText = "Request Header Fields Too Large"; break;
@@ -749,9 +762,41 @@ public class HttpControlServer {
         os.flush();
     }
 
+    static boolean constantTimeTokenEquals(String a, String b) {
+        if (a == null || b == null) return false;
+        return MessageDigest.isEqual(
+            a.getBytes(StandardCharsets.UTF_8),
+            b.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private static boolean isLoopbackSocket(Socket socket) {
+        if (socket == null) return false;
+        InetAddress remote = socket.getInetAddress();
+        if (remote == null || !remote.isLoopbackAddress()) {
+            return false;
+        }
+        InetAddress local = socket.getLocalAddress();
+        return local == null || local.isLoopbackAddress();
+    }
+
+    private void sendLanAuthRequiredResponse(OutputStream os) throws Exception {
+        sendJsonResponse(os, 403, new JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", JSONObject.NULL)
+            .put("error", new JSONObject()
+                .put("code", -32000)
+                .put("message", "Forbidden: Unauthenticated LAN access is blocked. Please enable MCP token authentication and provide a valid Bearer token.")
+            ));
+    }
+
     private boolean validateUnauthenticatedHeaders(OutputStream os, Map<String, String> headers) throws Exception {
         String host = headers.get("host");
-        if (!isLocalOrTrustedHost(host, mLanBound)) {
+        if (!isLocalOrTrustedHost(host, false)) {
+            if (mLanBound && isLocalOrTrustedHost(host, true)) {
+                sendLanAuthRequiredResponse(os);
+                return false;
+            }
             sendJsonResponse(os, 403, new JSONObject()
                 .put("jsonrpc", "2.0")
                 .put("id", JSONObject.NULL)
@@ -762,7 +807,11 @@ public class HttpControlServer {
             return false;
         }
         String origin = headers.get("origin");
-        if (origin != null && !isLocalOrTrustedOrigin(origin, mLanBound)) {
+        if (origin != null && !isLocalOrTrustedOrigin(origin, false)) {
+            if (mLanBound && isLocalOrTrustedOrigin(origin, true)) {
+                sendLanAuthRequiredResponse(os);
+                return false;
+            }
             sendJsonResponse(os, 403, new JSONObject()
                 .put("jsonrpc", "2.0")
                 .put("id", JSONObject.NULL)

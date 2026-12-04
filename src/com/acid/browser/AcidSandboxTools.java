@@ -1626,35 +1626,35 @@ public class AcidSandboxTools {
     private boolean isInsideUserscripts(File f) {
         File dir = (mController != null && mController.getUserscriptManager() != null)
             ? mController.getUserscriptManager().getUserscriptsDir()
-            : new File(mWorkspaceDir, "userscripts");
+            : new File(mWorkspaceDir, AgentUploadManager.DIR_USERSCRIPTS);
         return isInsideDir(f, dir);
     }
 
     /** True when {@code f} lives inside the adblock directory (including subdirectories). */
     private boolean isInsideAdBlock(File f) {
-        return isInsideDir(f, new File(mWorkspaceDir, "adblock"));
+        return isInsideDir(f, new File(mWorkspaceDir, AgentUploadManager.DIR_ADBLOCK));
     }
 
     /** True when {@code f} lives inside the skills directory (including subdirectories). */
     private boolean isInsideSkills(File f) {
-        return isInsideDir(f, new File(mWorkspaceDir, "skills"));
+        return isInsideDir(f, new File(mWorkspaceDir, AgentUploadManager.DIR_SKILLS));
     }
 
     /** True when {@code f} lives inside the homepage directory. */
     private boolean isInsideHomepage(File f) {
-        return isInsideDir(f, new File(mWorkspaceDir, "homepage"));
+        return isInsideDir(f, new File(mWorkspaceDir, AgentUploadManager.DIR_HOMEPAGE));
     }
 
     /** True when {@code f} is a protected workspace state JSON file (settings, bookmarks, history, userscript storage, skill sync). */
     private boolean isProtectedRootStateFile(File f) {
-        if (f == null) return false;
+        if (f == null || mWorkspaceDir == null) return false;
         try {
             File target = f.getCanonicalFile();
-            return target.equals(new File(mWorkspaceDir, "settings.json").getCanonicalFile())
-                || target.equals(new File(mWorkspaceDir, "bookmarks.json").getCanonicalFile())
-                || target.equals(new File(mWorkspaceDir, "history.json").getCanonicalFile())
-                || target.equals(new File(mWorkspaceDir, "userscript_storage.json").getCanonicalFile())
-                || target.equals(new File(mWorkspaceDir, "skills_sync.json").getCanonicalFile());
+            File wsCanon = mWorkspaceDir.getCanonicalFile();
+            File parent = target.getParentFile();
+            return parent != null
+                && parent.equals(wsCanon)
+                && AgentUploadManager.isProtectedRootStateFileName(target.getName());
         } catch (Exception e) {
             return false;
         }

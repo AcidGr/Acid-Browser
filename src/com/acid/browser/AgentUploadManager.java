@@ -31,19 +31,33 @@ public class AgentUploadManager {
     public static final long DEFAULT_ARM_TTL_MS = 10_000L;
     public static final int MAX_UPLOAD_FILES = 50;
 
+    public static final String DIR_HOMEPAGE = "homepage";
+    public static final String DIR_USERSCRIPTS = "userscripts";
+    public static final String DIR_ADBLOCK = "adblock";
+    public static final String DIR_SKILLS = "skills";
+
+    public static final Set<String> PROTECTED_ROOT_STATE_FILES;
+    public static final Set<String> PROTECTED_WORKSPACE_DIRS;
     private static final Set<String> PROTECTED_WORKSPACE_NAMES;
     static {
-        Set<String> s = new HashSet<String>();
-        s.add("settings.json");
-        s.add("bookmarks.json");
-        s.add("history.json");
-        s.add("homepage");
-        s.add("userscripts");
-        s.add("adblock");
-        s.add("skills");
-        s.add("skills_sync.json");
-        s.add("userscript_storage.json");
-        PROTECTED_WORKSPACE_NAMES = Collections.unmodifiableSet(s);
+        Set<String> stateFiles = new HashSet<String>();
+        stateFiles.add("settings.json");
+        stateFiles.add("bookmarks.json");
+        stateFiles.add("history.json");
+        stateFiles.add("skills_sync.json");
+        stateFiles.add("userscript_storage.json");
+        PROTECTED_ROOT_STATE_FILES = Collections.unmodifiableSet(stateFiles);
+
+        Set<String> dirs = new HashSet<String>();
+        dirs.add(DIR_HOMEPAGE);
+        dirs.add(DIR_USERSCRIPTS);
+        dirs.add(DIR_ADBLOCK);
+        dirs.add(DIR_SKILLS);
+        PROTECTED_WORKSPACE_DIRS = Collections.unmodifiableSet(dirs);
+
+        Set<String> all = new HashSet<String>(stateFiles);
+        all.addAll(dirs);
+        PROTECTED_WORKSPACE_NAMES = Collections.unmodifiableSet(all);
     }
 
     /**
@@ -52,6 +66,14 @@ public class AgentUploadManager {
      */
     public static boolean isProtectedWorkspaceName(String topLevelName) {
         return topLevelName != null && PROTECTED_WORKSPACE_NAMES.contains(topLevelName);
+    }
+
+    /**
+     * True when {@code fileName} is a protected top-level workspace state file
+     * (settings, bookmarks, history, userscript storage, skill sync).
+     */
+    public static boolean isProtectedRootStateFileName(String fileName) {
+        return fileName != null && PROTECTED_ROOT_STATE_FILES.contains(fileName);
     }
 
     public static final class UploadResolution {
