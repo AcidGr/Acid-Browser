@@ -85,7 +85,7 @@ public final class AcidTheme {
     // =====================================================================
 
     public static final int LIGHT_BG = Color.parseColor("#FFFFFF");
-    public static final int LIGHT_BAR = Color.parseColor("#FFFFFF");
+    private static final int LIGHT_BAR = Color.parseColor("#FFFFFF");
     public static final int LIGHT_SHEET_BG = Color.parseColor("#FFFFFF");
     public static final int LIGHT_BORDER = Color.parseColor("#E5E7EB");
     public static final int LIGHT_SEARCH_BG = Color.parseColor("#F1F5F9");
@@ -104,18 +104,18 @@ public final class AcidTheme {
     // =====================================================================
 
     public static final int DARK_BG = Color.parseColor("#000000");
-    public static final int DARK_BAR = Color.parseColor("#000000");
-    public static final int DARK_SHEET_BG = Color.parseColor("#0B0B0E");
-    public static final int DARK_SHEET_STROKE = Color.parseColor("#222228");
-    public static final int DARK_BORDER = Color.parseColor("#222228");
-    public static final int DARK_SEARCH_BG = Color.parseColor("#141418");
-    public static final int DARK_SEARCH_BORDER = Color.parseColor("#2A2A32");
+    private static final int DARK_BAR = Color.parseColor("#000000");
+    private static final int DARK_SHEET_BG = Color.parseColor("#0B0B0E");
+    private static final int DARK_SHEET_STROKE = Color.parseColor("#222228");
+    private static final int DARK_BORDER = Color.parseColor("#222228");
+    private static final int DARK_SEARCH_BG = Color.parseColor("#141418");
+    private static final int DARK_SEARCH_BORDER = Color.parseColor("#2A2A32");
     public static final int DARK_TEXT = Color.parseColor("#EDEDEF");
-    public static final int DARK_MUTED = Color.parseColor("#8A8A93");
-    public static final int DARK_ICON = Color.parseColor("#D4D4D8");
-    public static final int DARK_ICON_DISABLED = Color.parseColor("#3F3F46");
+    private static final int DARK_MUTED = Color.parseColor("#8A8A93");
+    private static final int DARK_ICON = Color.parseColor("#D4D4D8");
+    private static final int DARK_ICON_DISABLED = Color.parseColor("#3F3F46");
     public static final int DARK_ACCENT = Color.parseColor("#00E68A");
-    public static final int DARK_MENU_ITEM_BG = Color.parseColor("#151519");
+    private static final int DARK_MENU_ITEM_BG = Color.parseColor("#151519");
 
     // =====================================================================
     // 5. Semantic Accent & Status Colors
@@ -133,8 +133,8 @@ public final class AcidTheme {
     /** Modal scrim behind bottom sheets and dialogs. */
     public static final int SCRIM = Color.parseColor("#88000000");
     /** Takeover banner background. */
-    public static final int TAKEOVER_BG = Color.parseColor("#FFFBEB");
-    public static final int DARK_TAKEOVER_BG = Color.parseColor("#261B06");
+    private static final int TAKEOVER_BG = Color.parseColor("#FFFBEB");
+    private static final int DARK_TAKEOVER_BG = Color.parseColor("#261B06");
     /** Floating HUD label background above the web view. */
     public static final int OVERLAY_LABEL_BG = Color.parseColor("#E60A0E14");
 
@@ -171,10 +171,10 @@ public final class AcidTheme {
     };
 
     // Floating agent HUD panel and code panels
-    public static final int LIGHT_PANEL_BG = Color.parseColor("#F8FAFC");
-    public static final int DARK_PANEL_BG = Color.parseColor("#0E0E12");
-    public static final int LIGHT_PANEL_BORDER = Color.parseColor("#CBD5E1");
-    public static final int DARK_PANEL_BORDER = Color.parseColor("#2A2A32");
+    private static final int LIGHT_PANEL_BG = Color.parseColor("#F8FAFC");
+    private static final int DARK_PANEL_BG = Color.parseColor("#0E0E12");
+    private static final int LIGHT_PANEL_BORDER = Color.parseColor("#CBD5E1");
+    private static final int DARK_PANEL_BORDER = Color.parseColor("#2A2A32");
 
     // Markdown code blocks & tables
     private static final int LIGHT_CODE_BLOCK_BG = Color.parseColor("#1E293B");
@@ -187,7 +187,7 @@ public final class AcidTheme {
     public static final int DARK_INLINE_CODE_FG = Color.parseColor("#38BDF8");
     public static final int DARK_CODE_TEXT = Color.parseColor("#E2E8F0");
 
-    public static final int DARK_TEXT_SECONDARY = Color.parseColor("#A1A1AA");
+    private static final int DARK_TEXT_SECONDARY = Color.parseColor("#A1A1AA");
 
     // =====================================================================
     // 6. Semantic Color Accessors

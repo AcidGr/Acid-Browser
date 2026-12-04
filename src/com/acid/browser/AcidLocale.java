@@ -876,13 +876,10 @@ public final class AcidLocale {
         EN_MAP.put("自定义搜索引擎地址", "Custom Search URL");
         EN_MAP.put("自定义搜索 URL 不能为空", "Custom search URL cannot be empty");
         EN_MAP.put("已保存自定义搜索引擎", "Custom search engine saved");
-        EN_MAP.put("百度 (Baidu)", "Baidu");
-        EN_MAP.put("必应 (Bing)", "Bing");
         EN_MAP.put("自定义", "Custom");
         EN_MAP.put("主页设置", "Homepage");
         EN_MAP.put("选择主页类型", "Select Homepage");
         EN_MAP.put("Acid 默认首页", "Acid Default Home");
-        EN_MAP.put("空白页 (about:blank)", "Blank Page (about:blank)");
         EN_MAP.put("自定义网址", "Custom URL");
         EN_MAP.put("自定义主页网址", "Custom Homepage URL");
         EN_MAP.put("主页网址不能为空", "Homepage URL cannot be empty");

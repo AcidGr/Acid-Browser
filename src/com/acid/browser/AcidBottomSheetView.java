@@ -156,10 +156,6 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
             mNearBottomThresholdPx = Math.max(0, thresholdPx);
         }
 
-        int getMaxHeightPx() {
-            return mMaxHeightPx;
-        }
-
         boolean setMaxHeightPxNoRelayout(int maxPx) {
             if (mMaxHeightPx != maxPx) {
                 mMaxHeightPx = maxPx;

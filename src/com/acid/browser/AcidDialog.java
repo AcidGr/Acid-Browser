@@ -86,10 +86,6 @@ public final class AcidDialog {
     private String mNegativeText = null;
     private OnActionListener mNegativeListener = null;
 
-    private String mNeutralText = null;
-    private boolean mNeutralDanger = false;
-    private OnActionListener mNeutralListener = null;
-
     private DialogInterface.OnCancelListener mCancelListener = null;
     private DialogInterface.OnDismissListener mDismissListener = null;
     private boolean mCancelable = true;
@@ -158,13 +154,6 @@ public final class AcidDialog {
     public AcidDialog setNegativeButton(String text, OnActionListener listener) {
         mNegativeText = text;
         mNegativeListener = listener;
-        return this;
-    }
-
-    public AcidDialog setNeutralButton(String text, boolean danger, OnActionListener listener) {
-        mNeutralText = text;
-        mNeutralDanger = danger;
-        mNeutralListener = listener;
         return this;
     }
 
@@ -275,8 +264,7 @@ public final class AcidDialog {
 
         // 3. Action Buttons Footer
         boolean hasButtons = !TextUtils.isEmpty(mPositiveText)
-            || !TextUtils.isEmpty(mNegativeText)
-            || !TextUtils.isEmpty(mNeutralText);
+            || !TextUtils.isEmpty(mNegativeText);
 
         if (hasButtons) {
             LinearLayout footer = new LinearLayout(mContext);
@@ -287,23 +275,6 @@ public final class AcidDialog {
             );
             fLp.topMargin = AcidTheme.dp(mContext, 14);
             card.addView(footer, fLp);
-
-            if (!TextUtils.isEmpty(mNeutralText)) {
-                int col = mNeutralDanger ? AcidTheme.COLOR_RED : AcidTheme.muted(mDark);
-                TextView btnNeutral = AcidWidgets.secondaryButton(mContext, mDark, mNeutralText, col, new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        AcidTheme.hideKeyboard(v);
-                        boolean close = (mNeutralListener == null) || mNeutralListener.onAction(dialog);
-                        if (close) dialog.dismiss();
-                    }
-                });
-                LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                );
-                nLp.rightMargin = AcidTheme.dp(mContext, 8);
-                footer.addView(btnNeutral, nLp);
-            }
 
             View spacer = new View(mContext);
             footer.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
