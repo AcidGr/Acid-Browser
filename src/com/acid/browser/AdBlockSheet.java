@@ -51,22 +51,6 @@ public class AdBlockSheet extends AcidBottomSheetView {
         setRootPage(buildAdBlockPage());
     }
 
-    @Override
-    public void show() {
-        if (getPageDepth() == 0) {
-            setRootPage(buildAdBlockPage());
-        } else {
-            refreshActivePage();
-        }
-        super.show();
-    }
-
-    public void renderContent() {
-        mDraftSubUrl = null;
-        mDraftCustomRules = null;
-        setRootPage(buildAdBlockPage());
-    }
-
     private SheetPage buildAdBlockPage() {
         return new SheetPage("广告拦截", new PageRenderer() {
             @Override

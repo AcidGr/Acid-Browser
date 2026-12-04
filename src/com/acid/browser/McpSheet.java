@@ -54,16 +54,6 @@ public class McpSheet extends AcidBottomSheetView {
         setRootPage(buildMcpPage());
     }
 
-    @Override
-    public void show() {
-        if (getPageDepth() == 0) {
-            setRootPage(buildMcpPage());
-        } else {
-            refreshActivePage();
-        }
-        super.show();
-    }
-
     public void renderContent() {
         setRootPage(buildMcpPage());
     }

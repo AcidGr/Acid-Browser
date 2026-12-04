@@ -200,7 +200,6 @@ public class AcidDownloader {
             return false;
         }
         final List<HttpURLConnection> connsToAbort;
-        final String cpJson;
         final int pauseGen;
         synchronized (task) {
             if (task.status != DownloadTask.STATUS_RUNNING && task.status != DownloadTask.STATUS_PENDING) {
@@ -210,13 +209,20 @@ public class AcidDownloader {
             task.status = DownloadTask.STATUS_PAUSED;
             pauseGen = task.nextGeneration();
             connsToAbort = task.drainActiveConnections();
-            cpJson = task.buildCheckpointJson();
         }
         Future<?> f = AcidAsync.runSerialized(new Runnable() {
             @Override
             public void run() {
                 DownloadTask.disconnectConnections(connsToAbort);
-                task.writeSnapshotCheckpointForState(cpJson, pauseGen, DownloadTask.STATUS_PAUSED);
+                String cpJson = null;
+                synchronized (task) {
+                    if (task.getGeneration() == pauseGen && task.status == DownloadTask.STATUS_PAUSED) {
+                        cpJson = task.buildCheckpointJson();
+                    }
+                }
+                if (cpJson != null) {
+                    task.writeSnapshotCheckpointForState(cpJson, pauseGen, DownloadTask.STATUS_PAUSED);
+                }
             }
         });
         task.setPendingCheckpointFuture(f);

@@ -248,6 +248,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testThreeStateThemeModeAndLegacyMigration(); }
         });
 
+        // 39. Priority-1 Perf & Smoothness Fixes (Bookmark Cache, Userscript Async Sync, Non-blocking Downloader Pause)
+        run("39. Priority-1 Perf Fixes: BookmarkRepository Cache, Userscript Async Sync & Non-Blocking Pause/Resume", new TestCase() {
+            @Override public void execute() throws Exception { testPriority1PerfAndResponsivenessFixes(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -6857,6 +6862,235 @@ public final class TestRunner {
                     "EN translation for theme switched toast");
             } finally {
                 AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
+            }
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(dir);
+        }
+    }
+
+    static void testPriority1PerfAndResponsivenessFixes() throws Exception {
+        File dir = new File("build/test_s39_perf");
+        SkillStorageVault.deleteRecursiveSafe(dir);
+        dir.mkdirs();
+        try {
+            // 1. BookmarkRepository cache coherence (cache hit, mutation invalidation, external prefs change)
+            InMemoryPrefs bmPrefs = new InMemoryPrefs();
+            File bmJson = new File(dir, "bookmarks.json");
+            BookmarkRepository bmRepo = new BookmarkRepository(null, bmPrefs, bmJson);
+            List<BrowserDataStore.EntryItem> initList = bmRepo.loadBookmarks();
+            assertEquals(Integer.valueOf(6), Integer.valueOf(initList.size()),
+                "Initial bookmark seed loads 6 defaults");
+            // Mutate returned defensive copy; cache must remain unaffected
+            initList.clear();
+            List<BrowserDataStore.EntryItem> cachedSecond = bmRepo.loadBookmarks();
+            assertEquals(Integer.valueOf(6), Integer.valueOf(cachedSecond.size()),
+                "Mutating returned list does not corrupt BookmarkRepository cache");
+
+            bmRepo.addBookmark("Cache Test", "https://cache-hit.example.com", "Dev");
+            List<BrowserDataStore.EntryItem> afterAdd = bmRepo.loadBookmarks();
+            assertEquals(Integer.valueOf(7), Integer.valueOf(afterAdd.size()),
+                "addBookmark updates in-memory cache immediately");
+            assertEquals("https://cache-hit.example.com", afterAdd.get(0).url,
+                "Newly added bookmark sits at index 0 in cached list");
+
+            // External SharedPreferences write must bypass stale cache
+            bmPrefs.edit().putString(BookmarkRepository.PREF_BOOKMARKS,
+                "[{\"title\":\"External\",\"url\":\"https://external.example.com\"}]").apply();
+            List<BrowserDataStore.EntryItem> afterExternal = bmRepo.loadBookmarks();
+            assertEquals(Integer.valueOf(1), Integer.valueOf(afterExternal.size()),
+                "External prefs modification invalidates cached bookmarks");
+            assertEquals("https://external.example.com", afterExternal.get(0).url,
+                "External bookmark loaded accurately");
+
+            // 2. UserscriptManager.syncFromDiskIfChangedAsync skips unchanged disk & reloads when changed
+            File usWorkspace = new File(dir, "us_ws");
+            usWorkspace.mkdirs();
+            UserscriptManager usMgr = new UserscriptManager(usWorkspace);
+            File usDir = usMgr.getUserscriptsDir();
+            String scriptA = "// ==UserScript==\n// @name Script A\n// @match https://a.example/*\n// ==/UserScript==\nconsole.log('a');\n";
+            AcidIo.writeFileUtf8Safe(new File(usDir, "a.user.js"), scriptA);
+
+            List<UserscriptMeta> initialScripts = usMgr.getScripts();
+            assertEquals(Integer.valueOf(1), Integer.valueOf(initialScripts.size()),
+                "UserscriptManager loads initial script from disk");
+
+            final int[] changedCalls = new int[]{0};
+            usMgr.syncFromDiskIfChangedAsync(new Runnable() {
+                @Override
+                public void run() {
+                    changedCalls[0]++;
+                }
+            });
+            Thread.sleep(150L);
+            assertEquals(Integer.valueOf(0), Integer.valueOf(changedCalls[0]),
+                "Unchanged userscripts directory does not trigger UI refresh callback");
+
+            String scriptB = "// ==UserScript==\n// @name Script B\n// @match https://b.example/*\n// ==/UserScript==\nconsole.log('b');\n";
+            File fileB = new File(usDir, "b.user.js");
+            AcidIo.writeFileUtf8Safe(fileB, scriptB);
+            fileB.setLastModified(System.currentTimeMillis() + 5000L);
+
+            final CountDownLatch changedLatch = new CountDownLatch(1);
+            usMgr.syncFromDiskIfChangedAsync(new Runnable() {
+                @Override
+                public void run() {
+                    changedCalls[0]++;
+                    changedLatch.countDown();
+                }
+            });
+            assertTrue(changedLatch.await(3, TimeUnit.SECONDS),
+                "External disk change invokes syncFromDiskIfChangedAsync callback");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(changedCalls[0]),
+                "Callback invoked once for external userscript addition");
+            assertEquals(Integer.valueOf(2), Integer.valueOf(usMgr.getScripts().size()),
+                "Userscript cache reflects newly discovered disk script");
+
+            // 3. AcidDownloader.pause() + immediate resume() preserves checkpoint across async offload
+            final int totalSize = 131072; // 128 KB
+            final byte[] expectedBytes = new byte[totalSize];
+            for (int i = 0; i < totalSize; i++) {
+                expectedBytes[i] = (byte) ((i * 31 + 7) & 0xFF);
+            }
+            final java.util.concurrent.atomic.AtomicBoolean slowFirstGet = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final ServerSocket server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            final int port = server.getLocalPort();
+            Thread srvThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (!server.isClosed()) {
+                        try {
+                            final Socket sock = server.accept();
+                            Thread connThread = new Thread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        BufferedReader br = new BufferedReader(
+                                            new InputStreamReader(sock.getInputStream(), StandardCharsets.US_ASCII)
+                                        );
+                                        String reqLine = br.readLine();
+                                        if (reqLine == null) return;
+                                        String rangeHeader = null;
+                                        String line;
+                                        while ((line = br.readLine()) != null && !line.isEmpty()) {
+                                            if (line.toLowerCase(java.util.Locale.ROOT).startsWith("range:")) {
+                                                rangeHeader = line.substring(6).trim();
+                                            }
+                                        }
+                                        OutputStream os = sock.getOutputStream();
+                                        if (reqLine.startsWith("HEAD ")) {
+                                            String hdr = "HTTP/1.1 200 OK\r\n"
+                                                + "Content-Length: " + totalSize + "\r\n"
+                                                + "Accept-Ranges: bytes\r\n"
+                                                + "Connection: close\r\n\r\n";
+                                            os.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                                            os.flush();
+                                        } else {
+                                            int start = 0;
+                                            int end = totalSize - 1;
+                                            boolean isPartial = false;
+                                            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                                                String spec = rangeHeader.substring(6);
+                                                int dash = spec.indexOf('-');
+                                                if (dash > 0) {
+                                                    start = Integer.parseInt(spec.substring(0, dash).trim());
+                                                    String endStr = spec.substring(dash + 1).trim();
+                                                    if (!endStr.isEmpty()) {
+                                                        end = Math.min(totalSize - 1, Integer.parseInt(endStr));
+                                                    }
+                                                    isPartial = true;
+                                                }
+                                            }
+                                            int len = Math.max(0, end - start + 1);
+                                            String hdr = (isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n")
+                                                + (isPartial ? ("Content-Range: bytes " + start + "-" + end + "/" + totalSize + "\r\n") : "")
+                                                + "Content-Length: " + len + "\r\n"
+                                                + "Accept-Ranges: bytes\r\n"
+                                                + "Connection: close\r\n\r\n";
+                                            os.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                                            if (slowFirstGet.get()) {
+                                                int firstChunk = Math.min(len, 4096);
+                                                if (firstChunk > 0) {
+                                                    os.write(expectedBytes, start, firstChunk);
+                                                    os.flush();
+                                                }
+                                                try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
+                                            } else if (len > 0) {
+                                                os.write(expectedBytes, start, len);
+                                                os.flush();
+                                            }
+                                        }
+                                    } catch (Exception ignored) {
+                                    } finally {
+                                        try { sock.close(); } catch (Exception ignored) {}
+                                    }
+                                }
+                            });
+                            connThread.setDaemon(true);
+                            connThread.start();
+                        } catch (Exception ignored) {
+                            break;
+                        }
+                    }
+                }
+            });
+            srvThread.setDaemon(true);
+            srvThread.start();
+
+            File dlDir = new File(dir, "dl");
+            dlDir.mkdirs();
+            AcidDownloader downloader = new AcidDownloader();
+            final CountDownLatch progressLatch = new CountDownLatch(1);
+            final CountDownLatch pausedLatch = new CountDownLatch(1);
+            final CountDownLatch completedLatch = new CountDownLatch(1);
+            final String[] errHolder = new String[1];
+            AcidDownloader.DownloaderListener dlListener = new AcidDownloader.DownloaderListener() {
+                @Override public void onTaskStarted(DownloadTask task) {}
+                @Override public void onTaskProgress(DownloadTask task) {
+                    if (task.downloadedBytes > 0) {
+                        progressLatch.countDown();
+                    }
+                }
+                @Override public void onTaskPaused(DownloadTask task) {
+                    pausedLatch.countDown();
+                }
+                @Override public void onTaskCompleted(DownloadTask task) {
+                    completedLatch.countDown();
+                }
+                @Override public void onTaskFailed(DownloadTask task, String error) {
+                    errHolder[0] = error;
+                    completedLatch.countDown();
+                }
+            };
+            downloader.addListener(dlListener);
+            try {
+                DownloadTask dlTask = downloader.enqueue(
+                    9901L,
+                    "http://127.0.0.1:" + port + "/payload.bin",
+                    "payload.bin",
+                    "application/octet-stream",
+                    dlDir,
+                    null
+                );
+                assertTrue(progressLatch.await(5, TimeUnit.SECONDS),
+                    "Download receives initial bytes before pause");
+                assertTrue(downloader.pause(dlTask.id), "pause() succeeds on running task");
+                assertTrue(pausedLatch.await(2, TimeUnit.SECONDS), "onTaskPaused fires immediately");
+
+                // Switch server to fast mode and immediately resume while checkpoint write may be in flight
+                slowFirstGet.set(false);
+                assertTrue(downloader.resume(dlTask.id), "Immediate resume() after pause succeeds");
+                assertTrue(completedLatch.await(8, TimeUnit.SECONDS),
+                    "Resumed download completes within timeout");
+                assertEquals(null, errHolder[0], "Resumed download completes without error");
+                byte[] actualBytes = AcidIo.readBytesCapped(
+                    new FileInputStream(new File(dlDir, "payload.bin")),
+                    totalSize + 1024
+                );
+                assertTrue(Arrays.equals(expectedBytes, actualBytes),
+                    "Downloaded bytes match expected 128KB payload after pause/resume");
+            } finally {
+                downloader.removeListener(dlListener);
+                try { server.close(); } catch (Exception ignored) {}
             }
         } finally {
             SkillStorageVault.deleteRecursiveSafe(dir);

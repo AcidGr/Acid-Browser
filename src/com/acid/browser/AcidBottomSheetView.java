@@ -766,6 +766,19 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
         }
     }
 
+    /**
+     * Shows a suspended parent sheet and refreshes its active page in a single render pass.
+     */
+    void showAndRefresh() {
+        setVisibility(View.VISIBLE);
+        mNeedsRenderOnShow = false;
+        refreshActivePage();
+        bringToFront();
+        for (LifecycleObserver obs : mObservers) {
+            obs.onSheetShown(this);
+        }
+    }
+
     @Override
     public void dismiss() {
         if (getVisibility() == View.VISIBLE) {

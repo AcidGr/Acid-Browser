@@ -65,6 +65,7 @@ public class UserscriptManager {
      */
     private final List<UserscriptMeta> mScripts = new ArrayList<UserscriptMeta>();
     private boolean mCacheLoaded = false;
+    private String mCacheDirFingerprint = "";
 
     public UserscriptManager(Context context) {
         mContext = context.getApplicationContext();
@@ -383,11 +384,75 @@ public class UserscriptManager {
         invalidateCache();
     }
 
+    private static String buildDirFingerprint(File[] files) {
+        if (files == null || files.length == 0) return "";
+        List<File> jsFiles = new ArrayList<File>(files.length);
+        for (int i = 0; i < files.length; i++) {
+            File f = files[i];
+            if (f != null && f.isFile() && f.getName().endsWith(".js")) {
+                jsFiles.add(f);
+            }
+        }
+        if (jsFiles.isEmpty()) return "";
+        Collections.sort(jsFiles, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return a.getName().compareTo(b.getName());
+            }
+        });
+        StringBuilder sb = new StringBuilder(jsFiles.size() * 40);
+        for (int i = 0; i < jsFiles.size(); i++) {
+            File f = jsFiles.get(i);
+            sb.append(f.getName()).append(':').append(f.length()).append(':').append(f.lastModified()).append(';');
+        }
+        return sb.toString();
+    }
+
+    private String computeDirFingerprint() {
+        return buildDirFingerprint(mUserscriptsDir != null ? mUserscriptsDir.listFiles() : null);
+    }
+
+    /**
+     * Checks the userscripts directory off the UI thread and reloads the parsed script cache only
+     * when files on disk were added, removed, or modified externally.
+     */
+    public AcidAsync.Handle syncFromDiskIfChangedAsync(final Runnable onChangedOnMain) {
+        return AcidAsync.run(
+            new AcidAsync.Task<Boolean>() {
+                @Override
+                public Boolean execute() {
+                    String currentFp = computeDirFingerprint();
+                    synchronized (mScripts) {
+                        if (mCacheLoaded && currentFp.equals(mCacheDirFingerprint)) {
+                            return Boolean.FALSE;
+                        }
+                    }
+                    invalidateCache();
+                    loadedScripts();
+                    return Boolean.TRUE;
+                }
+            },
+            new AcidAsync.Callback<Boolean>() {
+                @Override
+                public void onSuccess(Boolean changed) {
+                    if (Boolean.TRUE.equals(changed) && onChangedOnMain != null) {
+                        onChangedOnMain.run();
+                    }
+                }
+
+                @Override
+                public void onError(Exception error) {
+                    Log.w(TAG, "Async userscript disk sync failed", error);
+                }
+            }
+        );
+    }
+
     private List<UserscriptMeta> loadedScripts() {
         synchronized (mScripts) {
             if (!mCacheLoaded) {
                 mScripts.clear();
-                File[] files = mUserscriptsDir.listFiles();
+                File[] files = mUserscriptsDir != null ? mUserscriptsDir.listFiles() : null;
                 if (files != null) {
                     for (File f : files) {
                         if (!f.isFile() || !f.getName().endsWith(".js")) continue;
@@ -402,6 +467,7 @@ public class UserscriptManager {
                         return a.fileName.compareTo(b.fileName);
                     }
                 });
+                mCacheDirFingerprint = buildDirFingerprint(files);
                 mCacheLoaded = true;
             }
             return new ArrayList<UserscriptMeta>(mScripts);

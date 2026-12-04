@@ -16,8 +16,27 @@
     let documentRevision = 1;
     let lastMutationTime = Date.now();
     let somEnabled = false;
+    let somRefreshTimer = null;
     let desktopSpoofEnabled = false;
     let viewportObserver = null;
+
+    function cancelPendingSomRefresh() {
+        if (somRefreshTimer !== null) {
+            clearTimeout(somRefreshTimer);
+            somRefreshTimer = null;
+        }
+    }
+
+    function scheduleSomRefresh(delayMs) {
+        if (!somEnabled) return;
+        cancelPendingSomRefresh();
+        somRefreshTimer = setTimeout(() => {
+            somRefreshTimer = null;
+            if (somEnabled) {
+                observe({ includeSom: true });
+            }
+        }, delayMs || 350);
+    }
 
     // 3. Track DOM mutations for postcondition verification and DOM quiet checks
     try {
@@ -530,6 +549,7 @@
 
     // 7. Main Observation Function
     function observe(options) {
+        cancelPendingSomRefresh();
         options = options || {};
         const offset = typeof options.offset === 'number' && options.offset >= 0 ? Math.floor(options.offset) : 0;
         const limit = typeof options.limit === 'number' && options.limit > 0 ? Math.floor(options.limit) :
@@ -1465,9 +1485,7 @@
             el.dispatchEvent(new MouseEvent('click', opts));
         }
 
-        if (somEnabled) {
-            setTimeout(() => observe({ includeSom: true }), 120);
-        }
+        scheduleSomRefresh(350);
 
         const revAfter = documentRevision;
         const urlAfter = location.href;
@@ -1752,9 +1770,7 @@
             }
         }
 
-        if (somEnabled) {
-            setTimeout(() => observe({ includeSom: true }), 100);
-        }
+        scheduleSomRefresh(350);
 
         return {
             ok: true,
@@ -1876,9 +1892,7 @@
             }
         }
 
-        if (somEnabled) {
-            setTimeout(() => observe({ includeSom: true }), 100);
-        }
+        scheduleSomRefresh(350);
 
         return {
             ok: true,
@@ -1894,6 +1908,7 @@
         if (somEnabled) {
             return observe({ includeSom: true });
         } else {
+            cancelPendingSomRefresh();
             clearSomOverlay();
             return { ok: true, somEnabled: false };
         }

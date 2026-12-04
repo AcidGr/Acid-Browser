@@ -35,6 +35,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Coordinates browser downloads across the built-in multi-threaded {@link AcidDownloader}
@@ -61,6 +62,7 @@ public class DownloadCoordinator {
     private final AtomicBoolean mSyncInFlight = new AtomicBoolean(false);
     private static final long PERSIST_THROTTLE_MS = 1500L;
     private long mLastPersistTimeMs = 0L;
+    private final AtomicLong mPersistSeq = new AtomicLong(0L);
 
     public DownloadCoordinator(Context context, BrowserDataStore dataStore) {
         this(context, dataStore, null);
@@ -484,6 +486,41 @@ public class DownloadCoordinator {
         return mDownloader;
     }
 
+    /** Must be called while holding {@code mDownloads} lock. */
+    private void schedulePersistDownloadsLocked() {
+        final BrowserDataStore store = mDataStore;
+        if (store == null) return;
+        final List<DownloadItem> snapshot = new ArrayList<DownloadItem>(mDownloads.size());
+        for (int i = 0; i < mDownloads.size(); i++) {
+            DownloadItem src = mDownloads.get(i);
+            if (src == null) continue;
+            DownloadItem copy = new DownloadItem(
+                src.downloadId,
+                src.fileName,
+                src.url,
+                src.mimeType,
+                src.contentLength,
+                src.downloadedBytes,
+                src.status,
+                src.timestamp
+            );
+            copy.isSystemDownload = src.isSystemDownload;
+            snapshot.add(copy);
+        }
+        final long seq = mPersistSeq.incrementAndGet();
+        if (AcidAsync.isMainThread()) {
+            AcidAsync.runSerialized(new Runnable() {
+                @Override
+                public void run() {
+                    if (seq < mPersistSeq.get()) return;
+                    store.saveDownloads(snapshot);
+                }
+            });
+        } else {
+            store.saveDownloads(snapshot);
+        }
+    }
+
     private void updateDownloadItemFromTask(DownloadTask task, boolean forcePersist) {
         if (task == null) return;
         boolean changed = false;
@@ -515,7 +552,7 @@ public class DownloadCoordinator {
                 long now = System.currentTimeMillis();
                 if (forcePersist || statusChanged || (now - mLastPersistTimeMs >= PERSIST_THROTTLE_MS)) {
                     mLastPersistTimeMs = now;
-                    mDataStore.saveDownloads(mDownloads);
+                    schedulePersistDownloadsLocked();
                 }
             }
         }
@@ -738,7 +775,7 @@ public class DownloadCoordinator {
             }
             mDownloads.add(0, savedItem);
             if (mDataStore != null) {
-                mDataStore.saveDownloads(mDownloads);
+                schedulePersistDownloadsLocked();
             }
         }
 
@@ -860,7 +897,7 @@ public class DownloadCoordinator {
             synchronized (mDownloads) {
                 mDownloads.add(0, item);
                 if (mDataStore != null) {
-                    mDataStore.saveDownloads(mDownloads);
+                    schedulePersistDownloadsLocked();
                 }
             }
 
@@ -871,7 +908,7 @@ public class DownloadCoordinator {
                 synchronized (mDownloads) {
                     mDownloads.remove(item);
                     if (mDataStore != null) {
-                        mDataStore.saveDownloads(mDownloads);
+                        schedulePersistDownloadsLocked();
                     }
                 }
                 throw enqueueErr;

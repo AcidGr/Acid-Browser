@@ -188,16 +188,15 @@ public class BrowserDataStore {
         if (mWorkspaceDir == null || mContext == null) return;
         File homepageDir = new File(mWorkspaceDir, "homepage");
         File targetIndex = new File(homepageDir, "index.html");
-        boolean shouldSync = !targetIndex.exists() || targetIndex.length() == 0;
-        if (!shouldSync) {
-            String existing = AcidIo.readFileUtf8OrEmpty(targetIndex, 256 * 1024);
-            if (existing.contains("<!-- ACID_DEFAULT_HOMEPAGE -->") || existing.contains("id=\"quote-text\">你可以让Agent帮你自定义主页</div>")) {
-                shouldSync = true;
-            }
-        }
+        String existing = (targetIndex.exists() && targetIndex.length() > 0)
+            ? AcidIo.readFileUtf8OrEmpty(targetIndex, 256 * 1024)
+            : "";
+        boolean shouldSync = existing.isEmpty()
+            || existing.contains("<!-- ACID_DEFAULT_HOMEPAGE -->")
+            || existing.contains("id=\"quote-text\">你可以让Agent帮你自定义主页</div>");
         if (shouldSync) {
             String html = AcidIo.readAssetUtf8OrEmpty(mContext, "homepage/index.html");
-            if (!html.isEmpty()) {
+            if (!html.isEmpty() && !html.equals(existing)) {
                 AcidIo.writeFileUtf8Safe(targetIndex, html);
             }
         }

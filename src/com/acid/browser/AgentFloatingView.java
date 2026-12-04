@@ -11,6 +11,7 @@ import android.os.Build;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -94,7 +95,7 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
     private AcidIcons.BadgeButton mBtnAgentSendStop;
     private final List<AgentAttachmentHelper.AttachmentItem> mPendingAttachments =
         new ArrayList<AgentAttachmentHelper.AttachmentItem>();
-    private final Map<String, Bitmap> mAttachmentThumbCache = new HashMap<String, Bitmap>();
+    private final LruCache<String, Bitmap> mAttachmentThumbCache = new LruCache<String, Bitmap>(32);
     private AcidAsync.Handle mActiveImportHandle = null;
     private boolean mIsImportingAttachments = false;
     private int mPendingGeneration = 0;
@@ -260,6 +261,16 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         } else {
             mDrawerPanel.setTranslationY(finalY);
         }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (mActiveImportHandle != null) {
+            mActiveImportHandle.cancel();
+            mActiveImportHandle = null;
+        }
+        mAttachmentThumbCache.evictAll();
+        super.onDetachedFromWindow();
     }
 
     private LinearLayout buildInspectorDrawer() {
@@ -884,20 +895,7 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
                 ));
 
                 if (att.isImage && wsDir != null && !att.relativePath.isEmpty()) {
-                    Bitmap thumb = loadCachedThumb(new File(wsDir, att.relativePath), AcidTheme.dp(ctx, 36));
-                    if (thumb != null) {
-                        ImageView iv = new ImageView(ctx);
-                        iv.setImageBitmap(thumb);
-                        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(AcidTheme.dp(ctx, 34), AcidTheme.dp(ctx, 34));
-                        ivLp.rightMargin = AcidTheme.dp(ctx, 7);
-                        attRow.addView(iv, ivLp);
-                    } else {
-                        AcidIcons.SvgIconView ic = new AcidIcons.SvgIconView(ctx, AcidIcons.ICON_FILE_IMAGE, Color.WHITE, 18);
-                        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                        icLp.rightMargin = AcidTheme.dp(ctx, 6);
-                        attRow.addView(ic, icLp);
-                    }
+                    bindAttachmentThumb(attRow, wsDir, att.relativePath, 36, 34, 7, Color.WHITE);
                 } else {
                     int iconId = AgentAttachmentHelper.resolveIconForAttachment(att);
                     AcidIcons.SvgIconView ic = new AcidIcons.SvgIconView(ctx, iconId, Color.WHITE, 18);
@@ -1360,34 +1358,51 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
 
         private AcidSessionStore.UiMessageItem mLastBoundItem;
         private boolean mLastBoundDark;
+        private Boolean mStyledDark = null;
+        private Boolean mStyledEn = null;
+        private int mStyledStatus = -1;
+        private String mStyledToolName = null;
+        private String mLastSummary = null;
+        private Boolean mStyledDetailDark = null;
+        private String mLastArgsText = null;
+        private String mLastResText = null;
 
         public void bind(AcidSessionStore.UiMessageItem item, boolean dark) {
             mLastBoundItem = item;
             mLastBoundDark = dark;
             Context ctx = getContext();
-            int cardBg = AcidTheme.raised(dark);
-            int borderCol = AcidTheme.raisedBorder(dark);
-            int textCol = AcidTheme.text(dark);
-            int mutedCol = AcidTheme.muted(dark);
-            int accent = AcidTheme.accent(dark);
+            boolean themeChanged = (mStyledDark == null || mStyledDark.booleanValue() != dark);
+            boolean en = AcidLocale.isEn();
+            boolean langChanged = (mStyledEn == null || mStyledEn.booleanValue() != en);
 
-            rootView.setBackground(AcidTheme.cardBorderBg(ctx, cardBg, borderCol, 1, AcidTheme.RADIUS_CONTROL));
+            int accent = AcidTheme.accent(dark);
+            if (themeChanged) {
+                int cardBg = AcidTheme.raised(dark);
+                int borderCol = AcidTheme.raisedBorder(dark);
+                int textCol = AcidTheme.text(dark);
+                int mutedCol = AcidTheme.muted(dark);
+                rootView.setBackground(AcidTheme.cardBorderBg(ctx, cardBg, borderCol, 1, AcidTheme.RADIUS_CONTROL));
+                mTvSummary.setTextColor(textCol);
+                mChevron.setColor(mutedCol);
+            }
 
             String tName = item.toolName != null ? item.toolName : "tool";
-            int iconId = AcidIcons.ICON_GLOBE;
-            int toolColor = accent;
-            if ("bash".equals(tName)) {
-                iconId = AcidIcons.ICON_TERMINAL;
-                toolColor = AcidTheme.COLOR_PURPLE;
-            } else if ("read".equals(tName) || "write".equals(tName) || "edit".equals(tName)) {
-                iconId = AcidIcons.ICON_FILE;
-                toolColor = AcidTheme.COLOR_BLUE;
+            if (themeChanged || !tName.equals(mStyledToolName)) {
+                int iconId = AcidIcons.ICON_GLOBE;
+                int toolColor = accent;
+                if ("bash".equals(tName)) {
+                    iconId = AcidIcons.ICON_TERMINAL;
+                    toolColor = AcidTheme.COLOR_PURPLE;
+                } else if ("read".equals(tName) || "write".equals(tName) || "edit".equals(tName)) {
+                    iconId = AcidIcons.ICON_FILE;
+                    toolColor = AcidTheme.COLOR_BLUE;
+                }
+                mToolIcon.setIcon(iconId);
+                mToolIcon.setColor(toolColor);
+                mTvToolName.setText(tName);
+                mTvToolName.setTextColor(toolColor);
+                mStyledToolName = tName;
             }
-            mToolIcon.setIcon(iconId);
-            mToolIcon.setColor(toolColor);
-
-            mTvToolName.setText(tName);
-            mTvToolName.setTextColor(toolColor);
 
             String summaryText = item.toolSummary != null ? item.toolSummary : "";
             if (summaryText.startsWith("加载技能 · ")
@@ -1395,31 +1410,39 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
                     || "正在准备参数...".equals(summaryText)) {
                 summaryText = AcidLocale.tr(summaryText);
             }
-            mTvSummary.setText(summaryText);
-            mTvSummary.setTextColor(textCol);
-
-            if (item.isRunning) {
-                mTvStatusBadge.setText(AcidLocale.tr("执行中"));
-                mTvStatusBadge.setTextColor(AcidTheme.COLOR_AMBER);
-                mTvStatusBadge.setBackground(AcidTheme.pillBg(
-                    ctx, AcidTheme.softTint(AcidTheme.COLOR_AMBER, 30), AcidTheme.COLOR_AMBER, AcidTheme.RADIUS_BADGE
-                ));
-            } else if (item.isError) {
-                int errCol = AcidTheme.COLOR_RED;
-                mTvStatusBadge.setText(AcidLocale.tr("失败"));
-                mTvStatusBadge.setTextColor(errCol);
-                mTvStatusBadge.setBackground(AcidTheme.pillBg(
-                    ctx, AcidTheme.softTint(errCol, 30), errCol, AcidTheme.RADIUS_BADGE
-                ));
-            } else {
-                mTvStatusBadge.setText(AcidLocale.tr("完成"));
-                mTvStatusBadge.setTextColor(accent);
-                mTvStatusBadge.setBackground(AcidTheme.pillBg(
-                    ctx, AcidTheme.softTint(accent, 26), 0, AcidTheme.RADIUS_BADGE
-                ));
+            if (!summaryText.equals(mLastSummary)) {
+                mTvSummary.setText(summaryText);
+                mLastSummary = summaryText;
             }
 
-            mChevron.setColor(mutedCol);
+            int statusCode = item.isRunning ? 0 : (item.isError ? 1 : 2);
+            if (statusCode != mStyledStatus || themeChanged || langChanged) {
+                if (statusCode == 0) {
+                    mTvStatusBadge.setText(AcidLocale.tr("执行中"));
+                    mTvStatusBadge.setTextColor(AcidTheme.COLOR_AMBER);
+                    mTvStatusBadge.setBackground(AcidTheme.pillBg(
+                        ctx, AcidTheme.softTint(AcidTheme.COLOR_AMBER, 30), AcidTheme.COLOR_AMBER, AcidTheme.RADIUS_BADGE
+                    ));
+                } else if (statusCode == 1) {
+                    int errCol = AcidTheme.COLOR_RED;
+                    mTvStatusBadge.setText(AcidLocale.tr("失败"));
+                    mTvStatusBadge.setTextColor(errCol);
+                    mTvStatusBadge.setBackground(AcidTheme.pillBg(
+                        ctx, AcidTheme.softTint(errCol, 30), errCol, AcidTheme.RADIUS_BADGE
+                    ));
+                } else {
+                    mTvStatusBadge.setText(AcidLocale.tr("完成"));
+                    mTvStatusBadge.setTextColor(accent);
+                    mTvStatusBadge.setBackground(AcidTheme.pillBg(
+                        ctx, AcidTheme.softTint(accent, 26), 0, AcidTheme.RADIUS_BADGE
+                    ));
+                }
+                mStyledStatus = statusCode;
+            }
+
+            mStyledDark = Boolean.valueOf(dark);
+            mStyledEn = Boolean.valueOf(en);
+
             if (mDetailContainer.getVisibility() == View.VISIBLE) {
                 bindDetails(item, dark);
             }
@@ -1427,18 +1450,24 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
 
         private void bindDetails(AcidSessionStore.UiMessageItem item, boolean dark) {
             Context ctx = getContext();
-            int mutedCol = AcidTheme.muted(dark);
-            mLblArgs.setTextColor(mutedCol);
-            mLblRes.setTextColor(mutedCol);
-            mTvArgsCode.setBackground(AcidTheme.pillBg(ctx, AcidTheme.codeBlockBg(dark), AcidTheme.codeBlockBorder(dark), AcidTheme.RADIUS_BADGE));
-            mTvResultCode.setBackground(AcidTheme.pillBg(ctx, AcidTheme.codeBlockBg(dark), AcidTheme.codeBlockBorder(dark), AcidTheme.RADIUS_BADGE));
+            if (mStyledDetailDark == null || mStyledDetailDark.booleanValue() != dark) {
+                int mutedCol = AcidTheme.muted(dark);
+                mLblArgs.setTextColor(mutedCol);
+                mLblRes.setTextColor(mutedCol);
+                mTvArgsCode.setBackground(AcidTheme.pillBg(ctx, AcidTheme.codeBlockBg(dark), AcidTheme.codeBlockBorder(dark), AcidTheme.RADIUS_BADGE));
+                mTvResultCode.setBackground(AcidTheme.pillBg(ctx, AcidTheme.codeBlockBg(dark), AcidTheme.codeBlockBorder(dark), AcidTheme.RADIUS_BADGE));
+                mStyledDetailDark = Boolean.valueOf(dark);
+            }
             String argsText = item.toolArgsJson != null ? item.toolArgsJson : "{}";
             if (argsText.length() > 3500) {
                 argsText = argsText.substring(0, 3500) + (AcidLocale.isEn()
                     ? ("\n... [Truncated, " + item.toolArgsJson.length() + " chars total]")
                     : ("\n... [参数已截断，共 " + item.toolArgsJson.length() + " 字符]"));
             }
-            mTvArgsCode.setText(argsText);
+            if (!argsText.equals(mLastArgsText)) {
+                mTvArgsCode.setText(argsText);
+                mLastArgsText = argsText;
+            }
             String resText = item.toolResult != null ? item.toolResult : "";
             if ("正在执行...".equals(resText)
                 || "正在生成调用参数...".equals(resText)
@@ -1454,7 +1483,10 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
                     ? ("\n... [Truncated, " + item.toolResult.length() + " chars total]")
                     : ("\n... [内容已截断，共 " + item.toolResult.length() + " 字符]"));
             }
-            mTvResultCode.setText(resText);
+            if (!resText.equals(mLastResText)) {
+                mTvResultCode.setText(resText);
+                mLastResText = resText;
+            }
         }
     }
 
@@ -1685,21 +1717,88 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         );
     }
 
-    private Bitmap loadCachedThumb(File file, int targetPx) {
-        if (file == null || !file.exists()) return null;
-        String key = file.getAbsolutePath() + ":" + targetPx;
-        Bitmap cached = mAttachmentThumbCache.get(key);
-        if (cached != null && !cached.isRecycled()) {
-            return cached;
-        }
-        Bitmap decoded = AgentAttachmentHelper.decodeThumbnailBitmap(file, targetPx);
-        if (decoded != null) {
-            if (mAttachmentThumbCache.size() > 32) {
-                mAttachmentThumbCache.clear();
+    private static File resolveAttachmentFile(File wsDir, String relativePath) {
+        if (wsDir == null || relativePath == null || relativePath.isEmpty()) return null;
+        try {
+            String baseCanon = wsDir.getCanonicalPath();
+            File target = new File(wsDir, relativePath);
+            String targetCanon = target.getCanonicalPath();
+            if (targetCanon.startsWith(baseCanon + File.separator)) {
+                return new File(targetCanon);
             }
-            mAttachmentThumbCache.put(key, decoded);
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private void bindAttachmentThumb(
+        LinearLayout container,
+        final File wsDir,
+        final String relativePath,
+        int targetDp,
+        int viewDp,
+        int rightMarginDp,
+        int fallbackIconColor
+    ) {
+        final Context ctx = getContext();
+        final int targetPx = AcidTheme.dp(ctx, targetDp);
+        final int viewPx = AcidTheme.dp(ctx, viewDp);
+        final String cleanRel = relativePath != null ? relativePath.replace('\\', '/') : "";
+        final String cacheKey = (wsDir != null && !cleanRel.isEmpty() && !cleanRel.startsWith("/") && !cleanRel.contains(".."))
+            ? (wsDir.getAbsolutePath() + "/" + cleanRel + ":" + targetPx)
+            : null;
+        Bitmap cached = cacheKey != null ? mAttachmentThumbCache.get(cacheKey) : null;
+        if (cached != null && !cached.isRecycled()) {
+            ImageView iv = new ImageView(ctx);
+            iv.setImageBitmap(cached);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(viewPx, viewPx);
+            ivLp.rightMargin = AcidTheme.dp(ctx, rightMarginDp);
+            container.addView(iv, ivLp);
+            return;
         }
-        return decoded;
+
+        final FrameLayout slot = new FrameLayout(ctx);
+        LinearLayout.LayoutParams slotLp = new LinearLayout.LayoutParams(viewPx, viewPx);
+        slotLp.rightMargin = AcidTheme.dp(ctx, rightMarginDp);
+        AcidIcons.SvgIconView placeholder = new AcidIcons.SvgIconView(ctx, AcidIcons.ICON_FILE_IMAGE, fallbackIconColor, 18);
+        FrameLayout.LayoutParams phLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+        );
+        slot.addView(placeholder, phLp);
+        container.addView(slot, slotLp);
+
+        if (cacheKey == null) return;
+        slot.setTag(cacheKey);
+        AcidAsync.run(
+            new AcidAsync.Task<Bitmap>() {
+                @Override
+                public Bitmap execute() {
+                    File safeFile = resolveAttachmentFile(wsDir, relativePath);
+                    if (safeFile == null || !safeFile.exists() || !safeFile.isFile()) return null;
+                    return AgentAttachmentHelper.decodeThumbnailBitmap(safeFile, targetPx);
+                }
+            },
+            new AcidAsync.Callback<Bitmap>() {
+                @Override
+                public void onSuccess(Bitmap decoded) {
+                    if (decoded == null || decoded.isRecycled() || !isAttachedToWindow()) return;
+                    mAttachmentThumbCache.put(cacheKey, decoded);
+                    if (!slot.isAttachedToWindow() || !cacheKey.equals(slot.getTag())) return;
+                    slot.removeAllViews();
+                    ImageView iv = new ImageView(ctx);
+                    iv.setImageBitmap(decoded);
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    slot.addView(iv, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                    ));
+                }
+
+                @Override
+                public void onError(Exception error) {
+                    // Leave fallback icon in place
+                }
+            }
+        );
     }
 
     private void updateAttachButtonAppearance() {
@@ -1748,20 +1847,7 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
             chip.setPadding(AcidTheme.dp(ctx, 6), AcidTheme.dp(ctx, 4), AcidTheme.dp(ctx, 6), AcidTheme.dp(ctx, 4));
 
             if (att.isImage && wsDir != null && !att.relativePath.isEmpty()) {
-                Bitmap thumb = loadCachedThumb(new File(wsDir, att.relativePath), AcidTheme.dp(ctx, 30));
-                if (thumb != null) {
-                    ImageView iv = new ImageView(ctx);
-                    iv.setImageBitmap(thumb);
-                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                    LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(AcidTheme.dp(ctx, 28), AcidTheme.dp(ctx, 28));
-                    ivLp.rightMargin = AcidTheme.dp(ctx, 6);
-                    chip.addView(iv, ivLp);
-                } else {
-                    AcidIcons.SvgIconView ic = new AcidIcons.SvgIconView(ctx, AcidIcons.ICON_FILE_IMAGE, accentCol, 18);
-                    LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    icLp.rightMargin = AcidTheme.dp(ctx, 5);
-                    chip.addView(ic, icLp);
-                }
+                bindAttachmentThumb(chip, wsDir, att.relativePath, 30, 28, 6, accentCol);
             } else {
                 int iconId = AgentAttachmentHelper.resolveIconForAttachment(att);
                 AcidIcons.SvgIconView ic = new AcidIcons.SvgIconView(ctx, iconId, accentCol, 18);

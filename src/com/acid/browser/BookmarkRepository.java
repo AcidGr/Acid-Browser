@@ -46,6 +46,8 @@ public class BookmarkRepository {
     private BrowserDataStore.CallbackDispatcher mDispatcher;
     private volatile String mLastSyncedJson = null;
     private final AtomicLong mBookmarksRevision = new AtomicLong(0);
+    private List<BrowserDataStore.EntryItem> mCachedBookmarks = null;
+    private String mCachedRaw = null;
 
     public BookmarkRepository(Context context, SharedPreferences prefsOverride, File bookmarksJsonFile) {
         mContext = context != null ? context.getApplicationContext() : null;
@@ -104,13 +106,18 @@ public class BookmarkRepository {
     }
 
     private List<BrowserDataStore.EntryItem> loadBookmarksInternal(boolean dispatchSave) {
-        List<BrowserDataStore.EntryItem> list = new ArrayList<BrowserDataStore.EntryItem>();
+        List<BrowserDataStore.EntryItem> list = null;
         JSONArray initArrToFlush = null;
         long initRev = 0;
         synchronized (this) {
             SharedPreferences prefs = prefs();
             String raw = prefs.getString(PREF_BOOKMARKS, null);
 
+            if (raw != null && mCachedBookmarks != null && (raw == mCachedRaw || raw.equals(mCachedRaw))) {
+                return new ArrayList<BrowserDataStore.EntryItem>(mCachedBookmarks);
+            }
+
+            list = new ArrayList<BrowserDataStore.EntryItem>();
             // First run initialization: raw is null when no bookmarks entry has ever been saved
             if (raw == null) {
                 list.add(new BrowserDataStore.EntryItem("Google", "https://www.google.com"));
@@ -120,7 +127,7 @@ public class BookmarkRepository {
                 list.add(new BrowserDataStore.EntryItem("Hacker News", "https://news.ycombinator.com"));
                 list.add(new BrowserDataStore.EntryItem("百度", "https://www.baidu.com"));
                 initArrToFlush = encodeBookmarksArray(list);
-                initRev = commitBookmarksToPrefsLocked(initArrToFlush, dispatchSave);
+                initRev = commitBookmarksToPrefsLocked(initArrToFlush, list, dispatchSave);
             } else {
                 try {
                     JSONArray arr = new JSONArray(raw);
@@ -128,8 +135,12 @@ public class BookmarkRepository {
                         BrowserDataStore.EntryItem item = decodeBookmarkEntry(arr.optJSONObject(i), i);
                         if (item != null) list.add(item);
                     }
+                    mCachedRaw = raw;
+                    mCachedBookmarks = new ArrayList<BrowserDataStore.EntryItem>(list);
                 } catch (Exception e) {
                     // Corrupt JSON blob: preserve untouched to allow recovery, do not overwrite with defaults
+                    mCachedRaw = null;
+                    mCachedBookmarks = null;
                     Log.w(TAG, "Bookmark store is unreadable; leaving stored data untouched", e);
                 }
             }
@@ -165,13 +176,34 @@ public class BookmarkRepository {
         return arr;
     }
 
-    private long commitBookmarksToPrefsLocked(JSONArray arr, boolean pendingSync) {
+    private static List<BrowserDataStore.EntryItem> copyNonNullBookmarks(List<BrowserDataStore.EntryItem> list) {
+        if (list == null || list.isEmpty()) {
+            return new ArrayList<BrowserDataStore.EntryItem>();
+        }
+        List<BrowserDataStore.EntryItem> copy = new ArrayList<BrowserDataStore.EntryItem>(list.size());
+        for (int i = 0; i < list.size(); i++) {
+            BrowserDataStore.EntryItem item = list.get(i);
+            if (item != null) {
+                copy.add(item);
+            }
+        }
+        return copy;
+    }
+
+    private long commitBookmarksToPrefsLocked(
+        JSONArray arr,
+        List<BrowserDataStore.EntryItem> listSnapshot,
+        boolean pendingSync
+    ) {
         long rev = mBookmarksRevision.incrementAndGet();
+        String encoded = arr.toString();
         prefs()
             .edit()
-            .putString(PREF_BOOKMARKS, arr.toString())
+            .putString(PREF_BOOKMARKS, encoded)
             .putBoolean(PREF_BOOKMARKS_PENDING_SYNC, pendingSync)
             .apply();
+        mCachedRaw = encoded;
+        mCachedBookmarks = copyNonNullBookmarks(listSnapshot);
         return rev;
     }
 
@@ -202,8 +234,9 @@ public class BookmarkRepository {
     }
 
     private PendingFlush commitListLocked(List<BrowserDataStore.EntryItem> list, boolean pendingSync) {
-        JSONArray arr = encodeBookmarksArray(list);
-        long rev = commitBookmarksToPrefsLocked(arr, pendingSync);
+        List<BrowserDataStore.EntryItem> cleanList = copyNonNullBookmarks(list);
+        JSONArray arr = encodeBookmarksArray(cleanList);
+        long rev = commitBookmarksToPrefsLocked(arr, cleanList, pendingSync);
         return new PendingFlush(arr, rev, mBookmarksMutatedListener);
     }
 
@@ -312,7 +345,7 @@ public class BookmarkRepository {
 
                 JSONArray cleanArr = encodeBookmarksArray(list);
                 synchronized (this) {
-                    commitBookmarksToPrefsLocked(cleanArr, false);
+                    commitBookmarksToPrefsLocked(cleanArr, list, false);
                     mutated = mBookmarksMutatedListener;
                 }
                 mLastSyncedJson = jsonStr;

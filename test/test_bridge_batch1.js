@@ -797,4 +797,77 @@ console.log('✓ Case 18: Inherited cursor:pointer descendants suppressed & zero
 }
 console.log('✓ Case 19: observe() scan budget halts giant 5000-node tree cleanly in <50ms');
 
-console.log('\n[TestBridgeBatch1] All 19 Batch-1/Batch-2 JS regression checks PASSED!\n');
+// Case 20: Explicit observe() cancels pending post-action SoM refresh timer (no duplicate rescan)
+{
+    const prevSetTimeout = global.setTimeout;
+    const prevClearTimeout = global.clearTimeout;
+    const scheduled = [];
+    const clearedIds = new Set();
+    let nextTimerId = 100;
+
+    global.setTimeout = (fn, ms) => {
+        const id = ++nextTimerId;
+        scheduled.push({ id, fn, ms });
+        return id;
+    };
+    global.clearTimeout = (id) => {
+        clearedIds.add(id);
+    };
+
+    const btn = makeEl('button', {
+        id: 'som-debounce-btn',
+        text: 'Debounce Me',
+        rect: { left: 20, top: 20, width: 100, height: 32, right: 120, bottom: 52 }
+    });
+    const prevQsa = global.document.querySelectorAll;
+    const prevCreateElement = global.document.createElement;
+    const prevAppendChild = bodyEl.appendChild;
+    const prevGetElById = global.document.getElementById;
+    const createdOverlayNodes = new Map();
+    function makeOverlayNode(tag) {
+        const node = makeEl(tag);
+        node.style.cssText = '';
+        node.appendChild = (c) => { node.children.push(c); return c; };
+        node.remove = () => {
+            if (node.id) createdOverlayNodes.delete(node.id);
+        };
+        return node;
+    }
+    bodyEl.children = [btn];
+    bodyEl.appendChild = (c) => {
+        if (c && c.id) createdOverlayNodes.set(c.id, c);
+        return c;
+    };
+    global.document.createElement = (tag) => makeOverlayNode(tag);
+    global.document.getElementById = (id) => createdOverlayNodes.get(id) || null;
+    global.document.querySelectorAll = (sel) => (sel.includes('button') ? [btn] : []);
+    try {
+        bridge.setSomHighlight(true);
+        const clickRes = bridge.jsClick({ ref: 'e1' });
+        assert.strictEqual(clickRes.ok, true);
+        assert.strictEqual(scheduled.length, 1, 'jsClick schedules a debounced SoM refresh when SoM is enabled');
+        const pendingId = scheduled[0].id;
+        assert.strictEqual(clearedIds.has(pendingId), false);
+
+        // Explicit observe() immediately cancels the pending timer
+        const obsRes = bridge.observe({ includeSom: true });
+        assert.strictEqual(obsRes.ok, true);
+        assert.strictEqual(clearedIds.has(pendingId), true, 'Explicit observe() cancels pending SoM refresh timer');
+
+        // Firing the stale timer callback manually is a safe no-op if not yet cleared by host
+        scheduled[0].fn();
+        bridge.setSomHighlight(false);
+    } finally {
+        bodyEl.children = [];
+        if (prevAppendChild) bodyEl.appendChild = prevAppendChild;
+        else delete bodyEl.appendChild;
+        global.document.createElement = prevCreateElement;
+        global.document.getElementById = prevGetElById;
+        global.document.querySelectorAll = prevQsa;
+        global.setTimeout = prevSetTimeout;
+        global.clearTimeout = prevClearTimeout;
+    }
+}
+console.log('✓ Case 20: Explicit observe() cancels pending post-action SoM refresh timer');
+
+console.log('\n[TestBridgeBatch1] All 20 Batch-1/Batch-2 JS regression checks PASSED!\n');

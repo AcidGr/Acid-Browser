@@ -685,7 +685,6 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
                 @Override
                 public void onOpenMcp() {
-                    mMcpSheet.renderContent();
                     mOverlayStack.pushModal(mSettingsSheet, mMcpSheet);
                 }
 
@@ -697,19 +696,16 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
                 @Override
                 public void onOpenAdBlock() {
-                    mAdBlockSheet.renderContent();
                     mOverlayStack.pushModal(mSettingsSheet, mAdBlockSheet);
                 }
 
                 @Override
                 public void onOpenUserscripts() {
-                    mUserscriptSheet.renderScripts();
                     mOverlayStack.pushModal(mSettingsSheet, mUserscriptSheet);
                 }
 
                 @Override
                 public void onOpenSkills() {
-                    mSkillSheet.renderContent();
                     mOverlayStack.pushModal(mSettingsSheet, mSkillSheet);
                 }
 
@@ -969,26 +965,22 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             @Override
             public void onOpenMcp() {
                 if (mMcpSheet != null) {
-                    mMcpSheet.renderContent();
                     mOverlayStack.openRootModal(mMcpSheet);
                 }
             }
 
             @Override
             public void onOpenUserscripts() {
-                mUserscriptSheet.renderScripts();
                 mOverlayStack.openRootModal(mUserscriptSheet);
             }
 
             @Override
             public void onOpenSkills() {
-                mSkillSheet.renderContent();
                 mOverlayStack.openRootModal(mSkillSheet);
             }
 
             @Override
             public void onOpenAdBlock() {
-                mAdBlockSheet.renderContent();
                 mOverlayStack.openRootModal(mAdBlockSheet);
             }
 
@@ -1098,7 +1090,6 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             public void onClick(View v) {
                 if (blockIfChromeLocked()) return;
                 if (mAdBlockSheet != null) {
-                    mAdBlockSheet.renderContent();
                     mOverlayStack.openRootModal(mAdBlockSheet);
                 }
             }

@@ -337,6 +337,7 @@ public class AgentLockChromeOverlay extends View {
     private View mTabsBtnView;
 
     private boolean mActive = false;
+    private boolean mAttached = false;
     private boolean mGeometryDirty = true;
     private boolean mHasValidPath = false;
     private float mLastAppliedCornerRadius = -1f;
@@ -372,6 +373,41 @@ public class AgentLockChromeOverlay extends View {
         mTabsBtnView = tabsBtnView;
     }
 
+    private boolean canAnimate() {
+        return mActive && mAttached && getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE;
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        mAttached = true;
+        if (canAnimate()) {
+            postInvalidateOnAnimation();
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        mAttached = false;
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (canAnimate()) {
+            postInvalidateOnAnimation();
+        }
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (canAnimate()) {
+            postInvalidateOnAnimation();
+        }
+    }
+
     public void setLockBorderVisible(boolean visible) {
         if (visible) {
             mGeometryDirty = true;
@@ -379,14 +415,14 @@ public class AgentLockChromeOverlay extends View {
         if (mActive == visible) return;
         mActive = visible;
         setVisibility(visible ? VISIBLE : GONE);
-        if (visible) {
+        if (canAnimate()) {
             postInvalidateOnAnimation();
         }
     }
 
     public void invalidateOutlineGeometry() {
         mGeometryDirty = true;
-        if (mActive) {
+        if (canAnimate()) {
             postInvalidateOnAnimation();
         }
     }
@@ -469,6 +505,8 @@ public class AgentLockChromeOverlay extends View {
         mBorderPaint.setStrokeWidth(strokeW);
 
         canvas.drawPath(mPath, mBorderPaint);
-        postInvalidateDelayed(33L);
+        if (canAnimate()) {
+            postInvalidateDelayed(33L);
+        }
     }
 }

@@ -60,16 +60,6 @@ public class AboutSheet extends AcidBottomSheetView {
         setRootPage(buildAboutPage());
     }
 
-    @Override
-    public void show() {
-        if (getPageDepth() == 0) {
-            setRootPage(buildAboutPage());
-        } else {
-            refreshActivePage();
-        }
-        super.show();
-    }
-
     private SheetPage buildAboutPage() {
         return new SheetPage("关于 Acid Browser", new PageRenderer() {
             @Override

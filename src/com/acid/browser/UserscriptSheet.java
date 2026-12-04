@@ -39,6 +39,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
 
     private final UserscriptManager mManager;
     private final OnScriptActionListener mActionListener;
+    private AcidAsync.Handle mSyncHandle = null;
 
     public UserscriptSheet(
         Context context,
@@ -52,21 +53,20 @@ public class UserscriptSheet extends AcidBottomSheetView {
     }
 
     @Override
-    protected void onResetToRootPage() {
-        setRootPage(buildScriptsListPage());
+    protected void onDetachedFromWindow() {
+        cancelDiskSync();
+        super.onDetachedFromWindow();
+    }
+
+    private void cancelDiskSync() {
+        if (mSyncHandle != null) {
+            mSyncHandle.cancel();
+            mSyncHandle = null;
+        }
     }
 
     @Override
-    public void show() {
-        if (getPageDepth() == 0) {
-            setRootPage(buildScriptsListPage());
-        } else {
-            refreshActivePage();
-        }
-        super.show();
-    }
-
-    public void renderScripts() {
+    protected void onResetToRootPage() {
         setRootPage(buildScriptsListPage());
     }
 
@@ -79,7 +79,6 @@ public class UserscriptSheet extends AcidBottomSheetView {
             @Override
             public void render(LinearLayout pinned, LinearLayout container) {
                 if (mManager == null) return;
-                mManager.invalidateCache();
 
                 Context ctx = getContext();
                 final LinearLayout commandBox = new LinearLayout(ctx);
@@ -88,6 +87,16 @@ public class UserscriptSheet extends AcidBottomSheetView {
                 loadCommands(ctx, commandBox);
 
                 List<UserscriptMeta> scripts = mManager.getScripts();
+                cancelDiskSync();
+                mSyncHandle = mManager.syncFromDiskIfChangedAsync(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isAttachedToWindow() && isShowing() && getPageDepth() == 1) {
+                            refreshActivePage();
+                        }
+                    }
+                });
+
                 if (scripts.isEmpty()) {
                     container.addView(AcidWidgets.emptyState(
                         ctx, mIsDarkMode, AcidIcons.ICON_FILE, "暂无用户脚本"
@@ -105,6 +114,11 @@ public class UserscriptSheet extends AcidBottomSheetView {
             public void onClick(View v) {
                 showImportDialog();
             }
+        }).withOnPause(new Runnable() {
+            @Override
+            public void run() {
+                cancelDiskSync();
+            }
         });
     }
 
@@ -114,7 +128,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
         mActionListener.onQueryCommands(new UserscriptManager.MenuCommandsCallback() {
             @Override
             public void onCommands(List<UserscriptManager.MenuCommand> commands) {
-                if (commands == null || commands.isEmpty()) return;
+                if (!isAttachedToWindow() || commands == null || commands.isEmpty()) return;
                 box.removeAllViews();
                 box.addView(AcidWidgets.sectionHeader(
                     ctx, mIsDarkMode, "当前页面的脚本命令 (" + commands.size() + ")"));

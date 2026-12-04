@@ -7,6 +7,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
@@ -21,6 +23,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -98,10 +101,30 @@ public class DownloadsSheet extends AcidBottomSheetView {
     private List<DownloadItem> mCurrentVisibleDownloads = new ArrayList<DownloadItem>();
     private AcidWidgets.MultiSelectBar mMultiSelectBar = null;
 
+    private static final int INITIAL_BATCH_SIZE = 30;
+    private static final int LOAD_MORE_BATCH_SIZE = 30;
+    private int mRenderedCount = 0;
+    private int mRenderGeneration = 0;
+    private boolean mAppendingBatch = false;
+    private boolean mPendingLoadMorePosted = false;
+    private View mLoadMoreFooterView = null;
+
     public DownloadsSheet(Context context, DownloadCoordinator downloads) {
         super(context);
         mDownloads = downloads;
+        setOnScrollNearBottomListener(new OnScrollNearBottomListener() {
+            @Override
+            public void onScrollNearBottom() {
+                scheduleLoadMoreBatch();
+            }
+        });
         setRootPage(buildDownloadsPage());
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        stopProgressPolling();
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -113,6 +136,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
 
     @Override
     protected void onResetToRootPage() {
+        mRenderedCount = 0;
         resetMultiSelectState();
         setRootPage(buildDownloadsPage());
     }
@@ -171,6 +195,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
                         @Override
                         public void onTabSelected(int index) {
                             mSelectedCategoryIndex = index;
+                            mRenderedCount = 0;
                             if (getScrollView() != null) getScrollView().scrollTo(0, 0);
                             updateDownloadListRows();
                         }
@@ -195,6 +220,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
                             @Override
                             public void run() {
                                 if (!isAttachedToWindow()) return;
+                                mRenderedCount = 0;
                                 if (getScrollView() != null) getScrollView().scrollTo(0, 0);
                                 updateDownloadListRows();
                             }
@@ -220,7 +246,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
         mProgressPoller = new Runnable() {
             @Override
             public void run() {
-                if (!isShowing() || mDownloads == null) {
+                if (!isShowing() || !isAttachedToWindow() || mDownloads == null) {
                     stopProgressPolling();
                     return;
                 }
@@ -233,7 +259,7 @@ public class DownloadsSheet extends AcidBottomSheetView {
                 mDownloads.syncDownloadStatusAsync(new DownloadCoordinator.DownloadSyncCallback() {
                     @Override
                     public void onDownloadSyncDone(boolean anyActive) {
-                        if (!isShowing()) return;
+                        if (!isShowing() || !isAttachedToWindow()) return;
                         refreshDownloadProgressInPlace();
                         if (!anyActive) {
                             // Nothing running any more: do one full rebuild so finished rows pick
@@ -282,10 +308,15 @@ public class DownloadsSheet extends AcidBottomSheetView {
     }
 
     private void updateDownloadListRows() {
-        LinearLayout itemsContainer = getContentContainer();
+        final LinearLayout itemsContainer = getContentContainer();
         if (itemsContainer == null) return;
 
         final int scrollY = getScrollView() != null ? getScrollView().getScrollY() : 0;
+        final int targetBatch = Math.max(INITIAL_BATCH_SIZE, mRenderedCount);
+        mRenderGeneration++;
+        mRenderedCount = 0;
+        mLoadMoreFooterView = null;
+        mPendingLoadMorePosted = false;
         itemsContainer.removeAllViews();
         mDownloadRows.clear();
 
@@ -311,14 +342,15 @@ public class DownloadsSheet extends AcidBottomSheetView {
         }
 
         List<DownloadItem> list = new ArrayList<DownloadItem>();
+        String lowerKeyword = !mSearchKeyword.isEmpty() ? mSearchKeyword.toLowerCase(Locale.ROOT) : "";
         if (allList != null) {
             for (DownloadItem it : allList) {
                 if (selectedCat != DownloadItem.CAT_ALL && it.getCategory() != selectedCat) {
                     continue;
                 }
-                if (!mSearchKeyword.isEmpty()) {
-                    String fn = it.fileName != null ? it.fileName.toLowerCase() : "";
-                    if (!fn.contains(mSearchKeyword.toLowerCase())) {
+                if (!lowerKeyword.isEmpty()) {
+                    String fn = it.fileName != null ? it.fileName.toLowerCase(Locale.ROOT) : "";
+                    if (!fn.contains(lowerKeyword)) {
                         continue;
                     }
                 }
@@ -338,94 +370,168 @@ public class DownloadsSheet extends AcidBottomSheetView {
             return;
         }
 
-        for (final DownloadItem it : list) {
-            int iconTint = downloadIconTint(it);
-
-            ProgressBar pb = null;
-            if (it.status == DownloadManager.STATUS_RUNNING || it.status == DownloadManager.STATUS_PENDING) {
-                pb = new ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal);
-                pb.setMax(100);
-                pb.setProgress(it.getProgressPercent());
-                pb.setIndeterminate(it.contentLength <= 0);
-            }
-
-            AcidWidgets.ListRow rowBuilder = new AcidWidgets.ListRow()
-                .leadingIcon(categoryIcon(it), iconTint, 20)
-                .title(it.fileName)
-                .subtitle(buildDownloadSubtitle(it))
-                .subtitleColor(downloadSubtitleColor(it));
-
-            final AcidWidgets.CheckIndicator checkIndicator;
-            if (mMultiSelectMode) {
-                boolean selected = mSelectedDownloadIds.contains(Long.valueOf(it.downloadId));
-                checkIndicator = new AcidWidgets.CheckIndicator(ctx, mIsDarkMode, selected);
-                rowBuilder.selected(selected, AcidTheme.accent(mIsDarkMode))
-                    .trailingView(checkIndicator.view);
-            } else {
-                checkIndicator = null;
-            }
-
-            if (pb != null) {
-                rowBuilder.bottomView(pb, 30f);
-            }
-
-            final LinearLayout row = rowBuilder.build(ctx, mIsDarkMode);
-            mDownloadRows.put(
-                rowKey(it),
-                new DownloadRowHolder(row, rowBuilder.subtitleView, pb, rowBuilder.iconView, checkIndicator)
-            );
-
-            row.setOnClickListener(new OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (mMultiSelectMode) {
-                        toggleDownloadSelection(it);
-                        return;
-                    }
-                    if (mDownloads == null) return;
-                    if (it.status == DownloadManager.STATUS_RUNNING) {
-                        String speed = it.getFormattedSpeed();
-                        String speedInfo = (speed != null && !speed.isEmpty()) ? (" · " + speed) : "";
-                        String rem = it.getRemainingTime();
-                        String remInfo = (rem != null && !rem.isEmpty()) ? (" · 剩余 " + rem) : "";
-                        AcidFeedback.info(ctx, "正在多线程下载: " + it.fileName + " (" + it.getProgressPercent() + "%)" + speedInfo + remInfo);
-                    } else if (it.status == DownloadItem.STATUS_SAVED) {
-                        mDownloads.startDownload(it.url, it.fileName, null, null, it.mimeType, it.contentLength);
-                        updateDownloadListRows();
-                        startProgressPolling();
-                    } else if (it.status == DownloadManager.STATUS_PAUSED) {
-                        resumeDownloadWithFeedback(ctx, it, false);
-                    } else if (it.status == DownloadManager.STATUS_FAILED) {
-                        resumeDownloadWithFeedback(ctx, it, true);
-                    } else {
-                        mDownloads.openDownloadedFile(it);
-                    }
-                }
-            });
-
-            row.setOnLongClickListener(new OnLongClickListener() {
-                @Override
-                public boolean onLongClick(View v) {
-                    if (mMultiSelectMode) {
-                        toggleDownloadSelection(it);
-                        return true;
-                    }
-                    showDownloadContextMenu(row, it);
-                    return true;
-                }
-            });
-
-            itemsContainer.addView(row);
-        }
+        appendNextBatch(targetBatch);
 
         if (scrollY > 0 && getScrollView() != null) {
+            final int gen = mRenderGeneration;
             getScrollView().post(new Runnable() {
                 @Override
                 public void run() {
-                    getScrollView().scrollTo(0, scrollY);
+                    if (gen == mRenderGeneration && getScrollView() != null && isAttachedToWindow()) {
+                        getScrollView().scrollTo(0, scrollY);
+                    }
                 }
             });
         }
+    }
+
+    private void scheduleLoadMoreBatch() {
+        if (mPendingLoadMorePosted || mAppendingBatch) return;
+        if (mCurrentVisibleDownloads == null || mRenderedCount >= mCurrentVisibleDownloads.size()) return;
+        mPendingLoadMorePosted = true;
+        final int expectedGen = mRenderGeneration;
+        post(new Runnable() {
+            @Override
+            public void run() {
+                mPendingLoadMorePosted = false;
+                if (expectedGen == mRenderGeneration && isShowing() && isAttachedToWindow()) {
+                    appendNextBatch(LOAD_MORE_BATCH_SIZE);
+                }
+            }
+        });
+    }
+
+    private void appendNextBatch(int batchSize) {
+        LinearLayout itemsContainer = getContentContainer();
+        if (mAppendingBatch || itemsContainer == null || mCurrentVisibleDownloads == null) return;
+        int total = mCurrentVisibleDownloads.size();
+        if (mRenderedCount >= total) return;
+        mAppendingBatch = true;
+        try {
+            final Context ctx = getContext();
+            if (mLoadMoreFooterView != null) {
+                itemsContainer.removeView(mLoadMoreFooterView);
+                mLoadMoreFooterView = null;
+            }
+            int safeBatch = Math.max(1, batchSize);
+            int targetEnd = Math.min(total, mRenderedCount + safeBatch);
+            for (int i = mRenderedCount; i < targetEnd; i++) {
+                appendDownloadRow(itemsContainer, ctx, mCurrentVisibleDownloads.get(i));
+                mRenderedCount++;
+            }
+            if (mRenderedCount < total) {
+                mLoadMoreFooterView = buildLoadMoreFooter(mRenderedCount, total);
+                itemsContainer.addView(mLoadMoreFooterView);
+            }
+        } finally {
+            mAppendingBatch = false;
+        }
+    }
+
+    private View buildLoadMoreFooter(int shown, int total) {
+        Context ctx = getContext();
+        TextView tv = new TextView(ctx);
+        tv.setText(AcidLocale.tr("继续加载更多") + " (" + shown + " / " + total + ")");
+        tv.setTextColor(AcidTheme.accent(mIsDarkMode));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, AcidTheme.SP_CAPTION);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(AcidTheme.dp(ctx, 12), AcidTheme.dp(ctx, 10), AcidTheme.dp(ctx, 12), AcidTheme.dp(ctx, 10));
+        tv.setBackground(AcidTheme.cardBorderBg(
+            ctx, AcidTheme.subtle(mIsDarkMode), AcidTheme.subtleBorder(mIsDarkMode), 1, AcidTheme.RADIUS_CONTROL
+        ));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        lp.topMargin = AcidTheme.dp(ctx, 8);
+        lp.bottomMargin = AcidTheme.dp(ctx, 6);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                appendNextBatch(LOAD_MORE_BATCH_SIZE);
+            }
+        });
+        return tv;
+    }
+
+    private void appendDownloadRow(LinearLayout itemsContainer, final Context ctx, final DownloadItem it) {
+        int iconTint = downloadIconTint(it);
+
+        ProgressBar pb = null;
+        if (it.status == DownloadManager.STATUS_RUNNING || it.status == DownloadManager.STATUS_PENDING) {
+            pb = new ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal);
+            pb.setMax(100);
+            pb.setProgress(it.getProgressPercent());
+            pb.setIndeterminate(it.contentLength <= 0);
+        }
+
+        AcidWidgets.ListRow rowBuilder = new AcidWidgets.ListRow()
+            .leadingIcon(categoryIcon(it), iconTint, 20)
+            .title(it.fileName)
+            .subtitle(buildDownloadSubtitle(it))
+            .subtitleColor(downloadSubtitleColor(it));
+
+        final AcidWidgets.CheckIndicator checkIndicator;
+        if (mMultiSelectMode) {
+            boolean selected = mSelectedDownloadIds.contains(Long.valueOf(it.downloadId));
+            checkIndicator = new AcidWidgets.CheckIndicator(ctx, mIsDarkMode, selected);
+            rowBuilder.selected(selected, AcidTheme.accent(mIsDarkMode))
+                .trailingView(checkIndicator.view);
+        } else {
+            checkIndicator = null;
+        }
+
+        if (pb != null) {
+            rowBuilder.bottomView(pb, 30f);
+        }
+
+        final LinearLayout row = rowBuilder.build(ctx, mIsDarkMode);
+        mDownloadRows.put(
+            rowKey(it),
+            new DownloadRowHolder(row, rowBuilder.subtitleView, pb, rowBuilder.iconView, checkIndicator)
+        );
+
+        row.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mMultiSelectMode) {
+                    toggleDownloadSelection(it);
+                    return;
+                }
+                if (mDownloads == null) return;
+                if (it.status == DownloadManager.STATUS_RUNNING) {
+                    String speed = it.getFormattedSpeed();
+                    String speedInfo = (speed != null && !speed.isEmpty()) ? (" · " + speed) : "";
+                    String rem = it.getRemainingTime();
+                    String remInfo = (rem != null && !rem.isEmpty()) ? (" · 剩余 " + rem) : "";
+                    AcidFeedback.info(ctx, "正在多线程下载: " + it.fileName + " (" + it.getProgressPercent() + "%)" + speedInfo + remInfo);
+                } else if (it.status == DownloadItem.STATUS_SAVED) {
+                    mDownloads.startDownload(it.url, it.fileName, null, null, it.mimeType, it.contentLength);
+                    updateDownloadListRows();
+                    startProgressPolling();
+                } else if (it.status == DownloadManager.STATUS_PAUSED) {
+                    resumeDownloadWithFeedback(ctx, it, false);
+                } else if (it.status == DownloadManager.STATUS_FAILED) {
+                    resumeDownloadWithFeedback(ctx, it, true);
+                } else {
+                    mDownloads.openDownloadedFile(it);
+                }
+            }
+        });
+
+        row.setOnLongClickListener(new OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                if (mMultiSelectMode) {
+                    toggleDownloadSelection(it);
+                    return true;
+                }
+                showDownloadContextMenu(row, it);
+                return true;
+            }
+        });
+
+        itemsContainer.addView(row);
     }
 
     private void syncDownloadsChrome(List<DownloadItem> allList) {

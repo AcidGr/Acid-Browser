@@ -1239,15 +1239,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     mListener.onUrlChanged(url, tab.title);
                     mListener.onProgressChanged(100, false);
                 }
-                mMainHandler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (mActiveTab != null && mActiveTab.id == tab.id
-                            && getControlMode() != AgentOverlayView.MODE_AGENT) {
-                            captureActiveTabSnapshot();
-                        }
-                    }
-                }, 800);
             }
 
             @Override

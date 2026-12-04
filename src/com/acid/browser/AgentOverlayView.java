@@ -61,6 +61,7 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
     private TabStateProvider mTabStateProvider = null;
     private boolean mDismissedTip = false;
     private boolean mDelegateAgentBorderToChromeOverlay = false;
+    private boolean mAttached = false;
 
     private final Paint mBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mPulsePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -177,15 +178,46 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
         );
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        mAttached = true;
+        if (mControlMode != MODE_HUMAN || !mPulses.isEmpty()) {
+            postInvalidateOnAnimation();
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        mAttached = false;
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == VISIBLE && mAttached && (mControlMode != MODE_HUMAN || !mPulses.isEmpty())) {
+            postInvalidateOnAnimation();
+        }
+    }
+
     public void showClickPulse(final float x, final float y, final String label) {
         post(new Runnable() {
             @Override
             public void run() {
+                long now = SystemClock.uptimeMillis();
+                Iterator<ClickPulse> it = mPulses.iterator();
+                while (it.hasNext()) {
+                    ClickPulse existing = it.next();
+                    if (existing == null || (now - existing.startTime) > ClickPulse.DURATION_MS) {
+                        it.remove();
+                    }
+                }
                 ClickPulse p = new ClickPulse();
                 p.x = x;
                 p.y = y;
                 p.label = label != null ? label : "";
-                p.startTime = SystemClock.uptimeMillis();
+                p.startTime = now;
                 mPulses.add(p);
                 postInvalidateOnAnimation();
             }
@@ -334,7 +366,7 @@ public class AgentOverlayView extends View implements WindowPixelCopyCapturer.Co
             }
         }
 
-        if (needsMoreFrames) {
+        if (needsMoreFrames && mAttached && getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE) {
             postInvalidateDelayed(33L);
         }
     }

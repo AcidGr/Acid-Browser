@@ -102,6 +102,7 @@ public final class OverlayStackManager {
                 childSheet.setParentBackHandler(null);
             }
         }
+        mSuspendedChain.remove(child);
         child.show();
         mActiveModalOrder.remove(child);
         mActiveModalOrder.add(child);
@@ -125,8 +126,7 @@ public final class OverlayStackManager {
                     } else {
                         parentSheet.setParentBackHandler(null);
                     }
-                    parentSheet.show();
-                    parentSheet.refreshActivePage();
+                    parentSheet.showAndRefresh();
                 } else {
                     parent.show();
                 }

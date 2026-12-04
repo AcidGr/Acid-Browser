@@ -62,20 +62,6 @@ public class SkillSheet extends AcidBottomSheetView {
         setRootPage(buildSkillsListPage());
     }
 
-    public void renderContent() {
-        setRootPage(buildSkillsListPage());
-    }
-
-    @Override
-    public void show() {
-        if (getPageDepth() == 0) {
-            setRootPage(buildSkillsListPage());
-        } else {
-            refreshActivePage();
-        }
-        super.show();
-    }
-
     // =========================================================================
     // LEVEL 1: Skills List Page
     // =========================================================================
