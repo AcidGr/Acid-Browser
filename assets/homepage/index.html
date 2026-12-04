@@ -6,35 +6,80 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <meta name="color-scheme" content="light dark">
+    <meta name="acid-theme-aware" content="true">
     <title>Acid</title>
     <style>
         :root {
+            color-scheme: light;
             --bg-gradient: linear-gradient(180deg, #F8FAFC 0%, #EEF2F6 100%);
             --text-main: #1E293B;
             --text-muted: #64748B;
             --search-bg: #FFFFFF;
             --search-border: rgba(226, 232, 240, 0.9);
             --search-shadow: 0 4px 20px -2px rgba(15, 23, 42, 0.06), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
-            --card-bg: rgba(255, 255, 255, 0.85);
-            --card-border: rgba(226, 232, 240, 0.85);
+            --search-focus-border: #3B82F6;
+            --search-focus-shadow: 0 6px 24px -2px rgba(59, 130, 246, 0.22);
+            --search-btn-bg: linear-gradient(135deg, #3B82F6, #2563EB);
+            --card-bg: rgba(255, 255, 255, 0.88);
+            --card-border: rgba(226, 232, 240, 0.9);
             --card-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
             --tile-text: #334155;
+            --pill-bg: rgba(255, 255, 255, 0.85);
+            --pill-border: rgba(226, 232, 240, 0.9);
+            --pill-text: #64748B;
+            --pill-active-bg: #2563EB;
+            --pill-active-border: #2563EB;
+            --pill-active-text: #FFFFFF;
             --badge-bg: #FFFFFF;
         }
 
+        :root[data-acid-theme="dark"] {
+            color-scheme: dark;
+            --bg-gradient: linear-gradient(180deg, #000000 0%, #0A0A0E 100%);
+            --text-main: #EDEDEF;
+            --text-muted: #8A8A93;
+            --search-bg: #141418;
+            --search-border: #2A2A32;
+            --search-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.65);
+            --search-focus-border: #38BDF8;
+            --search-focus-shadow: 0 6px 24px -2px rgba(56, 189, 248, 0.22);
+            --search-btn-bg: linear-gradient(135deg, #0EA5E9, #2563EB);
+            --card-bg: #151519;
+            --card-border: #26262E;
+            --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+            --tile-text: #D4D4D8;
+            --pill-bg: #141418;
+            --pill-border: #26262E;
+            --pill-text: #A1A1AA;
+            --pill-active-bg: #2563EB;
+            --pill-active-border: #3B82F6;
+            --pill-active-text: #FFFFFF;
+            --badge-bg: #1A1A20;
+        }
+
         @media (prefers-color-scheme: dark) {
-            :root {
-                --bg-gradient: linear-gradient(180deg, #090D14 0%, #0F172A 100%);
-                --text-main: #F1F5F9;
-                --text-muted: #94A3B8;
-                --search-bg: rgba(30, 41, 59, 0.75);
-                --search-border: rgba(51, 65, 85, 0.85);
-                --search-shadow: 0 4px 24px -2px rgba(0, 0, 0, 0.45);
-                --card-bg: rgba(30, 41, 59, 0.65);
-                --card-border: rgba(51, 65, 85, 0.65);
-                --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
-                --tile-text: #E2E8F0;
-                --badge-bg: #1E293B;
+            :root:not([data-acid-theme="light"]) {
+                color-scheme: dark;
+                --bg-gradient: linear-gradient(180deg, #000000 0%, #0A0A0E 100%);
+                --text-main: #EDEDEF;
+                --text-muted: #8A8A93;
+                --search-bg: #141418;
+                --search-border: #2A2A32;
+                --search-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.65);
+                --search-focus-border: #38BDF8;
+                --search-focus-shadow: 0 6px 24px -2px rgba(56, 189, 248, 0.22);
+                --search-btn-bg: linear-gradient(135deg, #0EA5E9, #2563EB);
+                --card-bg: #151519;
+                --card-border: #26262E;
+                --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+                --tile-text: #D4D4D8;
+                --pill-bg: #141418;
+                --pill-border: #26262E;
+                --pill-text: #A1A1AA;
+                --pill-active-bg: #2563EB;
+                --pill-active-border: #3B82F6;
+                --pill-active-text: #FFFFFF;
+                --badge-bg: #1A1A20;
             }
         }
 
@@ -93,8 +138,12 @@
             pointer-events: none;
         }
 
+        :root[data-acid-theme="dark"] .brand-globe {
+            filter: drop-shadow(0 6px 22px rgba(56, 189, 248, 0.28));
+        }
+
         @media (prefers-color-scheme: dark) {
-            .brand-globe {
+            :root:not([data-acid-theme="light"]) .brand-globe {
                 filter: drop-shadow(0 6px 22px rgba(56, 189, 248, 0.28));
             }
         }
@@ -143,9 +192,9 @@
 
         .folder-pill {
             flex-shrink: 0;
-            border: 1px solid var(--card-border);
-            background: var(--card-bg);
-            color: var(--text-muted);
+            border: 1px solid var(--pill-border);
+            background: var(--pill-bg);
+            color: var(--pill-text);
             font-size: 12px;
             font-weight: 600;
             line-height: 1.2;
@@ -161,9 +210,9 @@
         }
 
         .folder-pill.active {
-            background: #2563EB;
-            border-color: #2563EB;
-            color: #FFFFFF;
+            background: var(--pill-active-bg);
+            border-color: var(--pill-active-border);
+            color: var(--pill-active-text);
         }
 
         .search-form {
@@ -177,12 +226,12 @@
             backdrop-filter: blur(12px);
             -webkit-backdrop-filter: blur(12px);
             padding: 4px 6px 4px 16px;
-            transition: border-color 0.2s ease, box-shadow 0.2s ease;
+            transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
         }
 
         .search-form:focus-within {
-            border-color: #3B82F6;
-            box-shadow: 0 6px 24px -2px rgba(59, 130, 246, 0.25);
+            border-color: var(--search-focus-border);
+            box-shadow: var(--search-focus-shadow);
         }
 
         .search-icon {
@@ -217,7 +266,7 @@
             width: 38px;
             height: 38px;
             border: none;
-            background: linear-gradient(135deg, #3B82F6, #2563EB);
+            background: var(--search-btn-bg);
             color: #FFFFFF;
             border-radius: 50%;
             display: flex;
@@ -436,13 +485,42 @@
         const hostWrappersMap = {};
         const loadedHostIconUrl = {};
 
+        function isSafeBookmarkUrl(raw) {
+            if (!raw || typeof raw !== 'string') return false;
+            const s = raw.trim().toLowerCase();
+            return s.indexOf('http://') === 0 || s.indexOf('https://') === 0 || s.indexOf('acid://') === 0;
+        }
+
+        function isSafeIconUri(raw) {
+            if (!raw || typeof raw !== 'string') return false;
+            const s = raw.trim().toLowerCase();
+            if (s.indexOf('data:image/') === 0) {
+                return s.indexOf('data:image/svg') !== 0;
+            }
+            return s.indexOf('https://acid-favicon.local/') === 0;
+        }
+
+        function makeAvatarElement(title) {
+            const avatar = document.createElement('div');
+            avatar.className = 'tile-avatar';
+            const cleanTitle = (title || '').trim();
+            avatar.style.background = getDeterministicColor(title || 'A');
+            const firstChar = cleanTitle ? (Array.from(cleanTitle)[0] || 'A') : 'A';
+            avatar.textContent = firstChar.toUpperCase();
+            return avatar;
+        }
+
         function applyLoadedIconToEntry(entry, iconSrc) {
-            if (!entry || !entry.wrapper || !iconSrc) return;
+            if (!entry || !entry.wrapper || !isSafeIconUri(iconSrc)) return;
             const existing = entry.wrapper.querySelector('img.tile-favicon');
             if (existing && existing.getAttribute('src') === iconSrc) return;
             const img = document.createElement('img');
             img.className = 'tile-favicon';
             img.alt = entry.title || '';
+            img.onerror = function() {
+                entry.wrapper.innerHTML = '';
+                entry.wrapper.appendChild(makeAvatarElement(entry.title));
+            };
             img.src = iconSrc;
             entry.wrapper.innerHTML = '';
             entry.wrapper.appendChild(img);
@@ -537,13 +615,13 @@
                 return null;
             }
             const tabs = [];
+            tabs.push({ key: FOLDER_ALL, label: isEnglishUi ? 'All' : '全部' });
             if (hasUncategorized) {
                 tabs.push({ key: FOLDER_UNCATEGORIZED, label: isEnglishUi ? 'Pinned' : '常用' });
             }
             for (let i = 0; i < folders.length; i++) {
                 tabs.push({ key: folders[i], label: folders[i] });
             }
-            tabs.push({ key: FOLDER_ALL, label: isEnglishUi ? 'All' : '全部' });
             return tabs;
         }
 
@@ -588,7 +666,7 @@
         function createBookmarkTileElement(item) {
             const tile = document.createElement('a');
             tile.className = 'bookmark-tile';
-            tile.href = item.url;
+            tile.href = isSafeBookmarkUrl(item.url) ? item.url : 'about:blank';
             tile.title = item.title;
 
             const wrapper = document.createElement('div');
@@ -602,15 +680,10 @@
                 hostWrappersMap[host].push({ wrapper: wrapper, title: item.title });
             }
 
-            const makeAvatar = () => {
-                const avatar = document.createElement('div');
-                avatar.className = 'tile-avatar';
-                avatar.style.background = getDeterministicColor(item.title);
-                avatar.textContent = (item.title.trim()[0] || 'A').toUpperCase();
-                return avatar;
-            };
+            const makeAvatar = () => makeAvatarElement(item.title);
 
-            const cachedDataUri = item.cachedIcon || item.icon || (host ? (iconDataMap[host] || loadedHostIconUrl[host]) : null);
+            const rawCached = item.cachedIcon || item.icon || (host ? (iconDataMap[host] || loadedHostIconUrl[host]) : null);
+            const cachedDataUri = isSafeIconUri(rawCached) ? rawCached : null;
             if (cachedDataUri) {
                 const img = document.createElement('img');
                 img.className = 'tile-favicon';
@@ -741,6 +814,27 @@
         };
         window.__updateAcidLanguage(window.__ACID_LANG);
 
+        (function syncInitialThemeState() {
+            function applyAttr(theme) {
+                if (!document.documentElement) return;
+                if (theme === 'dark' || theme === 'light') {
+                    document.documentElement.setAttribute('data-acid-theme', theme);
+                }
+            }
+            if (window.__ACID_THEME) {
+                applyAttr(window.__ACID_THEME);
+            }
+            if (window.acidHome) {
+                try {
+                    const t = window.acidHome.getTheme();
+                    if (t && t.theme) applyAttr(t.theme);
+                    window.acidHome.onThemeChange(function(info) {
+                        if (info && info.theme) applyAttr(info.theme);
+                    });
+                } catch (e) {}
+            }
+        })();
+
         (function initFirstPaint() {
             if (Array.isArray(window.__INITIAL_BOOKMARKS)) {
                 window.__INITIAL_BOOKMARKS.forEach(it => {
@@ -794,6 +888,19 @@
         }
 
         function pollWorkspaceBookmarks() {
+            if (window.acidHome && typeof window.acidHome.getBookmarks === 'function') {
+                try {
+                    const list = window.acidHome.getBookmarks();
+                    if (Array.isArray(list)) {
+                        window.__updateAcidBookmarks(list);
+                        return;
+                    }
+                } catch (e) {}
+            }
+            if (window.location && String(window.location.href).indexOf('file:///android_asset/') === 0) {
+                scheduleFallbackIfNeeded();
+                return;
+            }
             try {
                 const xhr = new XMLHttpRequest();
                 xhr.open('GET', '../bookmarks.json?_t=' + Date.now(), true);
@@ -822,7 +929,6 @@
         document.addEventListener('visibilitychange', function() {
             if (!document.hidden) pollWorkspaceBookmarks();
         });
-        window.addEventListener('focus', pollWorkspaceBookmarks);
     </script>
 </body>
 </html>
