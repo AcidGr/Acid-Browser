@@ -112,10 +112,6 @@ public class UserscriptManager {
         return mStorage;
     }
 
-    public UserscriptDependencyResolver getDependencyResolver() {
-        return mDepResolver;
-    }
-
     /** Hosts that get the {@code window.external.Tampermonkey} facade (same list as Via). */
     private static final String[] SCRIPT_SITES = {
         "greasyfork.org", "userscript.zone", "openuserjs.org", "sleazyfork.org"

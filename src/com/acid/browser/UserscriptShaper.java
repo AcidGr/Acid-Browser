@@ -42,11 +42,6 @@ public class UserscriptShaper {
         "GM_registerMenuCommand", "GM_unregisterMenuCommand", "GM_xmlhttpRequest"
     };
 
-    /** Convenience form without token; tests and legacy callers. */
-    public static String shape(UserscriptMeta meta, List<String> requires) {
-        return shape(meta, requires, null);
-    }
-
     /**
      * Builds executable JavaScript code ready for {@code WebView.evaluateJavascript}.
      *
@@ -155,9 +150,6 @@ public class UserscriptShaper {
         return getTemplate("userscripts/page_bootstrap.js");
     }
 
-    public static String bootstrap(String secret) {
-        return bootstrap();
-    }
 
     /**
      * Minimal {@code window.external.Tampermonkey} facade so script sites (GreasyFork and
@@ -168,9 +160,6 @@ public class UserscriptShaper {
         return getTemplate("userscripts/tampermonkey_facade.js");
     }
 
-    public static String tampermonkeyFacade(String secret) {
-        return tampermonkeyFacade();
-    }
 
     private static String grantedExpr(UserscriptMeta meta, String api) {
         return meta.isGranted(api) ? api : "undefined";

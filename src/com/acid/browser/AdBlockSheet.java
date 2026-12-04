@@ -33,10 +33,6 @@ public class AdBlockSheet extends AcidBottomSheetView {
     private String mDraftSubUrl = null;
     private String mDraftCustomRules = null;
 
-    public AdBlockSheet(Context context, AdBlockManager manager) {
-        this(context, manager, null);
-    }
-
     public AdBlockSheet(Context context, AdBlockManager manager, OnAdBlockStateChangeListener listener) {
         super(context);
         mManager = manager;

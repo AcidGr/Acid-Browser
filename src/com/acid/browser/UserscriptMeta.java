@@ -2,9 +2,6 @@ package com.acid.browser;
 
 import android.util.Log;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -374,43 +371,5 @@ public class UserscriptMeta {
             sb.append(all.get(i));
         }
         return sb.toString();
-    }
-
-    /** Serialized form for the management UI. */
-    public JSONObject toJson() {
-        JSONObject o = new JSONObject();
-        try {
-            o.put("fileName", fileName);
-            o.put("name", name);
-            o.put("version", version);
-            o.put("description", description);
-            o.put("runAt", runAt);
-            o.put("scope", describeScope());
-            o.put("enabled", enabled);
-            o.put("hasMetadata", hasMetadata);
-            o.put("noFrames", noFrames);
-            o.put("unwrap", unwrap);
-            o.put("author", author);
-            o.put("homepageUrl", homepageUrl);
-            o.put("supportUrl", supportUrl);
-            o.put("updateUrl", updateUrl);
-            o.put("downloadUrl", downloadUrl);
-            o.put("iconUrl", iconUrl);
-            JSONArray m = new JSONArray();
-            for (String s : matches) m.put(s);
-            o.put("matches", m);
-            JSONArray req = new JSONArray();
-            for (String s : requires) req.put(s);
-            o.put("requires", req);
-            JSONArray res = new JSONArray();
-            for (String s : resources) res.put(s);
-            o.put("resources", res);
-            JSONArray gr = new JSONArray();
-            for (String s : grants) gr.put(s);
-            o.put("grants", gr);
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to serialize userscript metadata for " + fileName, e);
-        }
-        return o;
     }
 }

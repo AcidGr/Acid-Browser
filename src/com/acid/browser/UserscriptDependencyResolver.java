@@ -27,10 +27,6 @@ public class UserscriptDependencyResolver {
         }
     }
 
-    public File getDepsDir() {
-        return mDepsDir;
-    }
-
     /**
      * Resolves local cached file for a dependency URL. If not cached, fetches it synchronously.
      */

@@ -26,9 +26,7 @@
         if (typeof cb === 'function') cb(v);
         return v;
       },
-      openOptions: function(name, ns) {
-        try { if (window.__acid_open_options) window.__acid_open_options(String(name||''), String(ns||'')); } catch(e){}
-      }
+      openOptions: function() {}
     };
   } catch(e) {}
 })();
