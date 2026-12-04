@@ -499,6 +499,16 @@ public final class AcidLocale {
         if (s.startsWith("导出书签失败: ")) {
             return "Failed to export bookmarks: " + s.substring(8);
         }
+        if (s.startsWith("导出脚本失败: ")) {
+            return "Failed to export script: " + tr(s.substring(8));
+        }
+        String exportCapCount = extractBetween(s, "导出脚本数量超过上限（最多 ", " 个）");
+        if (exportCapCount != null) {
+            return "Too many scripts to export (max " + exportCapCount.trim() + ")";
+        }
+        if (s.startsWith("[预设] ")) {
+            return "[Preset] " + tr(s.substring(5));
+        }
         if (s.startsWith("无法拉起系统分享: ")) {
             return "Unable to open share sheet: " + s.substring(10);
         }
@@ -642,13 +652,14 @@ public final class AcidLocale {
             }
         }
         if (s.startsWith("已停用 · ") || s.startsWith("[官方核心] ") || s.startsWith("[技能包")
-                || s.startsWith("所有网站 · ")) {
+                || s.startsWith("[预设] ") || s.startsWith("所有网站 · ")) {
             String out = s;
             if (out.startsWith("已停用 · ")) {
                 out = "Disabled · " + out.substring(6);
             }
             out = out.replace("[官方核心] ", "[Core] ")
-                     .replace("[技能包] ", "[Package] ");
+                     .replace("[技能包] ", "[Package] ")
+                     .replace("[预设] ", "[Preset] ");
             if (out.contains("[技能包 · ") && out.contains("个文件] ")) {
                 out = out.replace("[技能包 · ", "[Package · ").replace("个文件] ", " files] ");
             }
@@ -1214,6 +1225,30 @@ public final class AcidLocale {
 
         // Userscripts Sheet
         EN_MAP.put("导入脚本", "Import");
+        EN_MAP.put("导入 / 导出", "Import / Export");
+        EN_MAP.put("脚本操作", "Script Actions");
+        EN_MAP.put("导出脚本", "Export Script");
+        EN_MAP.put("导出全部脚本", "Export All Scripts");
+        EN_MAP.put("选择导出脚本", "Select Scripts to Export");
+        EN_MAP.put("导出", "Export");
+        EN_MAP.put("[预设] ", "[Preset] ");
+        EN_MAP.put("复制源码", "Copy Source");
+        EN_MAP.put("已复制脚本源码", "Script source copied");
+        EN_MAP.put("请至少选择一个脚本", "Select at least one script");
+        EN_MAP.put("当前没有可导出的用户脚本", "No userscripts available to export");
+        EN_MAP.put("无法读取脚本信息", "Unable to read script info");
+        EN_MAP.put("无法定位本地下载目录", "Unable to locate local Download folder");
+        EN_MAP.put("导出脚本总体积超过 32 MB 安全上限", "Total exported scripts exceed the 32 MB safety limit");
+        EN_MAP.put("写入脚本压缩包失败", "Failed to write scripts archive");
+        EN_MAP.put("写入错误", "Write error");
+        EN_MAP.put("脚本导出成功", "Userscript Exported");
+        EN_MAP.put("分享用户脚本", "Share Userscript");
+        EN_MAP.put("分享脚本压缩包", "Share Userscripts Archive");
+        EN_MAP.put("已导出脚本「", "Exported script \"");
+        EN_MAP.put("」（", "\" (");
+        EN_MAP.put("）至：", ") to:");
+        EN_MAP.put("已打包导出 ", "Exported ");
+        EN_MAP.put(" 个用户脚本（", " userscripts (");
         EN_MAP.put("手动导入", "Manual Import");
         EN_MAP.put("所有网站", "All Sites");
         EN_MAP.put("在当前页运行一次", "Run Once on Current Page");

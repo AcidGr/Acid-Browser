@@ -33,6 +33,9 @@ public class UserscriptManager {
      */
     public static final int MAX_SCRIPT_BYTES = 20 * 1024 * 1024; // 20 MB
 
+    /** Built-in default userscript file shipped in {@code assets/userscripts/}. */
+    public static final String BUILTIN_DEFAULT_SCRIPT_FILE = "anti_app_hijack.user.js";
+
     private final Context mContext;
     private final File mWorkspaceDir;
     private final File mUserscriptsDir;
@@ -348,9 +351,9 @@ public class UserscriptManager {
             Log.e(TAG, "agent_bridge.js asset is missing or empty; page automation will be unavailable");
         }
 
-        File defaultScript = new File(mUserscriptsDir, "anti_app_hijack.user.js");
+        File defaultScript = new File(mUserscriptsDir, BUILTIN_DEFAULT_SCRIPT_FILE);
         if (!defaultScript.exists()) {
-            String src = AcidIo.readAssetUtf8OrEmpty(mContext, "userscripts/anti_app_hijack.user.js");
+            String src = AcidIo.readAssetUtf8OrEmpty(mContext, "userscripts/" + BUILTIN_DEFAULT_SCRIPT_FILE);
             if (src.isEmpty()) {
                 Log.w(TAG, "Bundled userscript asset missing; skipping default install");
             } else if (!AcidIo.writeFileUtf8Safe(defaultScript, src)) {
@@ -359,7 +362,7 @@ public class UserscriptManager {
         } else {
             String existing = AcidIo.readFileUtf8OrEmpty(defaultScript, 64 * 1024);
             if (existing.contains("https://acid.browser/userscripts") && !existing.contains("@grant")) {
-                String src = AcidIo.readAssetUtf8OrEmpty(mContext, "userscripts/anti_app_hijack.user.js");
+                String src = AcidIo.readAssetUtf8OrEmpty(mContext, "userscripts/" + BUILTIN_DEFAULT_SCRIPT_FILE);
                 if (!src.isEmpty()) {
                     AcidIo.writeFileUtf8Safe(defaultScript, src);
                 }
@@ -858,6 +861,24 @@ public class UserscriptManager {
             ? setAcidEnabledDirective(content, wasEnabled)
             : content;
         return installUserscript(meta.fileName, finalContent);
+    }
+
+    /**
+     * Returns whether {@code meta} corresponds to a bundled preset script shipped with the app.
+     */
+    public static boolean isBuiltinScript(UserscriptMeta meta) {
+        return meta != null && BUILTIN_DEFAULT_SCRIPT_FILE.equalsIgnoreCase(meta.fileName);
+    }
+
+    /**
+     * Reads a script's full UTF-8 source through boundary-checked path resolution, or returns
+     * {@code null} when missing, invalid, or exceeding {@link #MAX_SCRIPT_BYTES}.
+     */
+    public String readScriptSource(String fileName) {
+        File f = resolveScriptFile(fileName);
+        if (f == null || !f.exists() || !f.isFile()) return null;
+        String src = AcidIo.readFileUtf8OrEmpty(f, MAX_SCRIPT_BYTES);
+        return src.isEmpty() ? null : src;
     }
 
     private File resolveScriptFile(String name) {

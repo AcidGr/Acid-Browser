@@ -35,6 +35,8 @@ public class UserscriptSheet extends AcidBottomSheetView {
         /** Lists commands scripts registered on the current page; null callback result = none. */
         void onQueryCommands(UserscriptManager.MenuCommandsCallback cb);
         void onRunCommand(UserscriptManager.MenuCommand cmd);
+        void onExportScript(UserscriptMeta meta);
+        void onExportScripts(List<UserscriptMeta> scripts);
     }
 
     private final UserscriptManager mManager;
@@ -98,11 +100,25 @@ public class UserscriptSheet extends AcidBottomSheetView {
                 });
 
                 if (scripts.isEmpty()) {
+                    setAction(AcidIcons.ICON_PLUS, "导入脚本", 0, new OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            showImportDialog();
+                        }
+                    });
                     container.addView(AcidWidgets.emptyState(
                         ctx, mIsDarkMode, AcidIcons.ICON_FILE, "暂无用户脚本"
                     ));
                     return;
                 }
+
+                final List<UserscriptMeta> snapshot = new ArrayList<UserscriptMeta>(scripts);
+                setAction(AcidIcons.ICON_PLUS, "导入 / 导出", 0, new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showHeaderActionMenu(v, snapshot);
+                    }
+                });
 
                 container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "已安装脚本 (" + scripts.size() + ")"));
                 for (int i = 0; i < scripts.size(); i++) {
@@ -120,6 +136,77 @@ public class UserscriptSheet extends AcidBottomSheetView {
                 cancelDiskSync();
             }
         });
+    }
+
+    private void showHeaderActionMenu(View anchor, final List<UserscriptMeta> scripts) {
+        final Context ctx = getContext();
+        List<AcidContextMenu.ActionItem> actions = new ArrayList<AcidContextMenu.ActionItem>();
+        actions.add(new AcidContextMenu.ActionItem(AcidIcons.ICON_PLUS, "导入脚本", new Runnable() {
+            @Override
+            public void run() {
+                showImportDialog();
+            }
+        }));
+        if (scripts != null && !scripts.isEmpty()) {
+            actions.add(new AcidContextMenu.ActionItem(AcidIcons.ICON_DOWNLOAD, "导出全部脚本", new Runnable() {
+                @Override
+                public void run() {
+                    if (mActionListener != null) {
+                        mActionListener.onExportScripts(new ArrayList<UserscriptMeta>(scripts));
+                    }
+                }
+            }));
+            actions.add(new AcidContextMenu.ActionItem(AcidIcons.ICON_CHECK, "选择导出脚本", new Runnable() {
+                @Override
+                public void run() {
+                    showSelectExportDialog(scripts);
+                }
+            }));
+        }
+        AcidContextMenu.showForAnchor(ctx, anchor, mIsDarkMode, AcidLocale.tr("脚本操作"), actions);
+    }
+
+    private void showSelectExportDialog(final List<UserscriptMeta> scripts) {
+        if (scripts == null || scripts.isEmpty()) return;
+        final Context ctx = getContext();
+        final String[] labels = new String[scripts.size()];
+        final boolean[] checked = new boolean[scripts.size()];
+        boolean hasCustom = false;
+        for (int i = 0; i < scripts.size(); i++) {
+            UserscriptMeta m = scripts.get(i);
+            boolean builtin = UserscriptManager.isBuiltinScript(m);
+            if (!builtin) hasCustom = true;
+            labels[i] = builtin ? (AcidLocale.tr("[预设] ") + m.name) : m.name;
+        }
+        for (int i = 0; i < scripts.size(); i++) {
+            checked[i] = !hasCustom || !UserscriptManager.isBuiltinScript(scripts.get(i));
+        }
+
+        AcidDialogs.chooseMulti(
+            ctx, mIsDarkMode,
+            "选择导出脚本",
+            labels,
+            checked,
+            "导出",
+            false,
+            new AcidDialogs.MultiChoiceCallback() {
+                @Override
+                public boolean onConfirmed(boolean[] selected) {
+                    List<UserscriptMeta> chosen = new ArrayList<UserscriptMeta>();
+                    for (int i = 0; i < scripts.size() && i < selected.length; i++) {
+                        if (selected[i]) chosen.add(scripts.get(i));
+                    }
+                    if (chosen.isEmpty()) {
+                        AcidFeedback.warn(ctx, "请至少选择一个脚本");
+                        return false;
+                    }
+                    if (mActionListener != null) {
+                        mActionListener.onExportScripts(chosen);
+                    }
+                    return true;
+                }
+            }
+        );
     }
 
     /** Fills {@code box} with the commands scripts registered on the page behind this sheet. */
@@ -154,6 +241,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
     private static String formatScriptSubtitle(UserscriptMeta meta) {
         StringBuilder sb = new StringBuilder();
         if (!meta.enabled) sb.append("已停用 · ");
+        if (UserscriptManager.isBuiltinScript(meta)) sb.append("[预设] ");
         sb.append(meta.describeScope());
         if (!TextUtils.isEmpty(meta.version)) sb.append(" · v").append(meta.version);
         sb.append(" · ").append(meta.runAt);
@@ -246,6 +334,12 @@ public class UserscriptSheet extends AcidBottomSheetView {
             @Override
             public void run() {
                 checkUpdate(meta);
+            }
+        }));
+        actions.add(new AcidContextMenu.ActionItem(AcidIcons.ICON_DOWNLOAD, "导出脚本", new Runnable() {
+            @Override
+            public void run() {
+                if (mActionListener != null) mActionListener.onExportScript(meta);
             }
         }));
         actions.add(new AcidContextMenu.ActionItem(AcidIcons.ICON_INFO, "查看脚本详情", new Runnable() {
@@ -388,6 +482,22 @@ public class UserscriptSheet extends AcidBottomSheetView {
                         }
                     }
                 );
+                TextView btnExport = AcidWidgets.secondaryButton(
+                    ctx, mIsDarkMode, "导出脚本", AcidTheme.text(mIsDarkMode),
+                    new OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            if (mActionListener != null) mActionListener.onExportScript(meta);
+                        }
+                    }
+                );
+                View secondRow = AcidWidgets.buttonRow(ctx, btnEdit, btnExport);
+                LinearLayout.LayoutParams secondLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                secondLp.topMargin = AcidTheme.dp(ctx, 10);
+                footer.addView(secondRow, secondLp);
+
                 TextView btnUpdate = AcidWidgets.secondaryButton(
                     ctx, mIsDarkMode, "检查更新", AcidTheme.text(mIsDarkMode),
                     new OnClickListener() {
@@ -397,12 +507,26 @@ public class UserscriptSheet extends AcidBottomSheetView {
                         }
                     }
                 );
-                View secondRow = AcidWidgets.buttonRow(ctx, btnEdit, btnUpdate);
-                LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
+                TextView btnCopy = AcidWidgets.secondaryButton(
+                    ctx, mIsDarkMode, "复制源码", AcidTheme.text(mIsDarkMode),
+                    new OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            String source = mManager != null ? mManager.readScriptSource(meta.fileName) : null;
+                            if (source == null) {
+                                AcidFeedback.error(ctx, "无法读取脚本文件");
+                                return;
+                            }
+                            AcidIo.copyToClipboard(ctx, meta.name, source, "已复制脚本源码");
+                        }
+                    }
+                );
+                View thirdRow = AcidWidgets.buttonRow(ctx, btnUpdate, btnCopy);
+                LinearLayout.LayoutParams thirdLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 );
-                editLp.topMargin = AcidTheme.dp(ctx, 10);
-                footer.addView(secondRow, editLp);
+                thirdLp.topMargin = AcidTheme.dp(ctx, 10);
+                footer.addView(thirdRow, thirdLp);
             }
         }).withRawTitle().withAction(AcidIcons.ICON_TRASH, "删除", AcidTheme.COLOR_RED, new OnClickListener() {
             @Override
@@ -416,7 +540,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
     /** Full-screen source editor; saves back to the same file and reloads the engine. */
     private void showEditor(final UserscriptMeta meta) {
         final Context ctx = getContext();
-        final String original = readScriptSource(meta);
+        final String original = (mManager != null && meta != null) ? mManager.readScriptSource(meta.fileName) : null;
         if (original == null) {
             AcidFeedback.error(ctx, "无法读取脚本文件");
             return;
@@ -451,13 +575,6 @@ public class UserscriptSheet extends AcidBottomSheetView {
                 }
             }
         );
-    }
-
-    private String readScriptSource(UserscriptMeta meta) {
-        java.io.File f = new java.io.File(mManager.getUserscriptsDir(), meta.fileName);
-        if (!f.exists()) return null;
-        String src = AcidIo.readFileUtf8OrEmpty(f, UserscriptManager.MAX_SCRIPT_BYTES);
-        return src.isEmpty() ? null : src;
     }
 
     /** Checks {@code @updateURL} in the background and offers to install a newer version. */

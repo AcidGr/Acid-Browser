@@ -280,6 +280,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testAuditHardeningRegressions(); }
         });
 
+        // 42. Userscript Export & Preset Identification
+        run("42. Userscript Export: Preset Detection, Safe Source Read, Single .user.js & Streaming ZIP Export + Locale", new TestCase() {
+            @Override public void execute() throws Exception { testUserscriptExportAndPresets(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -7659,6 +7664,159 @@ public final class TestRunner {
             File[] remaining = parentDir.listFiles();
             assertEquals(Integer.valueOf(0), Integer.valueOf(remaining != null ? remaining.length : -1),
                 "deleteChildrenRecursively must delete all child files and subdirectories");
+        } finally {
+            AcidIo.deleteRecursively(tmpRoot);
+        }
+    }
+
+    // =========================================================================
+    // 42. Userscript Export & Preset Identification
+    // =========================================================================
+
+    private static void testUserscriptExportAndPresets() throws Exception {
+        File tmpRoot = new File(System.getProperty("java.io.tmpdir"), "acid_us_export_" + System.nanoTime());
+        File wsDir = new File(tmpRoot, "ws");
+        File exportDir = new File(tmpRoot, "export");
+        wsDir.mkdirs();
+        exportDir.mkdirs();
+        try {
+            UserscriptManager mgr = new UserscriptManager(wsDir);
+            String presetSrc = "// ==UserScript==\n"
+                + "// @name         Acid Anti-Hijack\n"
+                + "// @namespace    https://acid.browser/userscripts\n"
+                + "// @version      1.0.0\n"
+                + "// @match        *://*/*\n"
+                + "// @grant        none\n"
+                + "// ==/UserScript==\n"
+                + "(function(){ window.__preset = 1; })();\n";
+            String customSrcA = "// ==UserScript==\n"
+                + "// @name         Custom Helper\n"
+                + "// @namespace    https://example.com\n"
+                + "// @version      2.1.0\n"
+                + "// @match        https://example.com/*\n"
+                + "// ==/UserScript==\n"
+                + "console.log('custom-a');\n";
+            String customSrcB = "// ==UserScript==\n"
+                + "// @name         Second Tool\n"
+                + "// @namespace    https://example.org\n"
+                + "// @version      1.0.0\n"
+                + "// @match        https://example.org/*\n"
+                + "// ==/UserScript==\n"
+                + "console.log('custom-b');\n";
+
+            assertTrue(mgr.installUserscript(UserscriptManager.BUILTIN_DEFAULT_SCRIPT_FILE, presetSrc) == null,
+                "Install preset script succeeds");
+            assertTrue(mgr.installUserscript("custom_helper.user.js", customSrcA) == null,
+                "Install custom script A succeeds");
+            assertTrue(mgr.installUserscript("second_tool.user.js", customSrcB) == null,
+                "Install custom script B succeeds");
+
+            // 1. Preset detection & path-guarded source read
+            UserscriptMeta presetMeta = UserscriptMeta.parse(UserscriptManager.BUILTIN_DEFAULT_SCRIPT_FILE, presetSrc);
+            UserscriptMeta customMetaA = UserscriptMeta.parse("custom_helper.user.js", customSrcA);
+            UserscriptMeta customMetaB = UserscriptMeta.parse("second_tool.user.js", customSrcB);
+            assertTrue(UserscriptManager.isBuiltinScript(presetMeta), "Builtin preset script recognized");
+            assertTrue(!UserscriptManager.isBuiltinScript(customMetaA), "Custom script not marked as builtin");
+            assertEquals(customSrcA, mgr.readScriptSource("custom_helper.user.js"), "readScriptSource returns exact script source");
+            assertTrue(mgr.readScriptSource("../escape.user.js") == null, "readScriptSource blocks parent directory traversal");
+
+            // 2. Safe export filename normalization
+            UserscriptMeta unsafeMeta = UserscriptMeta.parse("../../evil/name?.user.js", customSrcA);
+            String safeName = UserscriptTransferHelper.resolveExportFileName(unsafeMeta);
+            assertTrue(!safeName.contains("/") && !safeName.contains("\\") && !safeName.contains(".."),
+                "resolveExportFileName strips path traversal: " + safeName);
+            assertTrue(safeName.endsWith(".user.js") || safeName.endsWith(".js"),
+                "resolveExportFileName preserves script extension: " + safeName);
+
+            // 3. Single script export & collision deduplication + lossless parse round-trip
+            UserscriptTransferHelper.ExportResult r1 =
+                UserscriptTransferHelper.exportSingleScriptToDir(mgr, customMetaA, exportDir);
+            assertTrue(r1.outFile.isFile() && !r1.isZip && r1.exportedCount == 1,
+                "Single script export writes standalone .user.js file");
+            assertEquals("custom_helper.user.js", r1.outFile.getName(), "First exported filename preserved");
+            String exportedContent = AcidIo.readFileUtf8(r1.outFile);
+            assertEquals(customSrcA, exportedContent, "Single exported script content matches source byte-for-byte");
+            UserscriptMeta reparsed = UserscriptMeta.parse(r1.outFile.getName(), exportedContent);
+            assertEquals("Custom Helper", reparsed.name, "Round-trip metadata name intact");
+            assertEquals("2.1.0", reparsed.version, "Round-trip metadata version intact");
+
+            UserscriptTransferHelper.ExportResult r2 =
+                UserscriptTransferHelper.exportSingleScriptToDir(mgr, customMetaA, exportDir);
+            assertTrue(!r2.outFile.getName().equals(r1.outFile.getName()) && r2.outFile.isFile(),
+                "Duplicate single export deduplicates filename cleanly: " + r2.outFile.getName());
+
+            // 4. Streaming batch ZIP export (flat safe entries, deduplication, no leftover temp files)
+            List<UserscriptMeta> batch = Arrays.asList(presetMeta, customMetaA, customMetaB, customMetaA);
+            UserscriptTransferHelper.ExportResult zipRes =
+                UserscriptTransferHelper.exportScriptsZipToDir(mgr, batch, exportDir, "20261204_182000");
+            assertTrue(zipRes.isZip && zipRes.outFile.isFile(), "Batch export creates ZIP archive");
+            assertEquals("acid_userscripts_20261204_182000.zip", zipRes.outFile.getName(), "Batch ZIP filename matches stamp");
+            assertEquals(Integer.valueOf(4), Integer.valueOf(zipRes.exportedCount), "All 4 entries exported");
+
+            Map<String, String> zipContents = new HashMap<String, String>();
+            java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new FileInputStream(zipRes.outFile));
+            try {
+                java.util.zip.ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    String entryName = ze.getName();
+                    assertTrue(!entryName.contains("/") && !entryName.contains("\\") && !entryName.contains(".."),
+                        "ZIP entry must be flat and safe: " + entryName);
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = zis.read(buf)) != -1) {
+                        baos.write(buf, 0, n);
+                    }
+                    zipContents.put(entryName, new String(baos.toByteArray(), StandardCharsets.UTF_8));
+                    zis.closeEntry();
+                }
+            } finally {
+                AcidIo.closeQuietly(zis);
+            }
+            assertEquals(Integer.valueOf(4), Integer.valueOf(zipContents.size()), "Duplicate entry names deduplicated inside ZIP");
+            assertEquals(presetSrc, zipContents.get(UserscriptManager.BUILTIN_DEFAULT_SCRIPT_FILE), "Preset script matches inside ZIP");
+            assertEquals(customSrcA, zipContents.get("custom_helper.user.js"), "Custom script A matches inside ZIP");
+            assertEquals(customSrcB, zipContents.get("second_tool.user.js"), "Custom script B matches inside ZIP");
+            assertEquals(customSrcA, zipContents.get("custom_helper_2.user.js"), "Duplicate script A renamed cleanly inside ZIP");
+
+            File[] exportFiles = exportDir.listFiles();
+            if (exportFiles != null) {
+                for (File ef : exportFiles) {
+                    assertTrue(!ef.getName().contains(".tmp_"), "No leftover temp files in exportDir: " + ef.getName());
+                }
+            }
+
+            // 5. Empty/missing batch export fails cleanly
+            boolean emptyRejected = false;
+            try {
+                UserscriptTransferHelper.exportScriptsZipToDir(mgr, Collections.<UserscriptMeta>emptyList(), exportDir, "empty");
+            } catch (IOException expected) {
+                emptyRejected = true;
+            }
+            assertTrue(emptyRejected, "Empty batch export rejects cleanly");
+
+            // 6. English locale mappings for export UI & error messages
+            AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_EN);
+            try {
+                assertEquals("Import / Export", AcidLocale.tr("导入 / 导出"), "Header label translated");
+                assertEquals("Export Script", AcidLocale.tr("导出脚本"), "Export Script translated");
+                assertEquals("Export All Scripts", AcidLocale.tr("导出全部脚本"), "Export All Scripts translated");
+                assertEquals("Select Scripts to Export", AcidLocale.tr("选择导出脚本"), "Select Scripts to Export translated");
+                assertEquals("[Preset] All Sites", AcidLocale.tr("[预设] 所有网站"), "Preset prefix translated cleanly");
+                assertEquals("Disabled · [Preset] All Sites · v1.0.0 · document-idle",
+                    AcidLocale.tr("已停用 · [预设] 所有网站 · v1.0.0 · document-idle"),
+                    "Disabled preset script subtitle translated cleanly");
+                assertEquals("Failed to export script: write error", AcidLocale.tr("导出脚本失败: write error"),
+                    "Export error prefix translated");
+                assertEquals("Failed to export script: Unable to read script file",
+                    AcidLocale.tr("导出脚本失败: 无法读取脚本文件"),
+                    "Export error message body translated");
+                assertEquals("Failed to export script: Too many scripts to export (max 200)",
+                    AcidLocale.tr("导出脚本失败: 导出脚本数量超过上限（最多 200 个）"),
+                    "Dynamic export limit error translated");
+            } finally {
+                AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
+            }
         } finally {
             AcidIo.deleteRecursively(tmpRoot);
         }

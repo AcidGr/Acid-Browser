@@ -587,6 +587,28 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                 public void onRunCommand(UserscriptManager.MenuCommand cmd) {
                     if (mController != null) mController.runUserscriptCommand(cmd);
                 }
+
+                @Override
+                public void onExportScript(UserscriptMeta meta) {
+                    UserscriptTransferHelper.exportSingleAndPromptShare(
+                        BrowserActivity.this,
+                        mController,
+                        mController != null ? mController.getUserscriptManager() : null,
+                        meta,
+                        mIsDarkMode
+                    );
+                }
+
+                @Override
+                public void onExportScripts(java.util.List<UserscriptMeta> scripts) {
+                    UserscriptTransferHelper.exportBatchAndPromptShare(
+                        BrowserActivity.this,
+                        mController,
+                        mController != null ? mController.getUserscriptManager() : null,
+                        scripts,
+                        mIsDarkMode
+                    );
+                }
             }
         );
         attachModalSheet(mUserscriptSheet);
