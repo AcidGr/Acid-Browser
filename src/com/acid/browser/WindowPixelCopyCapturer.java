@@ -404,7 +404,6 @@ public final class WindowPixelCopyCapturer {
         Choreographer.FrameCallback frameCallback;
         Runnable postTraversalRunnable;
         Runnable watchdogRunnable;
-        Bitmap inFlightBitmap;
 
         PendingCapture(BitmapCaptureCallback callback) {
             this.callback = callback;
@@ -412,18 +411,18 @@ public final class WindowPixelCopyCapturer {
 
         void finish(Bitmap bmp, CopyBounds bounds) {
             if (!done.compareAndSet(false, true)) {
-                recycleQuietly(bmp);
+                ScreenshotCaptureHelper.recycleQuietly(bmp);
                 return;
             }
-            Bitmap toRecycle = (inFlightBitmap != null && inFlightBitmap != bmp) ? inFlightBitmap : null;
-            inFlightBitmap = null;
             removePending(this);
             cancelFrameAndWatchdog();
             if (maskHandle != null) {
                 maskHandle.release();
                 maskHandle = null;
             }
-            recycleQuietly(toRecycle);
+            // Do not recycle any in-flight PixelCopy Bitmap here: RenderThread may still be
+            // writing into it after a watchdog timeout or shutdown. Late onResult() / !dispatched
+            // handles recycling safely once PixelCopy releases the surface.
             callback.onCaptureComplete(bmp, bounds);
         }
 
@@ -629,7 +628,6 @@ public final class WindowPixelCopyCapturer {
         }
 
         final Bitmap copyBmp = destBitmap;
-        pending.inFlightBitmap = copyBmp;
         Rect srcRect = new Rect(bounds.srcLeft, bounds.srcTop, bounds.srcRight, bounds.srcBottom);
         boolean dispatched = PixelCopyReflector.request(
             window,
@@ -639,7 +637,7 @@ public final class WindowPixelCopyCapturer {
                 @Override
                 public void onResult(int copyResult) {
                     if (mShutdown || copyResult != PIXEL_COPY_SUCCESS || copyBmp.isRecycled()) {
-                        recycleQuietly(copyBmp);
+                        ScreenshotCaptureHelper.recycleQuietly(copyBmp);
                         pending.finish(null, null);
                         return;
                     }
@@ -649,7 +647,7 @@ public final class WindowPixelCopyCapturer {
             mMainHandler
         );
         if (!dispatched) {
-            recycleQuietly(copyBmp);
+            ScreenshotCaptureHelper.recycleQuietly(copyBmp);
             pending.finish(null, null);
         }
     }
@@ -672,14 +670,6 @@ public final class WindowPixelCopyCapturer {
     private boolean isActivityInvalid() {
         if (mActivity == null || mActivity.isFinishing()) return true;
         return mActivity.isDestroyed();
-    }
-
-    private static void recycleQuietly(Bitmap bmp) {
-        if (bmp != null && !bmp.isRecycled()) {
-            try {
-                bmp.recycle();
-            } catch (Throwable ignored) {}
-        }
     }
 
     /**

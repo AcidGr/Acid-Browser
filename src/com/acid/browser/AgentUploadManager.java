@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Coordinates Agent/MCP workspace file uploads cleanly without expanding WebView UI logic.
@@ -37,7 +38,6 @@ public class AgentUploadManager {
     public static final String DIR_SKILLS = "skills";
 
     public static final Set<String> PROTECTED_ROOT_STATE_FILES;
-    public static final Set<String> PROTECTED_WORKSPACE_DIRS;
     private static final Set<String> PROTECTED_WORKSPACE_NAMES;
     static {
         Set<String> stateFiles = new HashSet<String>();
@@ -48,15 +48,11 @@ public class AgentUploadManager {
         stateFiles.add("userscript_storage.json");
         PROTECTED_ROOT_STATE_FILES = Collections.unmodifiableSet(stateFiles);
 
-        Set<String> dirs = new HashSet<String>();
-        dirs.add(DIR_HOMEPAGE);
-        dirs.add(DIR_USERSCRIPTS);
-        dirs.add(DIR_ADBLOCK);
-        dirs.add(DIR_SKILLS);
-        PROTECTED_WORKSPACE_DIRS = Collections.unmodifiableSet(dirs);
-
         Set<String> all = new HashSet<String>(stateFiles);
-        all.addAll(dirs);
+        all.add(DIR_HOMEPAGE);
+        all.add(DIR_USERSCRIPTS);
+        all.add(DIR_ADBLOCK);
+        all.add(DIR_SKILLS);
         PROTECTED_WORKSPACE_NAMES = Collections.unmodifiableSet(all);
     }
 
@@ -163,7 +159,7 @@ public class AgentUploadManager {
         private final long expiresAtMs;
         private final CountDownLatch latch = new CountDownLatch(1);
         private volatile ConsumeResult result = null;
-        private volatile boolean finished = false;
+        private final AtomicBoolean finished = new AtomicBoolean(false);
 
         private ArmedUpload(int tabId, List<File> files, long expiresAtMs) {
             this.tabId = tabId;
@@ -172,8 +168,7 @@ public class AgentUploadManager {
         }
 
         private void complete(ConsumeResult r) {
-            if (finished) return;
-            finished = true;
+            if (!finished.compareAndSet(false, true)) return;
             result = r;
             latch.countDown();
         }

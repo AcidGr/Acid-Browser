@@ -60,7 +60,6 @@ public class AcidAgentLoop {
     private volatile boolean mRunning = false;
     private volatile boolean mStopRequested = false;
     private volatile boolean mPausedForTakeover = false;
-    private volatile int mMaxLoopSteps = DEFAULT_MAX_LOOP_STEPS;
     private volatile Thread mWorkerThread = null;
     private final Object mWorkerLock = new Object();
     private final java.util.Set<Thread> mActiveWorkers = new java.util.HashSet<Thread>();
@@ -196,16 +195,14 @@ public class AcidAgentLoop {
 
     private static void disconnectQuietly(final HttpURLConnection conn) {
         if (conn == null) return;
-        Thread t = new Thread(new Runnable() {
+        AcidAsync.run(new Runnable() {
             @Override
             public void run() {
                 try {
                     conn.disconnect();
                 } catch (Exception ignored) {}
             }
-        }, "acid-agent-disconnect");
-        t.setDaemon(true);
-        t.start();
+        });
     }
 
     public void stopLoop() {
@@ -300,39 +297,31 @@ public class AcidAgentLoop {
     public void closePendingRunningUiItems(AcidSessionStore.AgentSession session, String stopNotice) {
         if (session == null) return;
         List<AcidSessionStore.UiMessageItem> runningItemsToNotify = new ArrayList<AcidSessionStore.UiMessageItem>();
-        if (mSessionStore != null) {
-            synchronized (mSessionStore) {
-                for (AcidSessionStore.UiMessageItem item : session.uiItems) {
-                    if (item != null && item.isRunning) {
-                        item.isRunning = false;
-                        if (AcidSessionStore.TYPE_TOOL.equals(item.type)) {
-                            if (item.toolResult == null
-                                    || item.toolResult.contains("正在执行")
-                                    || item.toolResult.contains("正在生成调用参数")) {
-                                item.toolResult = stopNotice != null ? stopNotice : "[执行结束]";
-                            }
-                        } else if (AcidSessionStore.TYPE_THINKING.equals(item.type)) {
-                            if (item.text == null || item.text.trim().isEmpty()) {
-                                item.text = stopNotice != null ? stopNotice : "[思考结束]";
-                            }
-                        } else if (AcidSessionStore.TYPE_ASSISTANT.equals(item.type)) {
-                            if (item.text == null || item.text.trim().isEmpty()) {
-                                item.text = stopNotice != null ? stopNotice : "[回答结束]";
-                            }
-                        }
-                        runningItemsToNotify.add(item);
-                    }
-                }
-                if (!runningItemsToNotify.isEmpty()) {
-                    mSessionStore.saveSession(session);
-                }
-            }
-        } else {
+        Object lock = mSessionStore != null ? (Object) mSessionStore : (Object) session;
+        synchronized (lock) {
             for (AcidSessionStore.UiMessageItem item : session.uiItems) {
                 if (item != null && item.isRunning) {
                     item.isRunning = false;
+                    if (AcidSessionStore.TYPE_TOOL.equals(item.type)) {
+                        if (item.toolResult == null
+                                || item.toolResult.contains("正在执行")
+                                || item.toolResult.contains("正在生成调用参数")) {
+                            item.toolResult = stopNotice != null ? stopNotice : "[执行结束]";
+                        }
+                    } else if (AcidSessionStore.TYPE_THINKING.equals(item.type)) {
+                        if (item.text == null || item.text.trim().isEmpty()) {
+                            item.text = stopNotice != null ? stopNotice : "[思考结束]";
+                        }
+                    } else if (AcidSessionStore.TYPE_ASSISTANT.equals(item.type)) {
+                        if (item.text == null || item.text.trim().isEmpty()) {
+                            item.text = stopNotice != null ? stopNotice : "[回答结束]";
+                        }
+                    }
                     runningItemsToNotify.add(item);
                 }
+            }
+            if (mSessionStore != null && !runningItemsToNotify.isEmpty()) {
+                mSessionStore.saveSession(session);
             }
         }
         for (AcidSessionStore.UiMessageItem item : runningItemsToNotify) {
@@ -661,6 +650,7 @@ public class AcidAgentLoop {
                     runAgentLoopInternal(session, effectivePrompt, attachments, runGen);
                 } finally {
                     if (!timedOutWaitingPrev) {
+                        final boolean shouldClosePendingItems;
                         final boolean shouldReleaseOrphanedBinding;
                         final int observedGen;
                         synchronized (mWorkerLock) {
@@ -669,13 +659,20 @@ public class AcidAgentLoop {
                                 mWorkerThread = null;
                             }
                             observedGen = mRunGeneration.get();
-                            shouldReleaseOrphanedBinding = (observedGen != runGen)
+                            shouldClosePendingItems = (observedGen != runGen)
                                 && !mRunning
-                                && !mPausedForTakeover
                                 && mActiveWorkers.isEmpty();
+                            shouldReleaseOrphanedBinding = shouldClosePendingItems && !mPausedForTakeover;
+                        }
+                        if (shouldClosePendingItems) {
+                            closePendingRunningUiItems(
+                                session,
+                                mStopRequested
+                                    ? "[任务已由用户手动停止]"
+                                    : (mPausedForTakeover ? "[用户接管，任务等待]" : null)
+                            );
                         }
                         if (shouldReleaseOrphanedBinding) {
-                            closePendingRunningUiItems(session, null);
                             mMainHandler.post(new Runnable() {
                                 @Override
                                 public void run() {
@@ -859,8 +856,8 @@ public class AcidAgentLoop {
             // Guarded ReAct autonomous loop: continues until task completed, stopped by user, takeover requested, or max steps reached
             for (int step = 1; ; step++) {
                 if (isRunCancelled(runGen)) break;
-                if (step > mMaxLoopSteps) {
-                    addErrorItem(session, "已达到单次任务最大自主执行步数上限 (" + mMaxLoopSteps + " 步)，智能体已暂停以防止死循环。如需继续，请发送新指令。");
+                if (step > DEFAULT_MAX_LOOP_STEPS) {
+                    addErrorItem(session, "已达到单次任务最大自主执行步数上限 (" + DEFAULT_MAX_LOOP_STEPS + " 步)，智能体已暂停以防止死循环。如需继续，请发送新指令。");
                     break;
                 }
                 notifyState(true, false, step, runGen);
@@ -928,7 +925,7 @@ public class AcidAgentLoop {
                 List<JSONObject> turnImages = new ArrayList<JSONObject>();
                 try {
                     for (int i = 0; i < toolCalls.length(); i++) {
-                        if (mStopRequested || mRunGeneration.get() != runGen) break;
+                        if (isRunCancelled(runGen)) break;
                         JSONObject tc = toolCalls.getJSONObject(i);
                         String callId = tc.optString("id", "call_" + step + "_" + i);
                         JSONObject fn = tc.optJSONObject("function");
@@ -950,28 +947,41 @@ public class AcidAgentLoop {
                         String resolvedSummary = parsedArgs != null
                             ? summarizeToolArgs(toolName, parsedArgs)
                             : (toolName + " · [invalid JSON args]");
-                        AcidSessionStore.UiMessageItem toolUiItem = findRunningToolUiItem(session, callId);
-                        if (toolUiItem != null) {
-                            toolUiItem.toolName = toolName;
-                            toolUiItem.toolSummary = resolvedSummary;
-                            toolUiItem.toolArgsJson = prettyArgs;
-                            toolUiItem.toolResult = "正在执行...";
-                            toolUiItem.isRunning = true;
-                            notifyItemUpdated(toolUiItem);
-                        } else {
-                            toolUiItem = new AcidSessionStore.UiMessageItem();
-                            toolUiItem.type = AcidSessionStore.TYPE_TOOL;
-                            toolUiItem.toolCallId = callId;
-                            toolUiItem.toolName = toolName;
-                            toolUiItem.toolSummary = resolvedSummary;
-                            toolUiItem.toolArgsJson = prettyArgs;
-                            toolUiItem.toolResult = "正在执行...";
-                            toolUiItem.isRunning = true;
-                            toolUiItem.timestamp = System.currentTimeMillis();
-                            synchronized (mSessionStore) {
-                                session.uiItems.add(toolUiItem);
+                        final AcidSessionStore.UiMessageItem toolUiItem;
+                        final boolean createdNewItem;
+                        Object sessionLock = mSessionStore != null ? (Object) mSessionStore : (Object) session;
+                        synchronized (sessionLock) {
+                            if (isRunCancelled(runGen)) {
+                                break;
                             }
+                            AcidSessionStore.UiMessageItem existingItem = findRunningToolUiItem(session, callId);
+                            if (existingItem != null) {
+                                existingItem.toolName = toolName;
+                                existingItem.toolSummary = resolvedSummary;
+                                existingItem.toolArgsJson = prettyArgs;
+                                existingItem.toolResult = "正在执行...";
+                                existingItem.isRunning = true;
+                                toolUiItem = existingItem;
+                                createdNewItem = false;
+                            } else {
+                                AcidSessionStore.UiMessageItem fresh = new AcidSessionStore.UiMessageItem();
+                                fresh.type = AcidSessionStore.TYPE_TOOL;
+                                fresh.toolCallId = callId;
+                                fresh.toolName = toolName;
+                                fresh.toolSummary = resolvedSummary;
+                                fresh.toolArgsJson = prettyArgs;
+                                fresh.toolResult = "正在执行...";
+                                fresh.isRunning = true;
+                                fresh.timestamp = System.currentTimeMillis();
+                                session.uiItems.add(fresh);
+                                toolUiItem = fresh;
+                                createdNewItem = true;
+                            }
+                        }
+                        if (createdNewItem) {
                             notifyItemAdded(toolUiItem);
+                        } else {
+                            notifyItemUpdated(toolUiItem);
                         }
 
                         // Execute tool (or reject immediately on malformed JSON arguments instead of running with {})
@@ -980,19 +990,22 @@ public class AcidAgentLoop {
                             : new AcidSandboxTools.ToolExecResult(
                                 "Error: Invalid JSON arguments for tool '" + toolName + "' (" + argsParseError
                                     + "). Please re-issue the tool call with valid JSON.",
-                                false,
-                                null
+                                false
                             );
 
-                        if (mStopRequested || mRunGeneration.get() != runGen) {
+                        boolean cancelledAfterExec = isRunCancelled(runGen);
+                        synchronized (sessionLock) {
+                            if (!cancelledAfterExec || toolUiItem.isRunning
+                                    || (toolUiItem.toolResult != null && toolUiItem.toolResult.contains("正在执行"))) {
+                                toolUiItem.isRunning = false;
+                                toolUiItem.toolResult = execRes.outputText;
+                                toolUiItem.isError = execRes.outputText != null && execRes.outputText.startsWith("Error:");
+                            }
+                        }
+                        notifyItemUpdated(toolUiItem);
+                        if (cancelledAfterExec) {
                             break;
                         }
-
-                        // Update Tool Call UI bubble with complete result
-                        toolUiItem.isRunning = false;
-                        toolUiItem.toolResult = execRes.outputText;
-                        toolUiItem.isError = execRes.outputText != null && execRes.outputText.startsWith("Error:");
-                        notifyItemUpdated(toolUiItem);
 
                         JSONObject toolMsg = new JSONObject();
                         toolMsg.put("role", "tool");
@@ -1057,14 +1070,12 @@ public class AcidAgentLoop {
                 addErrorItem(session, "请求异常: " + msg);
             }
         } finally {
+            String finalCloseNotice = mStopRequested
+                ? "[任务已由用户手动停止]"
+                : (mPausedForTakeover ? "[用户接管，任务等待]" : null);
             if (mRunGeneration.get() == runGen) {
                 mRunning = false;
-                closePendingRunningUiItems(
-                    session,
-                    mStopRequested
-                        ? "[任务已由用户手动停止]"
-                        : (mPausedForTakeover ? "[用户接管，任务等待]" : null)
-                );
+                closePendingRunningUiItems(session, finalCloseNotice);
                 final boolean paused = mPausedForTakeover;
                 mMainHandler.post(new Runnable() {
                     @Override
@@ -1081,6 +1092,14 @@ public class AcidAgentLoop {
                         }
                     }
                 });
+            } else {
+                boolean noNewRunActive;
+                synchronized (mWorkerLock) {
+                    noNewRunActive = !mRunning;
+                }
+                if (noNewRunActive) {
+                    closePendingRunningUiItems(session, finalCloseNotice);
+                }
             }
         }
     }

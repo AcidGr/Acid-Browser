@@ -125,6 +125,11 @@ public final class JsEvalShaper {
         List<Integer> templateStack = new ArrayList<Integer>();
         char prevSig = 0;               // previous significant (non-space, non-comment) char
         String prevWord = "";
+        boolean prevWordIsControlParen = false;
+        boolean prevWasFor = false;
+        boolean pendingDo = false;
+        boolean inControlParenHeader = false;
+        boolean afterControlHeader = false;
         int i = 0;
         while (i < n) {
             char c = src.charAt(i);
@@ -145,6 +150,9 @@ public final class JsEvalShaper {
                 i = skipQuoted(src, i, c);
                 prevSig = c;
                 prevWord = "";
+                prevWordIsControlParen = false;
+                prevWasFor = false;
+                if (depth == 0) afterControlHeader = false;
                 continue;
             }
             if (c == '`') {
@@ -161,6 +169,9 @@ public final class JsEvalShaper {
                     prevSig = '`';
                     prevWord = "";
                 }
+                prevWordIsControlParen = false;
+                prevWasFor = false;
+                if (depth == 0) afterControlHeader = false;
                 continue;
             }
 
@@ -169,13 +180,29 @@ public final class JsEvalShaper {
                 i = skipRegex(src, i);
                 prevSig = '/';
                 prevWord = "";
+                prevWordIsControlParen = false;
+                prevWasFor = false;
+                if (depth == 0) afterControlHeader = false;
                 continue;
             }
 
             if (c == '(' || c == '[' || c == '{') {
+                if (depth == 0) {
+                    if (c == '(' && prevWordIsControlParen) {
+                        inControlParenHeader = true;
+                    } else {
+                        afterControlHeader = false;
+                    }
+                    prevWordIsControlParen = false;
+                    prevWasFor = false;
+                }
                 depth++;
             } else if (c == ')' || c == ']') {
                 if (depth > 0) depth--;
+                if (depth == 0 && c == ')' && inControlParenHeader) {
+                    inControlParenHeader = false;
+                    afterControlHeader = true;
+                }
             } else if (c == '}') {
                 if (!templateStack.isEmpty() && templateStack.get(templateStack.size() - 1) == depth - 1) {
                     // Closing a ${...} inside a template literal: resume template scanning.
@@ -192,26 +219,67 @@ public final class JsEvalShaper {
                         prevSig = '`';
                     }
                     prevWord = "";
+                    prevWordIsControlParen = false;
+                    prevWasFor = false;
                     continue;
                 }
                 if (depth > 0) depth--;
-                if (depth == 0) points.add(i + 1);
+                if (depth == 0) {
+                    points.add(i + 1);
+                    afterControlHeader = false;
+                }
             } else if (c == ';' && depth == 0) {
                 points.add(i + 1);
+                afterControlHeader = false;
             } else if (c == '\n' && depth == 0) {
-                if (newlineEndsStatement(src, i, prevSig)) points.add(i + 1);
+                if (!afterControlHeader && newlineEndsStatement(src, i, prevSig)) points.add(i + 1);
             }
 
             if (Character.isJavaIdentifierPart(c)) {
+                boolean precededByDot = (prevSig == '.');
                 int s = i;
                 while (i < n && Character.isJavaIdentifierPart(src.charAt(i))) i++;
                 prevWord = src.substring(s, i);
                 prevSig = src.charAt(i - 1);
+                if (depth == 0) {
+                    boolean isForAwait = !precededByDot && "await".equals(prevWord) && prevWasFor;
+                    prevWasFor = !precededByDot && "for".equals(prevWord);
+                    if (!precededByDot && "else".equals(prevWord)) {
+                        afterControlHeader = true;
+                        prevWordIsControlParen = false;
+                    } else if (!precededByDot && "do".equals(prevWord)) {
+                        afterControlHeader = true;
+                        pendingDo = true;
+                        prevWordIsControlParen = false;
+                    } else if (!precededByDot && "while".equals(prevWord)) {
+                        afterControlHeader = false;
+                        if (pendingDo) {
+                            pendingDo = false;
+                            prevWordIsControlParen = false;
+                        } else {
+                            prevWordIsControlParen = true;
+                        }
+                    } else if (!precededByDot && ("if".equals(prevWord) || "for".equals(prevWord)
+                            || "with".equals(prevWord) || isForAwait)) {
+                        afterControlHeader = false;
+                        prevWordIsControlParen = true;
+                    } else {
+                        afterControlHeader = false;
+                        prevWordIsControlParen = false;
+                    }
+                }
                 continue;
             }
             if (!Character.isWhitespace(c)) {
                 prevSig = c;
                 prevWord = "";
+                if (depth == 0 && c != '(' && c != ')') {
+                    prevWordIsControlParen = false;
+                    prevWasFor = false;
+                    if (c != '{' && c != ';' && c != '}') {
+                        afterControlHeader = false;
+                    }
+                }
             }
             i++;
         }

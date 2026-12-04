@@ -84,20 +84,18 @@ public class AcidModelStore {
     public static class ModelEntry {
         public String id;
         public String name;
-        public boolean supportsReasoning;
 
         public ModelEntry(String id, String name) {
-            this(id, name, true);
-        }
-
-        public ModelEntry(String id, String name, boolean supportsReasoning) {
             this.id = id != null ? id.trim() : "";
             this.name = (name != null && !name.trim().isEmpty()) ? name.trim() : this.id;
-            this.supportsReasoning = true; // All modern models natively support reasoning units
+        }
+
+        public ModelEntry(String id, String name, boolean ignoredSupportsReasoning) {
+            this(id, name);
         }
 
         public ModelEntry copy() {
-            return new ModelEntry(id, name, true);
+            return new ModelEntry(id, name);
         }
 
         public JSONObject toJson() {
@@ -105,7 +103,6 @@ public class AcidModelStore {
             try {
                 o.put("id", id);
                 o.put("name", name);
-                o.put("supportsReasoning", true);
             } catch (Exception e) {
                 Log.w(TAG, "Failed to encode model entry " + id, e);
             }
@@ -115,7 +112,7 @@ public class AcidModelStore {
         public static ModelEntry fromJson(JSONObject o) {
             String id = o.optString("id", "").trim();
             String name = o.optString("name", id).trim();
-            return new ModelEntry(id, name, true);
+            return new ModelEntry(id, name);
         }
     }
 
@@ -139,7 +136,7 @@ public class AcidModelStore {
         }
 
         public CatalogProviderPreset addModel(String id, String name) {
-            defaultModels.add(new ModelEntry(id, name, true));
+            defaultModels.add(new ModelEntry(id, name));
             return this;
         }
     }
@@ -320,10 +317,6 @@ public class AcidModelStore {
         return null;
     }
 
-    public static boolean guessSupportsReasoning(String modelId) {
-        return true;
-    }
-
     // =========================================================================
     // Persistence & Migration
     // =========================================================================
@@ -441,7 +434,7 @@ public class AcidModelStore {
             dsProvider.models.add(m.copy());
         }
         if (isLegacyDeepSeek && !TextUtils.isEmpty(legacyModel) && dsProvider.findModel(legacyModel) == null) {
-            dsProvider.models.add(0, new ModelEntry(legacyModel, legacyModel, guessSupportsReasoning(legacyModel)));
+            dsProvider.models.add(0, new ModelEntry(legacyModel, legacyModel));
         }
         mProviders.add(dsProvider);
 
@@ -454,7 +447,7 @@ public class AcidModelStore {
                 legacyKey
             );
             String mId = !TextUtils.isEmpty(legacyModel) ? legacyModel : "gpt-5.4";
-            customLegacy.models.add(new ModelEntry(mId, mId, guessSupportsReasoning(mId)));
+            customLegacy.models.add(new ModelEntry(mId, mId));
             mProviders.add(0, customLegacy);
             mSelectedProviderId = customLegacy.id;
             mSelectedModelId = mId;
@@ -737,7 +730,7 @@ public class AcidModelStore {
                 if (id.isEmpty()) continue;
                 String name = item.optString("name", item.optString("display_name", id)).trim();
                 if (name.isEmpty()) name = id;
-                result.add(new ModelEntry(id, name, guessSupportsReasoning(id)));
+                result.add(new ModelEntry(id, name));
             }
         } else {
             JSONObject modelsObj = root.optJSONObject("models");
@@ -749,7 +742,7 @@ public class AcidModelStore {
                     String id = (key != null && !key.isEmpty()) ? key : (item != null ? item.optString("id", "") : "");
                     if (id.isEmpty()) continue;
                     String name = item != null ? item.optString("name", item.optString("displayName", id)) : id;
-                    result.add(new ModelEntry(id, name, guessSupportsReasoning(id)));
+                    result.add(new ModelEntry(id, name));
                 }
             }
         }

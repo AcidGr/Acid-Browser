@@ -426,6 +426,20 @@ public class WebAutomationDriver {
         return o.toString();
     }
 
+    private static String extractEvalBridgeError(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (!trimmed.startsWith("{")) return null;
+        try {
+            JSONObject obj = new JSONObject(trimmed);
+            if (!obj.optBoolean("ok", false) && !obj.has("error_code")) {
+                String err = obj.optString("error", "");
+                return err.isEmpty() ? null : err;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
     /**
      * Evaluates user JS (expression, statements, or function body; async/await supported) and returns
      * a JSON string: {ok, result, result_type, mode} or {ok:false, error_code, error}.
@@ -447,17 +461,23 @@ public class WebAutomationDriver {
                 return evalError("ASYNC_TIMEOUT", "eval timed out before code could be injected", effTimeout);
             }
             String parsed = evaluateJsSync(buildEvalWrapper(callId, cand.body, cand.mode), Math.min(remaining, 3000));
-            if (parsed != null && (parsed.contains("\"NO_ACTIVE_TAB\"") || parsed.contains("\"NO_TARGET_TAB\""))) {
+            String bridgeErr = extractEvalBridgeError(parsed);
+            if ("NO_ACTIVE_TAB".equals(bridgeErr) || "NO_TARGET_TAB".equals(bridgeErr)) {
                 return evalError("NO_ACTIVE_TAB", "no active tab", 0);
             }
-            if (parsed != null && parsed.contains("\"RENDERER_BUSY\"")) {
+            if ("RENDERER_BUSY".equals(bridgeErr)) {
                 return evalError("RENDERER_BUSY", "renderer main thread is busy; skipped eval to prevent queue pileup", 0);
             }
-            boolean parsedOk = EVAL_PARSED_MARKER.equals(parsed);
-            boolean injectTimedOut = parsed != null && parsed.contains("\"TIMEOUT\"");
-            if (injectTimedOut) {
+            if ("NO_HANDLER".equals(bridgeErr)) {
+                return evalError("NO_HANDLER", "main thread handler unavailable for eval", 0);
+            }
+            if (bridgeErr != null && bridgeErr.startsWith("EVAL_EXCEPTION:")) {
+                return evalError("EVAL_EXCEPTION", bridgeErr, 0);
+            }
+            if ("TIMEOUT".equals(bridgeErr)) {
                 return evalError("ASYNC_TIMEOUT", "eval injection timed out; renderer may be busy", effTimeout);
             }
+            boolean parsedOk = EVAL_PARSED_MARKER.equals(parsed);
             if (!parsedOk) {
                 // Syntax error for this shape: nothing executed, try the next shape.
                 if (triedModes.length() > 0) triedModes.append(", ");
@@ -486,24 +506,26 @@ public class WebAutomationDriver {
             " var p=m[" + q + "]; delete m[" + q + "]; return p;})()";
         while (SystemClock.uptimeMillis() < deadline) {
             String r = evaluateJsSync(expr, 1000);
-            if (r != null && r.contains("\"RENDERER_BUSY\"")) {
+            String bridgeErr = extractEvalBridgeError(r);
+            if ("RENDERER_BUSY".equals(bridgeErr)) {
                 return evalError("RENDERER_BUSY", "renderer main thread became busy while waiting for eval result", effTimeout);
             }
-            if (r != null && r.startsWith("{")) {
-                try {
-                    JSONObject parsed = new JSONObject(r);
-                    boolean isTimeoutSentinel = !parsed.optBoolean("ok", true)
-                        && "TIMEOUT".equals(parsed.optString("error", ""));
-                    if (!isTimeoutSentinel) {
-                        return r;
-                    }
-                } catch (Exception e) {
-                    return r;
-                }
+            if ("NO_TARGET_TAB".equals(bridgeErr) || "NO_ACTIVE_TAB".equals(bridgeErr)) {
+                return evalError("NO_ACTIVE_TAB", "target tab became unavailable while waiting for eval result", 0);
+            }
+            if ("NO_HANDLER".equals(bridgeErr)) {
+                return evalError("NO_HANDLER", "main thread handler unavailable while waiting for eval result", 0);
+            }
+            if (bridgeErr != null && bridgeErr.startsWith("EVAL_EXCEPTION:")) {
+                return evalError("EVAL_EXCEPTION", bridgeErr, 0);
+            }
+            if (r != null && r.startsWith("{") && !"TIMEOUT".equals(bridgeErr)) {
+                return r;
             }
             try {
                 Thread.sleep(60);
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 return evalError("INTERRUPTED", "eval interrupted", 0);
             }
         }
@@ -517,7 +539,7 @@ public class WebAutomationDriver {
             "new AF(" + JSONObject.quote(code) + ");return 'parse ok';}catch(e){" +
             "return (e&&e.name?e.name+': ':'')+String(e&&e.message||e);}})()";
         String r = evaluateJsSync(expr, 1500);
-        if (r != null && r.contains("\"RENDERER_BUSY\"")) {
+        if ("RENDERER_BUSY".equals(extractEvalBridgeError(r))) {
             return "SyntaxError (diagnostics skipped: renderer busy)";
         }
         if (r == null || r.isEmpty() || r.startsWith("{") || "parse ok".equals(r)) {
@@ -712,20 +734,6 @@ public class WebAutomationDriver {
                     3500
                 );
             }
-            // No target tab at all (the agent's tab was closed and it has not rebound yet).
-            // Report it as such instead of falling through to the "degraded" path, which would
-            // blame page loading and mislead the agent into waiting instead of switching tabs.
-            if (raw != null && raw.contains("NO_TARGET_TAB")) {
-                return buildFallbackObservation("NO_TARGET_TAB",
-                    "智能体当前没有绑定的标签页（原标签页已被关闭）。请先调用 browser(action='tabs', tab_action='list') "
-                    + "查看现有标签页，再用 tab_action='switch' 或 'new' 指定目标后继续。");
-            }
-            if (raw != null && (raw.contains("\"RENDERER_BUSY\"") || raw.contains("\"TIMEOUT\""))) {
-                return buildFallbackObservation(
-                    "RENDERER_BUSY",
-                    "当前页面渲染主线程响应超时，已熔断跳过重型 DOM 扫描以防排队卡死；可稍候重试、使用 screenshot 查看画面或关闭重负载标签页"
-                );
-            }
             if (raw != null && !raw.trim().isEmpty() && !"null".equals(raw) && !"BRIDGE_MISSING".equals(raw)) {
                 JSONObject obj = new JSONObject(raw);
                 if (obj.optBoolean("ok", false)) {
@@ -742,13 +750,22 @@ public class WebAutomationDriver {
                     if (lastDl != null && !lastDl.isEmpty()) {
                         obj.put("lastTriggeredDownload", lastDl);
                     }
-                    if (includeScreenshot) {
-                        String b64 = captureScreenshotBase64Sync(75);
-                        if (b64 != null) {
-                            obj.put("screenshotBase64", b64);
-                        }
-                    }
                     return obj;
+                }
+                // No target tab at all (the agent's tab was closed and it has not rebound yet).
+                // Report it as such instead of falling through to the "degraded" path, which would
+                // blame page loading and mislead the agent into waiting instead of switching tabs.
+                String bridgeErr = obj.optString("error", "");
+                if ("NO_TARGET_TAB".equals(bridgeErr) || "NO_ACTIVE_TAB".equals(bridgeErr)) {
+                    return buildFallbackObservation("NO_TARGET_TAB",
+                        "智能体当前没有绑定的标签页（原标签页已被关闭）。请先调用 browser(action='tabs', tab_action='list') "
+                        + "查看现有标签页，再用 tab_action='switch' 或 'new' 指定目标后继续。");
+                }
+                if ("RENDERER_BUSY".equals(bridgeErr) || "TIMEOUT".equals(bridgeErr)) {
+                    return buildFallbackObservation(
+                        "RENDERER_BUSY",
+                        "当前页面渲染主线程响应超时，已熔断跳过重型 DOM 扫描以防排队卡死；可稍候重试、使用 screenshot 查看画面或关闭重负载标签页"
+                    );
                 }
             }
             if (!isTargetTabCongested()) {
@@ -1012,8 +1029,11 @@ public class WebAutomationDriver {
                     }
                     Thread.sleep(250);
                 }
-            } catch (Exception e) {
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 Log.w(TAG, "Navigate settle-wait interrupted; continuing with current page state", e);
+            } catch (Exception e) {
+                Log.w(TAG, "Navigate settle-wait failed; continuing with current page state", e);
             }
         }
 
@@ -1241,8 +1261,11 @@ public class WebAutomationDriver {
                 if (hasTabRef[0]) {
                     Thread.sleep(100);
                 }
-            } catch (Exception e) {
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 Log.w(TAG, "Coordinate click wait interrupted", e);
+            } catch (Exception e) {
+                Log.w(TAG, "Coordinate click wait failed", e);
             }
         }
         if (!hasTabRef[0]) {
@@ -1541,18 +1564,6 @@ public class WebAutomationDriver {
         );
     }
 
-    /**
-     * Captures a coordinate-aligned JPEG screenshot of the target WebView viewport. When
-     * {@code drawSomOnBitmap} is true, element borders and {@code [eN]} badges are drawn strictly
-     * onto the captured screenshot bitmap without modifying the webpage DOM.
-     */
-    public ScreenshotCaptureHelper.CaptureResult captureScreenshotSync(
-        final boolean drawSomOnBitmap,
-        final int jpegQuality
-    ) {
-        return captureScreenshotSync(drawSomOnBitmap, jpegQuality, false);
-    }
-
     private JSONObject readViewportMetaForScreenshotSync() {
         ensureDesktopOverviewIfZoomedSync();
         if (isTargetTabCongested()) {
@@ -1566,20 +1577,25 @@ public class WebAutomationDriver {
                 + "vvOffsetTop:(vv&&typeof vv.offsetTop==='number')?vv.offsetTop:0}});}catch(e){return null;}})()",
             450
         );
-        if (raw != null && raw.contains("NO_TARGET_TAB")) {
-            return buildFallbackObservation("NO_TARGET_TAB", "No bound or active tab available.");
-        }
         if (raw != null && raw.startsWith("{")) {
             try {
                 JSONObject obj = new JSONObject(raw);
                 if (obj.optBoolean("ok", false)) {
                     return obj;
                 }
+                if ("NO_TARGET_TAB".equals(obj.optString("error", ""))) {
+                    return buildFallbackObservation("NO_TARGET_TAB", "No bound or active tab available.");
+                }
             } catch (Exception ignored) {}
         }
         return null;
     }
 
+    /**
+     * Captures a coordinate-aligned JPEG/PNG screenshot of the target WebView viewport. When
+     * {@code drawSomOnBitmap} is true, element borders and {@code [eN]} badges are drawn strictly
+     * onto the captured screenshot bitmap without modifying the webpage DOM.
+     */
     public ScreenshotCaptureHelper.CaptureResult captureScreenshotSync(
         final boolean drawSomOnBitmap,
         final int jpegQuality,
@@ -1664,20 +1680,23 @@ public class WebAutomationDriver {
                                 @Override
                                 public void onCaptureComplete(Bitmap capturedBitmap, WindowPixelCopyCapturer.CopyBounds bounds) {
                                     try {
-                                        if (!finished.compareAndSet(false, true)) {
-                                            recycleBitmapQuietly(capturedBitmap);
+                                        if (finished.get()) {
+                                            ScreenshotCaptureHelper.recycleQuietly(capturedBitmap);
                                             return;
                                         }
                                         BrowserController.TabSession liveTab = mHost != null ? mHost.getTargetTab() : null;
                                         if (liveTab == null || liveTab.webView != targetWv || targetWv.getParent() == null) {
-                                            recycleBitmapQuietly(capturedBitmap);
-                                            resRef.set(ScreenshotCaptureHelper.CaptureResult.error(
-                                                "NO_TARGET_TAB",
-                                                "Target tab changed or closed during screenshot."
-                                            ));
+                                            ScreenshotCaptureHelper.recycleQuietly(capturedBitmap);
+                                            if (finished.compareAndSet(false, true)) {
+                                                resRef.set(ScreenshotCaptureHelper.CaptureResult.error(
+                                                    "NO_TARGET_TAB",
+                                                    "Target tab changed or closed during screenshot."
+                                                ));
+                                            }
+                                            latch.countDown();
                                             return;
                                         }
-                                        resRef.set(mScreenshotHelper.captureFromHardwareOrSoftwareOnUiThread(
+                                        mScreenshotHelper.captureFromHardwareOrSoftwareAsync(
                                             targetWv,
                                             targetTabId,
                                             targetDesktop,
@@ -1686,15 +1705,25 @@ public class WebAutomationDriver {
                                             jpegQuality,
                                             saveAsPng,
                                             capturedBitmap,
-                                            bounds
-                                        ));
+                                            bounds,
+                                            new ScreenshotCaptureHelper.CaptureCallback() {
+                                                @Override
+                                                public void onComplete(ScreenshotCaptureHelper.CaptureResult capResult) {
+                                                    if (finished.compareAndSet(false, true)) {
+                                                        resRef.set(capResult);
+                                                    }
+                                                    latch.countDown();
+                                                }
+                                            }
+                                        );
                                     } catch (Throwable t) {
-                                        recycleBitmapQuietly(capturedBitmap);
-                                        resRef.set(ScreenshotCaptureHelper.CaptureResult.error(
-                                            "SCREENSHOT_FAILED",
-                                            t.getMessage() != null ? t.getMessage() : "Screenshot capture failed"
-                                        ));
-                                    } finally {
+                                        ScreenshotCaptureHelper.recycleQuietly(capturedBitmap);
+                                        if (finished.compareAndSet(false, true)) {
+                                            resRef.set(ScreenshotCaptureHelper.CaptureResult.error(
+                                                "SCREENSHOT_FAILED",
+                                                t.getMessage() != null ? t.getMessage() : "Screenshot capture failed"
+                                            ));
+                                        }
                                         latch.countDown();
                                     }
                                 }
@@ -1733,18 +1762,5 @@ public class WebAutomationDriver {
         return result != null
             ? result
             : ScreenshotCaptureHelper.CaptureResult.error("SCREENSHOT_FAILED", "Screenshot capture returned null.");
-    }
-
-    private static void recycleBitmapQuietly(Bitmap bmp) {
-        if (bmp != null && !bmp.isRecycled()) {
-            try {
-                bmp.recycle();
-            } catch (Throwable ignored) {}
-        }
-    }
-
-    public String captureScreenshotBase64Sync(final int jpegQuality) {
-        ScreenshotCaptureHelper.CaptureResult res = captureScreenshotSync(false, jpegQuality);
-        return (res != null && res.ok) ? res.base64 : null;
     }
 }

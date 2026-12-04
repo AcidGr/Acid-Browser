@@ -1,7 +1,5 @@
 package com.acid.browser;
 
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -14,7 +12,6 @@ import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -37,7 +34,6 @@ public class AcidSandboxTools {
 
     private final BrowserController mController;
     private final File mWorkspaceDir;
-    private final Handler mMainHandler;
 
     public AcidSandboxTools(BrowserController controller) {
         this(controller, controller != null ? controller.getWorkspaceDir() : null);
@@ -49,21 +45,6 @@ public class AcidSandboxTools {
         mWorkspaceDir = ws != null ? ws : new File(".");
         if (!mWorkspaceDir.exists()) {
             mWorkspaceDir.mkdirs();
-        }
-        Handler h = null;
-        try {
-            if (Looper.getMainLooper() != null) {
-                h = new Handler(Looper.getMainLooper());
-            }
-        } catch (Throwable ignored) {}
-        mMainHandler = h;
-    }
-
-    private void runOnMain(Runnable r) {
-        if (mMainHandler != null) {
-            mMainHandler.post(r);
-        } else {
-            r.run();
         }
     }
 
@@ -97,10 +78,6 @@ public class AcidSandboxTools {
         TOOL_MAP.put(tool.name(), tool);
         TOOL_LIST.clear();
         TOOL_LIST.addAll(TOOL_MAP.values());
-    }
-
-    public static List<String> getRegisteredToolNames() {
-        return Collections.unmodifiableList(new ArrayList<String>(TOOL_MAP.keySet()));
     }
 
     static {
@@ -213,7 +190,7 @@ public class AcidSandboxTools {
 
             @Override
             public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
-                return new ToolExecResult(host.executeReadTool(args), false, null);
+                return new ToolExecResult(host.executeReadTool(args), false);
             }
         });
 
@@ -244,7 +221,7 @@ public class AcidSandboxTools {
 
             @Override
             public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
-                return new ToolExecResult(host.executeWriteTool(args, source), false, null);
+                return new ToolExecResult(host.executeWriteTool(args, source), false);
             }
         });
 
@@ -272,7 +249,7 @@ public class AcidSandboxTools {
 
             @Override
             public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
-                return new ToolExecResult(host.executeEditTool(args, source), false, null);
+                return new ToolExecResult(host.executeEditTool(args, source), false);
             }
         });
 
@@ -300,9 +277,9 @@ public class AcidSandboxTools {
             @Override
             public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
                 if (source != ToolSource.AGENT_UI) {
-                    return new ToolExecResult("Error: shell execution via bash is restricted to in-app agent chat for security.", false, null);
+                    return new ToolExecResult("Error: shell execution via bash is restricted to in-app agent chat for security.", false);
                 }
-                return new ToolExecResult(host.executeBashTool(args), false, null);
+                return new ToolExecResult(host.executeBashTool(args), false);
             }
         });
     }
@@ -324,7 +301,8 @@ public class AcidSandboxTools {
 
     /**
      * Builds the standard MCP (Model Context Protocol) tools array.
-     * Each tool has {name, description, inputSchema}.
+     * Each tool has {name, description, inputSchema}. Excludes {@code bash}, which is restricted
+     * to in-app agent chat and always rejected on the MCP gateway.
      */
     public static JSONArray buildMcpToolsList() {
         JSONArray openaiTools = buildToolsSchema();
@@ -334,9 +312,11 @@ public class AcidSandboxTools {
             if (t == null) continue;
             JSONObject fn = t.optJSONObject("function");
             if (fn == null) continue;
+            String name = fn.optString("name");
+            if ("bash".equals(name)) continue;
             try {
                 JSONObject mcpTool = new JSONObject();
-                mcpTool.put("name", fn.optString("name"));
+                mcpTool.put("name", name);
                 mcpTool.put("description", fn.optString("description"));
                 mcpTool.put("inputSchema", fn.optJSONObject("parameters"));
                 mcpTools.put(mcpTool);
@@ -402,20 +382,18 @@ public class AcidSandboxTools {
     public static class ToolExecResult {
         public final String outputText;
         public final boolean requestedTakeover;
-        public final String takeoverReason;
         public final String imageBase64;
         public final String imageMimeType;
         public final int imageWidth;
         public final int imageHeight;
 
-        public ToolExecResult(String outputText, boolean requestedTakeover, String takeoverReason) {
-            this(outputText, requestedTakeover, takeoverReason, null, null, 0, 0);
+        public ToolExecResult(String outputText, boolean requestedTakeover) {
+            this(outputText, requestedTakeover, null, null, 0, 0);
         }
 
         public ToolExecResult(
             String outputText,
             boolean requestedTakeover,
-            String takeoverReason,
             String imageBase64,
             String imageMimeType,
             int imageWidth,
@@ -423,7 +401,6 @@ public class AcidSandboxTools {
         ) {
             this.outputText = outputText;
             this.requestedTakeover = requestedTakeover;
-            this.takeoverReason = takeoverReason;
             this.imageBase64 = imageBase64;
             this.imageMimeType = imageMimeType;
             this.imageWidth = imageWidth;
@@ -437,7 +414,7 @@ public class AcidSandboxTools {
             int imageWidth,
             int imageHeight
         ) {
-            return new ToolExecResult(outputText, false, null, imageBase64, imageMimeType, imageWidth, imageHeight);
+            return new ToolExecResult(outputText, false, imageBase64, imageMimeType, imageWidth, imageHeight);
         }
     }
 
@@ -458,12 +435,12 @@ public class AcidSandboxTools {
         if (args == null) args = new JSONObject();
         AgentTool tool = name != null ? TOOL_MAP.get(name) : null;
         if (tool == null) {
-            return new ToolExecResult("Error: Unknown tool '" + name + "'", false, null);
+            return new ToolExecResult("Error: Unknown tool '" + name + "'", false);
         }
         try {
             return tool.execute(this, args, source);
         } catch (Exception e) {
-            return new ToolExecResult("Error: Tool execution exception (" + name + "): " + e.getMessage(), false, null);
+            return new ToolExecResult("Error: Tool execution exception (" + name + "): " + e.getMessage(), false);
         }
     }
 
@@ -543,8 +520,7 @@ public class AcidSandboxTools {
             if (mutatesActiveTab) {
                 return new ToolExecResult(
                     "Error: browser(action='" + action + "') via MCP is blocked while an in-app Agent session owns a bound tab.",
-                    false,
-                    null
+                    false
                 );
             }
         }
@@ -553,7 +529,7 @@ public class AcidSandboxTools {
 
         if ("observe".equals(action)) {
             if (driver == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             boolean som = args.has("som") ? args.optBoolean("som", mController.isSomEnabled()) : mController.isSomEnabled();
             JSONObject extraOpts = new JSONObject();
@@ -569,7 +545,7 @@ public class AcidSandboxTools {
             extraOpts.put("viewportOnly", viewportOnly);
 
             JSONObject obs = driver.observeSync(som, viewportOnly, false, extraOpts);
-            return new ToolExecResult(formatObservationWithActionHeader("OBSERVE", null, obs), false, null);
+            return new ToolExecResult(formatObservationWithActionHeader("OBSERVE", null, obs), false);
         }
 
         if ("screenshot".equals(action)) {
@@ -578,11 +554,11 @@ public class AcidSandboxTools {
             if (hasSavePath) {
                 saveTarget = ScreenshotCaptureHelper.resolveSaveTarget(mWorkspaceDir, args.optString("save_path"));
                 if (!saveTarget.ok) {
-                    return new ToolExecResult("Error: " + saveTarget.errorMessage, false, null);
+                    return new ToolExecResult("Error: " + saveTarget.errorMessage, false);
                 }
             }
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             boolean includeSom = args.optBoolean("som", false);
             boolean saveAsPng = saveTarget != null && saveTarget.format == ScreenshotCaptureHelper.SaveFormat.PNG;
@@ -594,12 +570,12 @@ public class AcidSandboxTools {
             if (cap == null || !cap.ok || cap.base64 == null) {
                 String errCode = cap != null && cap.errorCode != null ? cap.errorCode : "SCREENSHOT_FAILED";
                 String errMsg = cap != null && cap.errorMessage != null ? cap.errorMessage : "Screenshot capture failed.";
-                return new ToolExecResult("Error: browser(action='screenshot') failed (" + errCode + "): " + errMsg, false, null);
+                return new ToolExecResult("Error: browser(action='screenshot') failed (" + errCode + "): " + errMsg, false);
             }
 
             if (saveTarget != null) {
                 if (cap.savedBytes == null || cap.savedBytes.length == 0) {
-                    return new ToolExecResult("Error: browser(action='screenshot') produced empty image bytes for save_path.", false, null);
+                    return new ToolExecResult("Error: browser(action='screenshot') produced empty image bytes for save_path.", false);
                 }
                 try {
                     AcidIo.writeBytes(saveTarget.file, cap.savedBytes);
@@ -607,8 +583,7 @@ public class AcidSandboxTools {
                 } catch (Exception writeErr) {
                     return new ToolExecResult(
                         "Error: Failed to save screenshot to '" + saveTarget.relativePath + "': " + writeErr.getMessage(),
-                        false,
-                        null
+                        false
                     );
                 }
             }
@@ -661,25 +636,25 @@ public class AcidSandboxTools {
             String rawUrl = args.optString("url", "");
             String url = resolveAndValidateNavigationUrl(rawUrl);
             if (url == null) {
-                return new ToolExecResult(formatBlockedNavigationError(rawUrl), false, null);
+                return new ToolExecResult(formatBlockedNavigationError(rawUrl), false);
             }
             if (source != ToolSource.AGENT_UI && isUserscriptDownloadTarget(url, null)) {
-                return new ToolExecResult("Error: navigating to or installing .user.js URLs is only available from the in-app agent chat, not through the MCP gateway.", false, null);
+                return new ToolExecResult("Error: navigating to or installing .user.js URLs is only available from the in-app agent chat, not through the MCP gateway.", false);
             }
             if (driver == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             JSONObject obs = driver.navigateSync(url, 3800);
             String dlNotice = awaitAndFormatDownloadNotice(dlBefore, 250);
-            return new ToolExecResult(dlNotice + formatObservationWithActionHeader("NAVIGATE -> " + url, null, obs), false, null);
+            return new ToolExecResult(dlNotice + formatObservationWithActionHeader("NAVIGATE -> " + url, null, obs), false);
         }
 
         if ("click".equals(action)) {
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             if (!hasClickTarget(args)) {
-                return new ToolExecResult("Error: browser click requires 'ref' (e.g. 'e1'), semantic 'text', 'selector', or ('x', 'y') coordinates.", false, null);
+                return new ToolExecResult("Error: browser click requires 'ref' (e.g. 'e1'), semantic 'text', 'selector', or ('x', 'y') coordinates.", false);
             }
             JSONObject clickRes = dispatchClickTarget(driver, args);
             if (clickRes != null && !clickRes.optBoolean("ok", false)) {
@@ -691,8 +666,7 @@ public class AcidSandboxTools {
                         "Error: browser(action='click') coordinate error (" + errCode + "): "
                             + clickRes.optString("message", "Invalid coordinates")
                             + "\n\n" + formatObservationWithActionHeader("CLICK", clickRes, obs),
-                        false,
-                        null
+                        false
                     );
                 }
             }
@@ -700,7 +674,7 @@ public class AcidSandboxTools {
             long dlWait = shouldPollForDownloadAfterAction("click", args, clickRes, isTargetTabLoading()) ? 300L : 0L;
             String dlNotice = awaitAndFormatDownloadNotice(dlBefore, dlWait);
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
-            return new ToolExecResult(dlNotice + formatObservationWithActionHeader("CLICK", clickRes, obs), false, null);
+            return new ToolExecResult(dlNotice + formatObservationWithActionHeader("CLICK", clickRes, obs), false);
         }
 
         if ("upload".equals(action)) {
@@ -709,7 +683,7 @@ public class AcidSandboxTools {
 
         if ("fill".equals(action)) {
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             String text = args.optString("text", "");
             boolean clear = args.optBoolean("clear", true);
@@ -724,24 +698,24 @@ public class AcidSandboxTools {
                 Thread.sleep(150);
             }
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
-            return new ToolExecResult(formatObservationWithActionHeader("FILL", fillRes, obs), false, null);
+            return new ToolExecResult(formatObservationWithActionHeader("FILL", fillRes, obs), false);
         }
 
         if ("select".equals(action)) {
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             String ref = args.optString("ref", "").trim();
             String text = args.optString("text", "");
             JSONObject selRes = driver.selectOptionSync(ref, text);
             Thread.sleep(200);
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
-            return new ToolExecResult(formatObservationWithActionHeader("SELECT", selRes, obs), false, null);
+            return new ToolExecResult(formatObservationWithActionHeader("SELECT", selRes, obs), false);
         }
 
         if ("scroll".equals(action)) {
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             String dir = args.optString("direction", "down");
             double amount = args.optDouble("amount", 0.75);
@@ -750,12 +724,12 @@ public class AcidSandboxTools {
             JSONObject scrRes = driver.scrollSync(dir, amount, ref);
             Thread.sleep(250);
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
-            return new ToolExecResult(formatObservationWithActionHeader("SCROLL " + dir, scrRes, obs), false, null);
+            return new ToolExecResult(formatObservationWithActionHeader("SCROLL " + dir, scrRes, obs), false);
         }
 
         if ("wait".equals(action)) {
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             String cond = args.optString("condition", "stable");
             String target = args.has("selector") ? args.optString("selector") : (args.has("text") ? args.optString("text") : null);
@@ -773,40 +747,40 @@ public class AcidSandboxTools {
             JSONObject snapshot = waitRes.optJSONObject("snapshot");
             JSONObject receipt = new JSONObject(waitRes.toString());
             receipt.remove("snapshot");
-            return new ToolExecResult(formatObservationWithActionHeader(title, receipt, snapshot), false, null);
+            return new ToolExecResult(formatObservationWithActionHeader(title, receipt, snapshot), false);
         }
 
         if ("eval".equals(action)) {
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             String code = args.optString("code", "");
             long timeout = args.optLong("timeout_ms", 10000);
             String raw = driver.evaluateJsAsync(code, timeout);
             long pollWait = shouldPollForDownloadAfterAction("eval", args, null, isTargetTabLoading()) ? 400L : 0L;
             String dlNotice = awaitAndFormatDownloadNotice(dlBefore, pollWait);
-            return new ToolExecResult(dlNotice + "=== [BROWSER ACTION: EVAL] ===\n" + raw, false, null);
+            return new ToolExecResult(dlNotice + "=== [BROWSER ACTION: EVAL] ===\n" + raw, false);
         }
 
         if ("download".equals(action)) {
             String url = args.optString("url", "").trim();
             if (url.isEmpty() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
-                return new ToolExecResult("Error: browser(action='download') requires a valid http/https 'url'.", false, null);
+                return new ToolExecResult("Error: browser(action='download') requires a valid http/https 'url'.", false);
             }
             String customFileName = args.optString("file_name", "").trim();
             if (customFileName.isEmpty()) customFileName = null;
             if (source != ToolSource.AGENT_UI && isUserscriptDownloadTarget(url, customFileName)) {
-                return new ToolExecResult("Error: downloading userscripts is not permitted through the MCP gateway.", false, null);
+                return new ToolExecResult("Error: downloading userscripts is not permitted through the MCP gateway.", false);
             }
             if (source != ToolSource.AGENT_UI) {
                 try {
                     AcidHttp.REMOTE_FETCH_VALIDATOR.validate(new URL(url));
                 } catch (Exception e) {
-                    return new ToolExecResult("Error: blocked download URL through MCP gateway: " + e.getMessage(), false, null);
+                    return new ToolExecResult("Error: blocked download URL through MCP gateway: " + e.getMessage(), false);
                 }
             }
             if (mController == null) {
-                return new ToolExecResult("Error: Browser controller unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller unavailable", false);
             }
             String customUa = args.optString("user_agent", "").trim();
             if (customUa.isEmpty()) customUa = null;
@@ -816,17 +790,16 @@ public class AcidSandboxTools {
             return new ToolExecResult(
                 "[DOWNLOAD SHEET OPENED] File: " + info
                 + " — Native download confirmation dialog is now open on screen for the user to tap '立即下载' (Download Now) or '先收起' (Save for Later). Do NOT re-trigger this download.",
-                false,
-                null
+                false
             );
         }
 
         if ("set_mode".equals(action)) {
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             final CountDownLatch latch = new CountDownLatch(1);
-            runOnMain(new Runnable() {
+            AcidAsync.postToMain(new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -846,7 +819,7 @@ public class AcidSandboxTools {
             latch.await(2000, TimeUnit.MILLISECONDS);
             Thread.sleep(600);
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
-            return new ToolExecResult(formatObservationWithActionHeader("SET_MODE", null, obs), false, null);
+            return new ToolExecResult(formatObservationWithActionHeader("SET_MODE", null, obs), false);
         }
 
         if ("tabs".equals(action)) {
@@ -859,10 +832,10 @@ public class AcidSandboxTools {
                 } else {
                     validatedNewTabUrl = resolveAndValidateNavigationUrl(rawNewUrl);
                     if (validatedNewTabUrl == null) {
-                        return new ToolExecResult(formatBlockedNavigationError(rawNewUrl), false, null);
+                        return new ToolExecResult(formatBlockedNavigationError(rawNewUrl), false);
                     }
                     if (source != ToolSource.AGENT_UI && isUserscriptDownloadTarget(validatedNewTabUrl, null)) {
-                        return new ToolExecResult("Error: opening or installing .user.js URLs is only available from the in-app agent chat, not through the MCP gateway.", false, null);
+                        return new ToolExecResult("Error: opening or installing .user.js URLs is only available from the in-app agent chat, not through the MCP gateway.", false);
                     }
                 }
             } else {
@@ -872,19 +845,19 @@ public class AcidSandboxTools {
                 ? args.optInt("tab_id", -1)
                 : -1;
             if (("switch".equals(sub) || "close".equals(sub)) && explicitTabId <= 0) {
-                return new ToolExecResult("Error: browser(action='tabs', tab_action='" + sub + "') requires an explicit positive 'tab_id'.", false, null);
+                return new ToolExecResult("Error: browser(action='tabs', tab_action='" + sub + "') requires an explicit positive 'tab_id'.", false);
             }
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             final boolean isAgentUi = (source == ToolSource.AGENT_UI);
             if (!isAgentUi
                 && ("new".equals(sub) || "switch".equals(sub) || "close".equals(sub))
                 && mController.getAgentBoundTabId() > 0) {
-                return new ToolExecResult("Error: modifying tabs via MCP is blocked while an in-app Agent session owns a bound tab.", false, null);
+                return new ToolExecResult("Error: modifying tabs via MCP is blocked while an in-app Agent session owns a bound tab.", false);
             }
             final CountDownLatch latch = new CountDownLatch(1);
-            runOnMain(new Runnable() {
+            AcidAsync.postToMain(new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -935,16 +908,16 @@ public class AcidSandboxTools {
                 JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
                 sb.append("\n").append(obs.optString("compactText", ""));
             }
-            return new ToolExecResult(sb.toString(), false, null);
+            return new ToolExecResult(sb.toString(), false);
         }
 
         if ("back".equals(action) || "reload".equals(action)) {
             if (driver == null || mController == null) {
-                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
             final boolean isBack = "back".equals(action);
             final CountDownLatch latch = new CountDownLatch(1);
-            runOnMain(new Runnable() {
+            AcidAsync.postToMain(new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -964,18 +937,18 @@ public class AcidSandboxTools {
             latch.await(2000, TimeUnit.MILLISECONDS);
             Thread.sleep(500);
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
-            return new ToolExecResult(formatObservationWithActionHeader(action.toUpperCase(), null, obs), false, null);
+            return new ToolExecResult(formatObservationWithActionHeader(action.toUpperCase(), null, obs), false);
         }
 
         if ("request_takeover".equals(action)) {
             if (source != ToolSource.AGENT_UI) {
-                return new ToolExecResult("Error: request_takeover is only permitted from the in-app agent chat, not through the MCP gateway.", false, null);
+                return new ToolExecResult("Error: request_takeover is only permitted from the in-app agent chat, not through the MCP gateway.", false);
             }
             if (mController == null) {
-                return new ToolExecResult("Error: Browser controller unavailable", false, null);
+                return new ToolExecResult("Error: Browser controller unavailable", false);
             }
             final String reason = args.optString("reason", "需要人工协助完成当前页面操作（如登录或验证码）");
-            runOnMain(new Runnable() {
+            AcidAsync.postToMain(new Runnable() {
                 @Override
                 public void run() {
                     mController.setControlMode(AgentOverlayView.MODE_TAKEOVER_REQUESTED, reason);
@@ -983,12 +956,11 @@ public class AcidSandboxTools {
             });
             return new ToolExecResult(
                 "[HUMAN TAKEOVER REQUESTED] Automation paused. Reason: " + reason,
-                true,
-                reason
+                true
             );
         }
 
-        return new ToolExecResult("Error: Unknown browser action: " + action, false, null);
+        return new ToolExecResult("Error: Unknown browser action: " + action, false);
     }
 
     private static boolean hasClickTarget(JSONObject args) {
@@ -1050,44 +1022,44 @@ public class AcidSandboxTools {
         if (!hasClickTarget(args)) {
             return new ToolExecResult(
                 "Error: browser(action='upload') requires 'ref' (e.g. 'e1'), semantic 'text', 'selector', or ('x', 'y') coordinates to click the upload button/input.",
-                false,
-                null
+                false
             );
         }
         List<String> rawPaths = collectUploadPaths(args);
         AgentUploadManager.UploadResolution resolution = AgentUploadManager.resolveUploadFiles(mWorkspaceDir, rawPaths);
         if (!resolution.ok) {
-            return new ToolExecResult("Error: " + resolution.errorMessage, false, null);
+            return new ToolExecResult("Error: " + resolution.errorMessage, false);
         }
 
         if (driver == null || mController == null) {
-            return new ToolExecResult("Error: Browser controller or automation driver unavailable", false, null);
+            return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
         }
         BrowserController.TabSession targetTab = mController.getTargetTab();
         if (targetTab == null || targetTab.id <= 0 || targetTab.webView == null) {
-            return new ToolExecResult("Error: NO_TARGET_TAB: No active or bound browser tab available for upload.", false, null);
+            return new ToolExecResult("Error: NO_TARGET_TAB: No active or bound browser tab available for upload.", false);
         }
         AgentUploadManager uploadManager = mController.getUploadManager();
         if (uploadManager == null) {
-            return new ToolExecResult("Error: Upload manager unavailable", false, null);
+            return new ToolExecResult("Error: Upload manager unavailable", false);
         }
 
         AgentUploadManager.ArmedUpload slot = uploadManager.arm(targetTab.id, resolution.files);
         try {
             JSONObject clickRes = dispatchClickTarget(driver, args);
             if (clickRes == null || !clickRes.optBoolean("ok", false)) {
+                uploadManager.disarm(slot);
                 String clickErr = clickRes != null ? clickRes.optString("error", "Click target failed") : "Click target failed";
                 JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
                 return new ToolExecResult(
                     "Error: browser(action='upload') failed to click upload target: " + clickErr
                         + "\n\n" + formatObservationWithActionHeader("UPLOAD_FAILED", clickRes, obs),
-                    false,
-                    null
+                    false
                 );
             }
 
             AgentUploadManager.ConsumeResult consumeRes = uploadManager.awaitCompletion(slot, 2500L);
             if (!consumeRes.triggered) {
+                uploadManager.disarm(slot);
                 JSONObject failReceipt = new JSONObject();
                 failReceipt.put("ok", false);
                 failReceipt.put("error", consumeRes.errorCode);
@@ -1101,8 +1073,7 @@ public class AcidSandboxTools {
                     "Error: browser(action='upload') did not trigger a webpage file chooser ("
                         + consumeRes.errorCode + "): " + consumeRes.errorMessage + tabHint
                         + "\n\n" + formatObservationWithActionHeader("UPLOAD_FAILED", failReceipt, obs),
-                    false,
-                    null
+                    false
                 );
             }
             if (!consumeRes.accepted) {
@@ -1115,8 +1086,7 @@ public class AcidSandboxTools {
                     "Error: browser(action='upload') rejected by webpage file input ("
                         + consumeRes.errorCode + "): " + consumeRes.errorMessage
                         + "\n\n" + formatObservationWithActionHeader("UPLOAD_FAILED", failReceipt, obs),
-                    false,
-                    null
+                    false
                 );
             }
 
@@ -1132,7 +1102,7 @@ public class AcidSandboxTools {
             uploadReceipt.put("files", uploadedArr);
             uploadReceipt.put("multipleAllowed", consumeRes.multipleAllowed);
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
-            return new ToolExecResult(formatObservationWithActionHeader("UPLOAD", uploadReceipt, obs), false, null);
+            return new ToolExecResult(formatObservationWithActionHeader("UPLOAD", uploadReceipt, obs), false);
         } finally {
             uploadManager.disarm(slot);
         }
@@ -1472,7 +1442,7 @@ public class AcidSandboxTools {
             final boolean reloaded = store.reloadFromJsonFile(true);
             if (reloaded) {
                 if (!hasListener) {
-                    runOnMain(new Runnable() {
+                    AcidAsync.postToMain(new Runnable() {
                         @Override
                         public void run() {
                             mController.applySettingsHotReload();

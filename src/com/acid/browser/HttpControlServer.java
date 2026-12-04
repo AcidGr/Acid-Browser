@@ -55,7 +55,6 @@ public class HttpControlServer {
     public static final String MCP_PROTOCOL_VERSION = "2024-11-05";
     public static final String MCP_SERVER_NAME = "AcidBrowser";
     public static final String MCP_SERVER_VERSION = BuildInfo.VERSION_NAME;
-    public static final int MAX_HEADER_BYTES = 64 * 1024; // 64 KB header limit
     public static final int MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MB body limit
 
     public static final int MAX_WORKER_THREADS = 24;
@@ -485,7 +484,7 @@ public class HttpControlServer {
             int consecutiveNewlines = 0;
             while ((b = is.read()) != -1) {
                 headerBuffer.write(b);
-                if (headerBuffer.size() > MAX_HEADER_BYTES) {
+                if (headerBuffer.size() > AcidHttp.MAX_HEADER_BYTES) {
                     sendJsonResponse(os, 431, new JSONObject().put("error", "Request Header Fields Too Large"));
                     socket.close();
                     return;
@@ -646,7 +645,7 @@ public class HttpControlServer {
                 }
             } else if ("chunked".equalsIgnoreCase(headers.get("transfer-encoding"))) {
                 try {
-                    bodyBytes = readChunkedBody(is, MAX_BODY_BYTES);
+                    bodyBytes = AcidHttp.readChunkedBody(is, MAX_BODY_BYTES);
                 } catch (Exception e) {
                     Log.w(TAG, "Failed to read chunked request body: " + e.getMessage());
                     sendJsonResponse(os, 400, new JSONObject().put("error", "Malformed chunked body: " + e.getMessage()));
@@ -855,7 +854,6 @@ public class HttpControlServer {
         toolsList.put("read (Read sandbox file)");
         toolsList.put("write (Write sandbox file)");
         toolsList.put("edit (Replace string in sandbox file)");
-        toolsList.put("bash (Execute shell command)");
         status.put("tools", toolsList);
 
         sendJsonResponse(os, 200, status);
@@ -1128,88 +1126,11 @@ public class HttpControlServer {
         return result;
     }
 
-    public static byte[] readChunkedBody(InputStream is, int maxBytes) throws Exception {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        boolean sawTerminator = false;
-        while (true) {
-            StringBuilder hexSb = new StringBuilder();
-            int b;
-            while ((b = is.read()) != -1) {
-                if (b == '\n') break;
-                if (b != '\r') {
-                    if (hexSb.length() >= 128) {
-                        throw new java.io.IOException("Chunk size line too long");
-                    }
-                    hexSb.append((char) b);
-                }
-            }
-            String line = hexSb.toString().trim();
-            int semi = line.indexOf(';');
-            if (semi >= 0) line = line.substring(0, semi).trim();
-            if (line.isEmpty()) {
-                throw new java.io.IOException("Premature EOF or missing chunk size in chunked body");
-            }
-
-            long parsedSize;
-            try {
-                parsedSize = Long.parseLong(line, 16);
-            } catch (NumberFormatException nfe) {
-                throw new java.io.IOException("Invalid chunk-size line: " + line);
-            }
-            if (parsedSize < 0) {
-                throw new java.io.IOException("Invalid negative chunk size: " + line);
-            }
-            if (parsedSize == 0) {
-                sawTerminator = true;
-                while (true) {
-                    StringBuilder trailerSb = new StringBuilder();
-                    boolean sawLf = false;
-                    while ((b = is.read()) != -1) {
-                        if (b == '\n') {
-                            sawLf = true;
-                            break;
-                        }
-                        if (b != '\r') {
-                            if (trailerSb.length() >= 8192) {
-                                throw new java.io.IOException("Chunk trailer line too long");
-                            }
-                            trailerSb.append((char) b);
-                        }
-                    }
-                    if (!sawLf) {
-                        throw new java.io.IOException("Premature EOF in terminating chunk trailer");
-                    }
-                    if (trailerSb.length() == 0) {
-                        break;
-                    }
-                }
-                break;
-            }
-            if (parsedSize > maxBytes - baos.size()) {
-                throw new java.io.IOException("Payload Too Large: chunked transfer exceeds limit (" + maxBytes + " bytes)");
-            }
-            int chunkSize = (int) parsedSize;
-            byte[] chunk = new byte[chunkSize];
-            int read = 0;
-            while (read < chunkSize) {
-                int r = is.read(chunk, read, chunkSize - read);
-                if (r < 0) throw new java.io.IOException("Premature EOF inside chunk data");
-                read += r;
-            }
-            baos.write(chunk, 0, read);
-            int cr = is.read();
-            if (cr == '\r') {
-                int lf = is.read();
-                if (lf != '\n') {
-                    throw new java.io.IOException("Malformed chunk terminator: expected LF after CR");
-                }
-            } else if (cr != '\n') {
-                throw new java.io.IOException("Malformed chunk terminator: expected CRLF");
-            }
-        }
-        if (!sawTerminator) {
-            throw new java.io.IOException("Missing terminating 0-byte chunk");
-        }
-        return baos.toByteArray();
+    /**
+     * Delegates to {@link AcidHttp#readChunkedBody(InputStream, int)}.
+     * Retained for existing {@code TestRunner} call sites pending stage-3 test migration.
+     */
+    public static byte[] readChunkedBody(InputStream is, int maxBytes) throws java.io.IOException {
+        return AcidHttp.readChunkedBody(is, maxBytes);
     }
 }

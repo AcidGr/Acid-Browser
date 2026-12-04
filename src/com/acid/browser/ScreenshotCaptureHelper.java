@@ -51,8 +51,6 @@ public class ScreenshotCaptureHelper {
     }
 
     public static final class ViewportMapping {
-        public final int viewWidth;
-        public final int viewHeight;
         public final int imageWidth;
         public final int imageHeight;
         public final double cssToImgScaleX;
@@ -61,8 +59,6 @@ public class ScreenshotCaptureHelper {
         public final double vvOffsetTop;
 
         public ViewportMapping(
-            int viewWidth,
-            int viewHeight,
             int imageWidth,
             int imageHeight,
             double cssToImgScaleX,
@@ -70,8 +66,6 @@ public class ScreenshotCaptureHelper {
             double vvOffsetLeft,
             double vvOffsetTop
         ) {
-            this.viewWidth = viewWidth;
-            this.viewHeight = viewHeight;
             this.imageWidth = imageWidth;
             this.imageHeight = imageHeight;
             this.cssToImgScaleX = cssToImgScaleX;
@@ -83,8 +77,6 @@ public class ScreenshotCaptureHelper {
 
     public static final class SomMarkRect {
         public final String ref;
-        public final String label;
-        public final String tag;
         public final float left;
         public final float top;
         public final float right;
@@ -93,8 +85,6 @@ public class ScreenshotCaptureHelper {
 
         public SomMarkRect(
             String ref,
-            String label,
-            String tag,
             float left,
             float top,
             float right,
@@ -102,8 +92,6 @@ public class ScreenshotCaptureHelper {
             String summaryLine
         ) {
             this.ref = ref;
-            this.label = label;
-            this.tag = tag;
             this.left = left;
             this.top = top;
             this.right = right;
@@ -121,7 +109,6 @@ public class ScreenshotCaptureHelper {
         public final boolean desktopMode;
         public final double cssViewportWidth;
         public final double cssViewportHeight;
-        public final long capturedAtMs;
 
         public ScreenshotFrame(
             int tabId,
@@ -142,7 +129,6 @@ public class ScreenshotCaptureHelper {
             this.desktopMode = desktopMode;
             this.cssViewportWidth = cssViewportWidth;
             this.cssViewportHeight = cssViewportHeight;
-            this.capturedAtMs = capturedAtMs;
         }
     }
 
@@ -262,18 +248,6 @@ public class ScreenshotCaptureHelper {
             ScreenshotFrame frame,
             List<SomMarkRect> somMarks,
             boolean somDrawn,
-            String url,
-            String title
-        ) {
-            return success(base64, savedBytes, frame, somMarks, somDrawn, false, url, title);
-        }
-
-        public static CaptureResult success(
-            String base64,
-            byte[] savedBytes,
-            ScreenshotFrame frame,
-            List<SomMarkRect> somMarks,
-            boolean somDrawn,
             boolean hardwareCaptured,
             String url,
             String title
@@ -370,8 +344,6 @@ public class ScreenshotCaptureHelper {
         }
 
         return new ViewportMapping(
-            viewWidth,
-            viewHeight,
             imageWidth,
             imageHeight,
             cssToViewX * viewToImgX,
@@ -437,7 +409,7 @@ public class ScreenshotCaptureHelper {
                    .append(Math.round((clTop + clBottom) * 0.5f))
                    .append(")");
 
-            marks.add(new SomMarkRect(ref, label, tag, clLeft, clTop, clRight, clBottom, summary.toString()));
+            marks.add(new SomMarkRect(ref, clLeft, clTop, clRight, clBottom, summary.toString()));
         }
         return marks;
     }
@@ -566,11 +538,66 @@ public class ScreenshotCaptureHelper {
         return rawBmp;
     }
 
-    private static void recycleQuietly(Bitmap bmp) {
+    static void recycleQuietly(Bitmap bmp) {
         if (bmp != null && !bmp.isRecycled()) {
             try {
                 bmp.recycle();
             } catch (Throwable ignored) {}
+        }
+    }
+
+    public interface CaptureCallback {
+        void onComplete(CaptureResult result);
+    }
+
+    /**
+     * Raw UI-thread capture payload handed off to {@link AcidAsync} for off-UI-thread scaling,
+     * SoM overlay rendering, JPEG/PNG compression, Base64 encoding, and bitmap recycling.
+     */
+    public static final class PreparedCapture {
+        final int tabId;
+        final int viewW;
+        final int viewH;
+        final boolean desktopMode;
+        final float webViewScale;
+        final String fallbackUrl;
+        final String fallbackTitle;
+        final boolean usedHardware;
+        Bitmap rawBmp;
+        final CaptureResult immediateError;
+
+        private PreparedCapture(
+            int tabId,
+            int viewW,
+            int viewH,
+            boolean desktopMode,
+            float webViewScale,
+            String fallbackUrl,
+            String fallbackTitle,
+            boolean usedHardware,
+            Bitmap rawBmp,
+            CaptureResult immediateError
+        ) {
+            this.tabId = tabId;
+            this.viewW = viewW;
+            this.viewH = viewH;
+            this.desktopMode = desktopMode;
+            this.webViewScale = webViewScale;
+            this.fallbackUrl = fallbackUrl;
+            this.fallbackTitle = fallbackTitle;
+            this.usedHardware = usedHardware;
+            this.rawBmp = rawBmp;
+            this.immediateError = immediateError;
+        }
+
+        static PreparedCapture error(CaptureResult errorResult) {
+            return new PreparedCapture(0, 0, 0, false, 1f, null, null, false, null, errorResult);
+        }
+
+        void recycleRawQuietly() {
+            Bitmap b = rawBmp;
+            rawBmp = null;
+            recycleQuietly(b);
         }
     }
 
@@ -579,17 +606,6 @@ public class ScreenshotCaptureHelper {
      * scaled image using software rendering, optionally draws SoM element markings onto the bitmap
      * copy, and encodes PNG bytes if {@code saveAsPng} is requested.
      */
-    public CaptureResult captureOnUiThread(
-        WebView wv,
-        int tabId,
-        boolean desktopMode,
-        JSONObject obsJson,
-        boolean drawSom,
-        int jpegQuality
-    ) {
-        return captureOnUiThread(wv, tabId, desktopMode, obsJson, drawSom, jpegQuality, false);
-    }
-
     public CaptureResult captureOnUiThread(
         WebView wv,
         int tabId,
@@ -605,40 +621,33 @@ public class ScreenshotCaptureHelper {
     }
 
     /**
-     * Must run on the Android UI thread. Consumes an optional hardware {@code PixelCopy} bitmap
-     * (either 1:1 full viewport or composited at its exact unstretched offset over a software
-     * backing bitmap when partially clipped), otherwise falls back to software drawing, then
-     * performs scaling, off-DOM SoM drawing, and JPEG/PNG encoding.
+     * Must run on the Android UI thread. Grabs only the raw viewport {@link Bitmap} (from
+     * {@code hwBitmap} or software draw) and WebView viewport metadata, keeping heavy scaling,
+     * SoM drawing, and compression off the UI thread.
      */
-    public CaptureResult captureFromHardwareOrSoftwareOnUiThread(
+    public PreparedCapture prepareCaptureOnUiThread(
         WebView wv,
         int tabId,
         boolean desktopMode,
-        JSONObject obsJson,
-        boolean drawSom,
-        int jpegQuality,
-        boolean saveAsPng,
         Bitmap hwBitmap,
         WindowPixelCopyCapturer.CopyBounds hwBounds
     ) {
         if (wv == null) {
             recycleQuietly(hwBitmap);
-            return CaptureResult.error("NO_TARGET_TAB", "Target WebView is unavailable.");
+            return PreparedCapture.error(CaptureResult.error("NO_TARGET_TAB", "Target WebView is unavailable."));
         }
         int viewW = wv.getWidth();
         int viewH = wv.getHeight();
         if (viewW <= 0 || viewH <= 0) {
             recycleQuietly(hwBitmap);
-            return CaptureResult.error(
+            return PreparedCapture.error(CaptureResult.error(
                 "VIEW_NOT_LAID_OUT",
                 "Target WebView has zero dimensions (" + viewW + "x" + viewH + "); switch the tab to foreground before taking a screenshot."
-            );
+            ));
         }
 
-        ImageDimensions imgDims = computeOutputDimensions(viewW, viewH, MAX_IMAGE_LONG_EDGE);
         Bitmap ownedHwBmp = hwBitmap;
         Bitmap rawBmp = null;
-        Bitmap scaledBmp = null;
         try {
             final boolean usedHardware;
             if (ownedHwBmp != null && !ownedHwBmp.isRecycled() && hwBounds != null && hwBounds.valid) {
@@ -660,7 +669,55 @@ public class ScreenshotCaptureHelper {
                 rawBmp = captureSoftwareBitmapOnUiThread(wv, viewW, viewH);
                 usedHardware = false;
             }
+            float webViewScale = wv.getScale();
+            String fallbackUrl = wv.getUrl();
+            String fallbackTitle = wv.getTitle();
+            Bitmap outRaw = rawBmp;
+            rawBmp = null;
+            return new PreparedCapture(
+                tabId, viewW, viewH, desktopMode, webViewScale, fallbackUrl, fallbackTitle, usedHardware, outRaw, null
+            );
+        } catch (Throwable t) {
+            Log.e(TAG, "Screenshot UI capture failed", t);
+            return PreparedCapture.error(CaptureResult.error(
+                "SCREENSHOT_FAILED",
+                t.getMessage() != null ? t.getMessage() : "Bitmap capture failed"
+            ));
+        } finally {
+            recycleQuietly(ownedHwBmp);
+            recycleQuietly(rawBmp);
+        }
+    }
 
+    /**
+     * Thread-safe background post-processing: performs bilinear scaling, SoM overlay drawing,
+     * JPEG/PNG compression, Base64 encoding, and bitmap recycling.
+     */
+    public CaptureResult processPreparedCapture(
+        PreparedCapture prepared,
+        JSONObject obsJson,
+        boolean drawSom,
+        int jpegQuality,
+        boolean saveAsPng
+    ) {
+        if (prepared == null) {
+            return CaptureResult.error("SCREENSHOT_FAILED", "Prepared screenshot capture is null.");
+        }
+        if (prepared.immediateError != null) {
+            prepared.recycleRawQuietly();
+            return prepared.immediateError;
+        }
+        Bitmap rawBmp = prepared.rawBmp;
+        prepared.rawBmp = null;
+        if (rawBmp == null || rawBmp.isRecycled()) {
+            return CaptureResult.error("SCREENSHOT_FAILED", "Captured screenshot bitmap is unavailable.");
+        }
+
+        Bitmap scaledBmp = null;
+        try {
+            int viewW = prepared.viewW;
+            int viewH = prepared.viewH;
+            ImageDimensions imgDims = computeOutputDimensions(viewW, viewH, MAX_IMAGE_LONG_EDGE);
             final Bitmap outBmp;
             if (imgDims.width == viewW && imgDims.height == viewH) {
                 outBmp = rawBmp;
@@ -674,7 +731,7 @@ public class ScreenshotCaptureHelper {
                     new RectF(0f, 0f, imgDims.width, imgDims.height),
                     blitPaint
                 );
-                rawBmp.recycle();
+                recycleQuietly(rawBmp);
                 rawBmp = null;
                 outBmp = scaledBmp;
             }
@@ -700,7 +757,7 @@ public class ScreenshotCaptureHelper {
                 vvH,
                 vvOffL,
                 vvOffT,
-                wv.getScale()
+                prepared.webViewScale
             );
 
             List<SomMarkRect> somMarks = drawSom ? extractSomMarks(obsJson, mapping) : Collections.<SomMarkRect>emptyList();
@@ -724,31 +781,101 @@ public class ScreenshotCaptureHelper {
             }
 
             ScreenshotFrame frame = new ScreenshotFrame(
-                tabId,
+                prepared.tabId,
                 imgDims.width,
                 imgDims.height,
                 viewW,
                 viewH,
-                desktopMode,
+                prepared.desktopMode,
                 vvW,
                 vvH,
                 System.currentTimeMillis()
             );
             putFrame(frame);
 
-            String url = obsJson != null ? obsJson.optString("url", wv.getUrl()) : wv.getUrl();
-            String title = obsJson != null ? obsJson.optString("title", wv.getTitle()) : wv.getTitle();
+            String url = obsJson != null ? obsJson.optString("url", prepared.fallbackUrl) : prepared.fallbackUrl;
+            String title = obsJson != null ? obsJson.optString("title", prepared.fallbackTitle) : prepared.fallbackTitle;
             return CaptureResult.success(
-                b64, savedBytes, frame, somMarks, drawSom && !somMarks.isEmpty(), usedHardware, url, title
+                b64, savedBytes, frame, somMarks, drawSom && !somMarks.isEmpty(), prepared.usedHardware, url, title
             );
         } catch (Throwable t) {
-            Log.e(TAG, "Screenshot capture failed", t);
+            Log.e(TAG, "Screenshot post-processing failed", t);
             return CaptureResult.error("SCREENSHOT_FAILED", t.getMessage() != null ? t.getMessage() : "Bitmap capture failed");
         } finally {
-            recycleQuietly(ownedHwBmp);
             recycleQuietly(rawBmp);
             recycleQuietly(scaledBmp);
         }
+    }
+
+    /**
+     * Must run on the Android UI thread. Captures raw frame + viewport metadata on UI thread, then
+     * dispatches scaling, SoM drawing, JPEG/PNG compression, Base64 encoding, and bitmap recycling
+     * to {@link AcidAsync} so the main thread is never blocked.
+     */
+    public void captureFromHardwareOrSoftwareAsync(
+        WebView wv,
+        int tabId,
+        boolean desktopMode,
+        final JSONObject obsJson,
+        final boolean drawSom,
+        final int jpegQuality,
+        final boolean saveAsPng,
+        Bitmap hwBitmap,
+        WindowPixelCopyCapturer.CopyBounds hwBounds,
+        final CaptureCallback callback
+    ) {
+        if (callback == null) {
+            recycleQuietly(hwBitmap);
+            return;
+        }
+        final PreparedCapture prepared = prepareCaptureOnUiThread(wv, tabId, desktopMode, hwBitmap, hwBounds);
+        if (prepared.immediateError != null) {
+            callback.onComplete(prepared.immediateError);
+            return;
+        }
+        try {
+            AcidAsync.run(new Runnable() {
+                @Override
+                public void run() {
+                    CaptureResult res;
+                    try {
+                        res = processPreparedCapture(prepared, obsJson, drawSom, jpegQuality, saveAsPng);
+                    } catch (Throwable t) {
+                        prepared.recycleRawQuietly();
+                        res = CaptureResult.error(
+                            "SCREENSHOT_FAILED",
+                            t.getMessage() != null ? t.getMessage() : "Bitmap post-processing failed"
+                        );
+                    }
+                    callback.onComplete(res);
+                }
+            });
+        } catch (Throwable t) {
+            prepared.recycleRawQuietly();
+            callback.onComplete(CaptureResult.error(
+                "SCREENSHOT_FAILED",
+                t.getMessage() != null ? t.getMessage() : "Failed to schedule screenshot post-processing"
+            ));
+        }
+    }
+
+    /**
+     * Synchronous fallback used when the caller is already on the UI thread or lacks an async
+     * Looper/Handler (e.g., zero-dimension early error or JVM host tests).
+     */
+    public CaptureResult captureFromHardwareOrSoftwareOnUiThread(
+        WebView wv,
+        int tabId,
+        boolean desktopMode,
+        JSONObject obsJson,
+        boolean drawSom,
+        int jpegQuality,
+        boolean saveAsPng,
+        Bitmap hwBitmap,
+        WindowPixelCopyCapturer.CopyBounds hwBounds
+    ) {
+        PreparedCapture prepared = prepareCaptureOnUiThread(wv, tabId, desktopMode, hwBitmap, hwBounds);
+        return processPreparedCapture(prepared, obsJson, drawSom, jpegQuality, saveAsPng);
     }
 
     private static void drawSomBoxesOnBitmap(Bitmap bmp, List<SomMarkRect> marks) {

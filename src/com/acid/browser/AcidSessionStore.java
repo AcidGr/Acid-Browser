@@ -8,6 +8,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -33,6 +34,7 @@ public class AcidSessionStore {
 
     private static final String PREF_SESSION = "acid_session_prefs";
     private static final String KEY_ACTIVE_ID = "active_session_id";
+    public static final int MAX_PERSISTED_TOOL_RESULT_BYTES = 64 * 1024;
 
     public static final String TYPE_USER = "user";
     public static final String TYPE_THINKING = "thinking";
@@ -41,31 +43,41 @@ public class AcidSessionStore {
     public static final String TYPE_ERROR = "error";
 
     public static class UiMessageItem {
-        public String id = "ui_" + System.currentTimeMillis() + "_" + (int)(Math.random() * 100000);
-        public String type;
-        public String text;          // For user, thinking, assistant, error
-        public String toolCallId;    // For tool
-        public String toolName;      // For tool (browser, read, write, edit, bash)
-        public String toolSummary;   // Short one-line summary shown on the collapsed pill
-        public String toolArgsJson;  // Pretty JSON input parameters
-        public String toolResult;    // Full tool execution output
-        public boolean isRunning;    // True while tool is executing or while streaming
-        public boolean isError;      // True if tool returned an error
-        public long timestamp;
+        public volatile String id = "ui_" + System.currentTimeMillis() + "_" + (int)(Math.random() * 100000);
+        public volatile String type;
+        public volatile String text;          // For user, thinking, assistant, error
+        public volatile String toolCallId;    // For tool
+        public volatile String toolName;      // For tool (browser, read, write, edit, bash)
+        public volatile String toolSummary;   // Short one-line summary shown on the collapsed pill
+        public volatile String toolArgsJson;  // Pretty JSON input parameters
+        public volatile String toolResult;    // Full tool execution output
+        public volatile boolean isRunning;    // True while tool is executing or while streaming
+        public volatile boolean isError;      // True if tool returned an error
+        public volatile long timestamp;
         public final List<AgentAttachmentHelper.AttachmentItem> attachments =
             new ArrayList<AgentAttachmentHelper.AttachmentItem>();
 
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
             try {
-                if (id != null) o.put("id", id);
-                o.put("type", type != null ? type : TYPE_ASSISTANT);
-                if (text != null) o.put("text", text);
-                if (toolCallId != null) o.put("toolCallId", toolCallId);
-                if (toolName != null) o.put("toolName", toolName);
-                if (toolSummary != null) o.put("toolSummary", toolSummary);
-                if (toolArgsJson != null) o.put("toolArgsJson", toolArgsJson);
-                if (toolResult != null) o.put("toolResult", toolResult);
+                String curId = id;
+                String curType = type;
+                String curText = text;
+                String curCallId = toolCallId;
+                String curToolName = toolName;
+                String curToolSummary = toolSummary;
+                String curToolArgs = toolArgsJson;
+                String curToolResult = toolResult;
+                if (curId != null) o.put("id", curId);
+                o.put("type", curType != null ? curType : TYPE_ASSISTANT);
+                if (curText != null) o.put("text", curText);
+                if (curCallId != null) o.put("toolCallId", curCallId);
+                if (curToolName != null) o.put("toolName", curToolName);
+                if (curToolSummary != null) o.put("toolSummary", curToolSummary);
+                if (curToolArgs != null) o.put("toolArgsJson", curToolArgs);
+                if (curToolResult != null) {
+                    o.put("toolResult", truncateUtf8ToMaxBytes(curToolResult, MAX_PERSISTED_TOOL_RESULT_BYTES));
+                }
                 o.put("isRunning", isRunning);
                 o.put("isError", isError);
                 o.put("timestamp", timestamp);
@@ -157,7 +169,7 @@ public class AcidSessionStore {
     private final Object mDiskLock = new Object();
     private final ConcurrentHashMap<String, Long> mLatestSaveRevision = new ConcurrentHashMap<String, Long>();
     private final Set<String> mDeletedSessionIds = Collections.synchronizedSet(new HashSet<String>());
-    private AgentSession mActiveSession;
+    private volatile AgentSession mActiveSession;
 
     public AcidSessionStore(Context context) {
         mContext = context;
@@ -326,8 +338,29 @@ public class AcidSessionStore {
         }
     }
 
-    public void saveActiveSession() {
+    public synchronized void saveActiveSession() {
         saveSession(mActiveSession);
+    }
+
+    private static String truncateUtf8ToMaxBytes(String text, int maxBytes) {
+        if (text == null || maxBytes <= 0) return text;
+        if (text.length() * 3L <= maxBytes) {
+            return text;
+        }
+        byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+        if (utf8.length <= maxBytes) {
+            return text;
+        }
+        String suffix = "\n...[Tool result truncated at 64KB on disk, original " + utf8.length + " bytes]";
+        byte[] suffixBytes = suffix.getBytes(StandardCharsets.UTF_8);
+        if (suffixBytes.length >= maxBytes) {
+            return new String(utf8, 0, maxBytes, StandardCharsets.UTF_8);
+        }
+        int limit = maxBytes - suffixBytes.length;
+        while (limit > 0 && (utf8[limit] & 0xC0) == 0x80) {
+            limit--;
+        }
+        return new String(utf8, 0, limit, StandardCharsets.UTF_8) + suffix;
     }
 
     public synchronized void updateTitleIfDefault(String firstUserPrompt) {
