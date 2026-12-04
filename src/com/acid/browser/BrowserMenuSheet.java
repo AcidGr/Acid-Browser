@@ -393,7 +393,6 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
     private final LinearLayout mIndicatorBar;
     private int mCurrentPage = 0;
 
-    // Fallback states when constructed via legacy MenuActionListener
     private int mThemeMode = AcidSettings.THEME_SYSTEM;
     private final BrowserDataStore mDataStore;
     private AcidSettings.KeyObserver<Integer> mThemeObserver = null;
@@ -406,10 +405,6 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
     private final StateSource.MutableBoolState mFullscreenState;
     private final StateSource.MutableBoolState mAdBlockState;
     private final StateSource.MutableBoolState mMcpState;
-
-    public BrowserMenuSheet(Context context, final MenuActionListener listener) {
-        this(context, listener, null);
-    }
 
     public BrowserMenuSheet(
         Context context,
@@ -810,9 +805,7 @@ public class BrowserMenuSheet extends AcidBottomSheetView {
         boolean isIncognito,
         boolean isDesktop,
         boolean isFullscreen,
-        boolean isMcpRunning,
-        int providerCount,
-        int modelCount
+        boolean isMcpRunning
     ) {
         mThemeMode = AcidSettings.THEME_MODE.sanitize(Integer.valueOf(themeMode)).intValue();
         mIncognitoState.syncExternal(isIncognito);

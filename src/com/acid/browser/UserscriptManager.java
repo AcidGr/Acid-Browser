@@ -795,18 +795,31 @@ public class UserscriptManager {
         }
     }
 
+    interface UpdateContentFetcher {
+        String fetch(String url) throws Exception;
+    }
+
     /**
      * Fetches a script's {@code @updateURL} and parses its version; if a newer version exists
      * and {@code @downloadURL} differs, fetches the full source from {@code @downloadURL}.
      * Blocking: call off the UI thread. Returns null when no update source is declared or fetch fails.
      */
     public UpdateInfo checkForUpdate(UserscriptMeta meta) {
+        return checkForUpdate(meta, new UpdateContentFetcher() {
+            @Override
+            public String fetch(String url) throws Exception {
+                byte[] bytes = AcidHttp.fetchBytes(url, 8000, 15000, MAX_SCRIPT_BYTES, false);
+                return new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            }
+        });
+    }
+
+    UpdateInfo checkForUpdate(UserscriptMeta meta, UpdateContentFetcher fetcher) {
         String url = updateUrlOf(meta);
-        if (url.isEmpty()) return null;
+        if (url.isEmpty() || fetcher == null) return null;
         try {
-            byte[] checkBytes = AcidHttp.fetchBytes(url, 8000, 15000, MAX_SCRIPT_BYTES, false);
-            String content = new String(checkBytes, java.nio.charset.StandardCharsets.UTF_8);
-            if (content.trim().isEmpty()) return null;
+            String content = fetcher.fetch(url);
+            if (content == null || content.trim().isEmpty()) return null;
             UserscriptMeta remote = UserscriptMeta.parse(meta.fileName, content);
             if (!remote.hasMetadata) return null;
             boolean newer = isNewerVersion(remote.version, meta.version);
@@ -815,9 +828,8 @@ public class UserscriptManager {
             if (newer) {
                 String dlUrl = meta.downloadUrl != null ? meta.downloadUrl.trim() : "";
                 if (!dlUrl.isEmpty() && !dlUrl.equals(url)) {
-                    byte[] dlBytes = AcidHttp.fetchBytes(dlUrl, 8000, 15000, MAX_SCRIPT_BYTES, false);
-                    String downloaded = new String(dlBytes, java.nio.charset.StandardCharsets.UTF_8);
-                    if (downloaded.trim().isEmpty()) return null;
+                    String downloaded = fetcher.fetch(dlUrl);
+                    if (downloaded == null || downloaded.trim().isEmpty()) return null;
                     UserscriptMeta dlMeta = UserscriptMeta.parse(meta.fileName, downloaded);
                     if (!dlMeta.hasMetadata || dlMeta.body.trim().isEmpty()) return null;
                     remoteContent = downloaded;

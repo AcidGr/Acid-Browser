@@ -457,11 +457,6 @@ public class BrowserDataStore {
             }
 
             @Override
-            public void toggle() {
-                set(!get());
-            }
-
-            @Override
             public void observe(StateSource.Observer observer) {
                 if (observer != null && !stateObservers.contains(observer)) {
                     stateObservers.add(observer);

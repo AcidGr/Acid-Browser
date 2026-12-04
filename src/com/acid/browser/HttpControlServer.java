@@ -1125,12 +1125,4 @@ public class HttpControlServer {
         result.put("isError", text.startsWith("Error:"));
         return result;
     }
-
-    /**
-     * Delegates to {@link AcidHttp#readChunkedBody(InputStream, int)}.
-     * Retained for existing {@code TestRunner} call sites pending stage-3 test migration.
-     */
-    public static byte[] readChunkedBody(InputStream is, int maxBytes) throws java.io.IOException {
-        return AcidHttp.readChunkedBody(is, maxBytes);
-    }
 }

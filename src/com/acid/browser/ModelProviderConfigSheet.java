@@ -674,7 +674,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
                         AcidFeedback.warn(ctx, "该模型 ID 已存在");
                         return false;
                     }
-                    draft.models.add(new AcidModelStore.ModelEntry(id, name, true));
+                    draft.models.add(new AcidModelStore.ModelEntry(id, name));
                     renderDraftModelsList(modelsListBox, draft);
                     return true;
                 }

@@ -88,7 +88,8 @@ fi
 echo "[Acid-browser] 7. Verifying signed APK integrity..."
 "$APKSIGNER" verify "build/Acid-browser.apk"
 if [ "${SKIP_TESTS:-0}" != "1" ] && [ -x "./test.sh" ]; then
-    FROM_BUILD_SH=1 REQUIRE_APK=1 ./test.sh
+    REQUIRE_APK=1 java -cp "build/test-stubs:build/classes:build/test-classes:$ANDROID_JAR" \
+        com.acid.browser.TestRunner --apk-only
 fi
 
 echo "[Acid-browser] Build successful: build/Acid-browser.apk"

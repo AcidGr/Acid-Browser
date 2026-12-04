@@ -275,6 +275,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testHomepagePrivilegedBridge(); }
         });
 
+        // 41. Stage-3 Audit & Hardening Regressions
+        run("41. Audit Hardening Regressions: Async Exception, Locale Slicing, Security Schemes, JsEvalShaper, Bookmark DoS, Userscript Empty Update, AdBlock, Download Persist, Chunked & IO", new TestCase() {
+            @Override public void execute() throws Exception { testAuditHardeningRegressions(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -1008,7 +1013,7 @@ public final class TestRunner {
 
         // D. Chunked body decoder
         byte[] chunkedPayload = "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
-        byte[] decoded = HttpControlServer.readChunkedBody(new java.io.ByteArrayInputStream(chunkedPayload), 1024 * 1024);
+        byte[] decoded = AcidHttp.readChunkedBody(new java.io.ByteArrayInputStream(chunkedPayload), 1024 * 1024);
         assertEquals("Wikipedia", new String(decoded, StandardCharsets.UTF_8), "Chunked body assembled correctly");
     }
 
@@ -1275,7 +1280,7 @@ public final class TestRunner {
         boolean overflowCaught = false;
         try {
             byte[] maliciousChunked = "5\r\nhello\r\n7fffffff\r\n".getBytes(StandardCharsets.US_ASCII);
-            HttpControlServer.readChunkedBody(new java.io.ByteArrayInputStream(maliciousChunked), 1024);
+            AcidHttp.readChunkedBody(new java.io.ByteArrayInputStream(maliciousChunked), 1024);
         } catch (java.io.IOException ioe) {
             overflowCaught = true;
         }
@@ -2084,12 +2089,12 @@ public final class TestRunner {
         assertTrue(HttpControlServer.isLoopbackOrLocalLiteralHost("::ffff:0.0.0.0"), "::ffff:0.0.0.0 is local literal");
         assertTrue(HttpControlServer.isLoopbackOrLocalLiteralHost("::ffff:7f00:1"), "::ffff:7f00:1 is loopback literal");
         assertTrue(HttpControlServer.isLoopbackOrLocalLiteralHost("0:0:0:0:0:0:0:1"), "0:0:0:0:0:0:0:1 is loopback IPv6");
-        byte[] validChunked = HttpControlServer.readChunkedBody(
+        byte[] validChunked = AcidHttp.readChunkedBody(
             new ByteArrayInputStream("4\r\nWiki\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)), 1024);
         assertTrue("Wiki".equals(new String(validChunked, StandardCharsets.UTF_8)), "valid chunked body parses cleanly");
         boolean rejectedTruncatedChunk = false;
         try {
-            HttpControlServer.readChunkedBody(
+            AcidHttp.readChunkedBody(
                 new ByteArrayInputStream("4\r\nWiki\r\n".getBytes(StandardCharsets.US_ASCII)), 1024);
         } catch (IOException expectedChunkErr) {
             rejectedTruncatedChunk = true;
@@ -2583,7 +2588,7 @@ public final class TestRunner {
             mcpSrv.stop();
         }
 
-        byte[] chunkWithTrailer = HttpControlServer.readChunkedBody(
+        byte[] chunkWithTrailer = AcidHttp.readChunkedBody(
             new ByteArrayInputStream("5\r\nhello\r\n0\r\nX-Trailer: yes\r\n\r\n".getBytes(StandardCharsets.US_ASCII)),
             4096);
         assertEquals("hello", new String(chunkWithTrailer, StandardCharsets.US_ASCII),
@@ -2591,7 +2596,7 @@ public final class TestRunner {
 
         boolean badCrNoLf = false;
         try {
-            HttpControlServer.readChunkedBody(
+            AcidHttp.readChunkedBody(
                 new ByteArrayInputStream("1\r\na\rX0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)),
                 4096);
         } catch (IOException expected) {
@@ -2601,7 +2606,7 @@ public final class TestRunner {
 
         boolean unterminatedTrailer = false;
         try {
-            HttpControlServer.readChunkedBody(
+            AcidHttp.readChunkedBody(
                 new ByteArrayInputStream("5\r\nhello\r\n0\r\nX-Trailer: yes\r\n".getBytes(StandardCharsets.US_ASCII)),
                 4096);
         } catch (IOException expected) {
@@ -7399,6 +7404,263 @@ public final class TestRunner {
                 "Large custom homepage length preserved intact");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(wsDir);
+        }
+    }
+
+    // =========================================================================
+    // 41. Stage-3 Audit & Hardening Regressions
+    // =========================================================================
+
+    private static void testAuditHardeningRegressions() throws Exception {
+        // 1. AcidAsync.postToMain propagates exception without executing a second time
+        final java.util.concurrent.atomic.AtomicInteger runCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        boolean propagated = false;
+        try {
+            AcidAsync.postToMain(new Runnable() {
+                @Override
+                public void run() {
+                    runCount.incrementAndGet();
+                    throw new IllegalStateException("postToMain boom");
+                }
+            });
+        } catch (IllegalStateException expected) {
+            propagated = "postToMain boom".equals(expected.getMessage());
+        }
+        assertTrue(propagated, "AcidAsync.postToMain must propagate exception");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(runCount.get()),
+            "AcidAsync.postToMain must never re-execute action after exception");
+
+        // 2. AcidLocale.tr English folder-delete restoration & overlapping prefix/suffix safety
+        AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_EN);
+        try {
+            assertEquals(
+                "Delete folder \"Work\" and all bookmarks inside? This cannot be undone.",
+                AcidLocale.tr("确定要删除文件夹「Work」及其中的全部书签吗？此操作无法撤销。"),
+                "Delete folder prompt restores full folder name"
+            );
+            assertEquals(
+                "Delete folder \"我的「收藏」\" and all bookmarks inside? This cannot be undone.",
+                AcidLocale.tr("确定要删除文件夹「我的「收藏」」及其中的全部书签吗？此操作无法撤销。"),
+                "Delete folder prompt preserves nested quotes accurately"
+            );
+            // Overlapping prefix/suffix inputs must not throw StringIndexOutOfBoundsException
+            AcidLocale.tr("已拦截 次");
+            AcidLocale.tr("已导入 条书签");
+            AcidLocale.tr("a · 条消息");
+            AcidLocale.tr("已选择 项");
+            AcidLocale.tr("确定要删除文件夹「」及其中的全部书签吗？此操作无法撤销。");
+        } finally {
+            AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
+        }
+
+        // 3. Security boundaries: AcidSettings export flags, DataStore URL sanitization, AppUpdateChecker
+        assertTrue(!AcidSettings.WEB_DEBUGGING.exportToJson && AcidSettings.WEB_DEBUGGING.jsonKey == null,
+            "WEB_DEBUGGING must not export to settings.json");
+        assertTrue(!AcidSettings.MCP_ENABLED.exportToJson && AcidSettings.MCP_ENABLED.jsonKey == null,
+            "MCP_ENABLED must not export to settings.json");
+        assertTrue(!AcidSettings.MCP_AUTH_ENABLED.exportToJson && AcidSettings.MCP_AUTH_ENABLED.jsonKey == null,
+            "MCP_AUTH_ENABLED must not export to settings.json");
+        assertTrue(!AcidSettings.MCP_LAN_ENABLED.exportToJson && AcidSettings.MCP_LAN_ENABLED.jsonKey == null,
+            "MCP_LAN_ENABLED must not export to settings.json");
+
+        File tmpRoot = new File(System.getProperty("java.io.tmpdir"), "acid_s3_reg_" + System.nanoTime());
+        tmpRoot.mkdirs();
+        try {
+            File settingsFile = new File(tmpRoot, "settings.json");
+            File bookmarksFile = new File(tmpRoot, "bookmarks.json");
+            File historyFile = new File(tmpRoot, "history.json");
+            BrowserDataStore secStore = new BrowserDataStore(
+                new InMemoryPrefs(), new InMemoryPrefs(), settingsFile, bookmarksFile, historyFile);
+            try {
+                secStore.setSearchEngineIndex(BrowserDataStore.SEARCH_CUSTOM);
+                String[] badSearchUrls = new String[] {
+                    "javascript:alert(1)%s", "data:text/html,<script>%s</script>", "file:///etc/passwd?q=%s"
+                };
+                for (String bad : badSearchUrls) {
+                    secStore.setCustomSearchEngineUrl(bad);
+                    String built = secStore.buildSearchUrl("acid");
+                    assertTrue(built.startsWith("https://"),
+                        "buildSearchUrl must reject unsafe scheme (" + bad + "), got: " + built);
+                }
+
+                secStore.setHomeType(BrowserDataStore.HOME_CUSTOM);
+                String[] badHomeUrls = new String[] {
+                    "javascript:alert(1)", "data:text/html,hi", "file:///etc/passwd"
+                };
+                for (String bad : badHomeUrls) {
+                    secStore.setCustomHomeUrl(bad);
+                    String home = secStore.getEffectiveHomeUrl();
+                    assertTrue(!home.startsWith("javascript:") && !home.startsWith("data:") && !home.equals("file:///etc/passwd"),
+                        "getEffectiveHomeUrl must reject unsafe scheme (" + bad + "), got: " + home);
+                }
+                secStore.setCustomHomeUrl("about:blank");
+                assertEquals("about:blank", secStore.getEffectiveHomeUrl(), "Custom about:blank allowed");
+                secStore.setCustomHomeUrl("https://example.com/");
+                assertEquals("https://example.com/", secStore.getEffectiveHomeUrl(), "Custom https home allowed");
+            } finally {
+                secStore.close();
+            }
+
+            String badRelease1 = "{\"tag_name\":\"v9.9.9\",\"downloadUrl\":\"http://evil.example/app.apk\"}";
+            assertEquals(
+                AppUpdateChecker.GITHUB_RELEASES_PAGE_URL,
+                AppUpdateChecker.parseReleaseJson(badRelease1, "0.6.0", 255).downloadUrl,
+                "AppUpdateChecker rejects http:// downloadUrl and falls back to safe releases page"
+            );
+            String badRelease2 = "{\"tag_name\":\"v9.9.9\",\"assets\":[{\"name\":\"a.apk\",\"browser_download_url\":\"javascript:alert(1)\",\"size\":1024}]}";
+            assertEquals(
+                AppUpdateChecker.GITHUB_RELEASES_PAGE_URL,
+                AppUpdateChecker.parseReleaseJson(badRelease2, "0.6.0", 255).downloadUrl,
+                "AppUpdateChecker rejects javascript: asset URL and falls back to safe releases page"
+            );
+
+            // 4. JsEvalShaper: braceless for/while loops across newlines must not inject early return (...)
+            String forSrc = "let sum = 0;\nfor (let i = 0; i < 3; i++)\n  sum += i;";
+            for (JsEvalShaper.Candidate c : JsEvalShaper.candidates(forSrc)) {
+                if (JsEvalShaper.MODE_STATEMENTS.equals(c.mode)) {
+                    assertTrue(!c.body.contains("\nreturn (sum += i"),
+                        "JsEvalShaper must not inject return inside braceless for-loop body: " + c.body);
+                }
+            }
+            String whileSrc = "let n = 3;\nwhile (n > 0)\n  n--;";
+            for (JsEvalShaper.Candidate c : JsEvalShaper.candidates(whileSrc)) {
+                if (JsEvalShaper.MODE_STATEMENTS.equals(c.mode)) {
+                    assertTrue(!c.body.contains("\nreturn (n--"),
+                        "JsEvalShaper must not inject return inside braceless while-loop body: " + c.body);
+                }
+            }
+
+            // 5. NetscapeBookmarkCodec: malformed </dl and many unclosed '&' return quickly in linear time
+            NetscapeBookmarkCodec.ImportParseResult malformedDl = NetscapeBookmarkCodec.parseImportContent(
+                "<DL><p><DT><A HREF=\"https://example.com\">Safe</A></dl");
+            assertTrue(malformedDl.ok && malformedDl.items.size() == 1,
+                "Malformed </dl without '>' returns cleanly without hanging");
+            StringBuilder ampFlood = new StringBuilder(50000);
+            for (int i = 0; i < 50000; i++) ampFlood.append('&');
+            long t0 = System.nanoTime();
+            String decodedFlood = NetscapeBookmarkCodec.decodeHtmlEntities(ampFlood.toString());
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertEquals(Integer.valueOf(50000), Integer.valueOf(decodedFlood.length()),
+                "50k unclosed ampersands preserved");
+            assertTrue(elapsedMs < 1000L, "decodeHtmlEntities linear time (<1000ms), actual: " + elapsedMs + "ms");
+
+            // 6. UserscriptManager: empty-body @updateURL (.meta.js) refuses to overwrite local script
+            File usWs = new File(tmpRoot, "us_ws");
+            UserscriptManager usMgr = new UserscriptManager(usWs);
+            String origScript = "// ==UserScript==\n// @name MetaGuard\n// @version 1.0.0\n"
+                + "// @match https://example.com/*\n// @updateURL https://cdn.example.com/guard.meta.js\n"
+                + "// ==/UserScript==\nconsole.log('keep-me');\n";
+            assertTrue(usMgr.installUserscript("guard.user.js", origScript) == null, "Initial userscript installs");
+            UserscriptMeta installedMeta = usMgr.getScripts().get(0);
+            final String metaOnlyBody = "// ==UserScript==\n// @name MetaGuard\n// @version 2.0.0\n"
+                + "// @match https://example.com/*\n// ==/UserScript==\n";
+            UserscriptManager.UpdateInfo emptyUpdateInfo = usMgr.checkForUpdate(installedMeta,
+                new UserscriptManager.UpdateContentFetcher() {
+                    @Override public String fetch(String url) { return metaOnlyBody; }
+                });
+            assertTrue(emptyUpdateInfo == null, "checkForUpdate rejects empty-body .meta.js when no @downloadURL is set");
+            String applyErr = usMgr.applyUpdate(installedMeta, metaOnlyBody);
+            assertTrue(applyErr != null && !applyErr.isEmpty(), "applyUpdate rejects empty-body script");
+            File onDiskScript = new File(usMgr.getUserscriptsDir(), "guard.user.js");
+            assertTrue(AcidIo.readFileUtf8(onDiskScript).contains("console.log('keep-me');"),
+                "Original userscript on disk remains intact after empty-body update rejection");
+
+            // 7. AdBlockManager: '#' comments not treated as bare domains; isSafeCssSelector blocks /*, :upward(, :remove()
+            AdBlockManager.RuleSet abRules = new AdBlockManager.RuleSet();
+            assertTrue(!AdBlockManager.parseRuleLine("# comment.com", abRules),
+                "Hash comment '# comment.com' must not be parsed as rule");
+            assertTrue(!abRules.blockedDomains.contains("comment.com"),
+                "Hash comment domain must not enter blockedDomains");
+            assertTrue(!AdBlockManager.isSafeCssSelector("div/*comment*/"),
+                "isSafeCssSelector rejects CSS comment opener /*");
+            assertTrue(!AdBlockManager.isSafeCssSelector("div:upward(2)"),
+                "isSafeCssSelector rejects :upward(");
+            assertTrue(!AdBlockManager.isSafeCssSelector("div:remove()"),
+                "isSafeCssSelector rejects :remove()");
+
+            // 8. DownloadCoordinator: serialized persistence never lets older snapshot resurrect deleted task
+            File dlDir = new File(tmpRoot, "dl");
+            dlDir.mkdirs();
+            BrowserDataStore dlStore = new BrowserDataStore(
+                new InMemoryPrefs(), new InMemoryPrefs(),
+                new File(tmpRoot, "dl_settings.json"),
+                new File(tmpRoot, "dl_bookmarks.json"),
+                new File(tmpRoot, "dl_history.json"));
+            DownloadCoordinator dlCoord = null;
+            try {
+                long ts = System.currentTimeMillis();
+                List<DownloadItem> initial = Arrays.asList(
+                    new DownloadItem(401L, "old1.bin", "https://dl.test/1", "application/octet-stream", 10, 5, DownloadTask.STATUS_PAUSED, ts),
+                    new DownloadItem(402L, "keep2.bin", "https://dl.test/2", "application/octet-stream", 10, 10, DownloadTask.STATUS_SUCCESSFUL, ts)
+                );
+                dlStore.saveDownloads(initial);
+                dlCoord = new DownloadCoordinator(null, dlStore, dlDir);
+
+                final CountDownLatch serialGate = new CountDownLatch(1);
+                final CountDownLatch serialEntered = new CountDownLatch(1);
+                AcidAsync.runSerialized(new Runnable() {
+                    @Override public void run() {
+                        serialEntered.countDown();
+                        try { serialGate.await(2000L, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+                    }
+                });
+                assertTrue(serialEntered.await(2000L, TimeUnit.MILLISECONDS), "Serial IO gate entered");
+                final DownloadCoordinator finalCoord = dlCoord;
+                final CountDownLatch deleteDone = new CountDownLatch(1);
+                Thread deleter = new Thread(new Runnable() {
+                    @Override public void run() {
+                        finalCoord.deleteDownloads(Collections.singletonList(Long.valueOf(401L)), false);
+                        deleteDone.countDown();
+                    }
+                });
+                deleter.start();
+                Thread.sleep(30L);
+                serialGate.countDown();
+                assertTrue(deleteDone.await(3000L, TimeUnit.MILLISECONDS), "deleteDownloads completed");
+
+                List<DownloadItem> persisted = dlStore.loadDownloads();
+                assertEquals(Integer.valueOf(1), Integer.valueOf(persisted.size()),
+                    "Deleted download 401L must not be resurrected in persisted store");
+                assertEquals(Long.valueOf(402L), Long.valueOf(persisted.get(0).downloadId),
+                    "Surviving download 402L preserved");
+            } finally {
+                if (dlCoord != null) dlCoord.destroy();
+                dlStore.close();
+            }
+
+            // 9. AcidHttp.readChunkedBody: negative size, premature EOF, and maxBytes ceiling
+            boolean negCaught = false;
+            try {
+                AcidHttp.readChunkedBody(new ByteArrayInputStream("-1\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)), 1024);
+            } catch (IOException expected) { negCaught = true; }
+            assertTrue(negCaught, "readChunkedBody rejects negative chunk size");
+
+            boolean eofCaught = false;
+            try {
+                AcidHttp.readChunkedBody(new ByteArrayInputStream("5\r\nhel".getBytes(StandardCharsets.US_ASCII)), 1024);
+            } catch (IOException expected) { eofCaught = true; }
+            assertTrue(eofCaught, "readChunkedBody rejects premature EOF");
+
+            boolean overLimitCaught = false;
+            try {
+                AcidHttp.readChunkedBody(new ByteArrayInputStream("5\r\nhello\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)), 4);
+            } catch (IOException expected) { overLimitCaught = true; }
+            assertTrue(overLimitCaught, "readChunkedBody rejects payload exceeding maxBytes");
+
+            // 10. AcidIo.deleteChildrenRecursively clears children while keeping root directory intact
+            File parentDir = new File(tmpRoot, "keep_root");
+            File subDir = new File(parentDir, "nested");
+            subDir.mkdirs();
+            AcidIo.writeFileUtf8(new File(parentDir, "a.txt"), "a");
+            AcidIo.writeFileUtf8(new File(subDir, "b.txt"), "b");
+            AcidIo.deleteChildrenRecursively(parentDir);
+            assertTrue(parentDir.exists() && parentDir.isDirectory(),
+                "deleteChildrenRecursively must keep root directory itself");
+            File[] remaining = parentDir.listFiles();
+            assertEquals(Integer.valueOf(0), Integer.valueOf(remaining != null ? remaining.length : -1),
+                "deleteChildrenRecursively must delete all child files and subdirectories");
+        } finally {
+            AcidIo.deleteRecursively(tmpRoot);
         }
     }
 }

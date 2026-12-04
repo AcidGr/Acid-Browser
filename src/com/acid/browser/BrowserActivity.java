@@ -1989,19 +1989,13 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
     private void updateMenuSheetCards() {
         if (mMenuSheet == null) return;
-        int providerCount = (mAgentLoop != null && mAgentLoop.getModelStore() != null)
-            ? mAgentLoop.getModelStore().getProviders().size() : 1;
-        int modelCount = (mAgentLoop != null && mAgentLoop.getModelStore() != null)
-            ? mAgentLoop.getModelStore().getTotalLoadedModelsCount() : 1;
         int themeMode = mDataStore != null ? mDataStore.getThemeMode() : AcidSettings.THEME_SYSTEM;
         mMenuSheet.updateCards(
             themeMode,
             mIncognitoMode,
             mController != null && mController.isDesktopMode(),
             mIsFullscreenMode,
-            mHttpServer != null && mHttpServer.isRunning(),
-            providerCount,
-            modelCount
+            mHttpServer != null && mHttpServer.isRunning()
         );
     }
 
@@ -2694,6 +2688,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             mDataStore.setOnHistoryChangedListener(null);
             mDataStore.setCallbackDispatcher(null);
             mDataStore.stopWatchingSettingsFile();
+            mDataStore.close();
         }
         AdBlockManager.getInstance(this).flushBlockedCount();
         super.onDestroy();

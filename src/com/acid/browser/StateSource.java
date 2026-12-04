@@ -22,7 +22,6 @@ public final class StateSource {
     public interface BoolState {
         boolean get();
         void set(boolean value);
-        void toggle();
         void observe(Observer observer);
         void unobserve(Observer observer);
     }
@@ -65,11 +64,6 @@ public final class StateSource {
                     obs.onChanged(next);
                 }
             }
-        }
-
-        @Override
-        public void toggle() {
-            set(!get());
         }
 
         @Override

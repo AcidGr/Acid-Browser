@@ -90,10 +90,6 @@ public class AcidModelStore {
             this.name = (name != null && !name.trim().isEmpty()) ? name.trim() : this.id;
         }
 
-        public ModelEntry(String id, String name, boolean ignoredSupportsReasoning) {
-            this(id, name);
-        }
-
         public ModelEntry copy() {
             return new ModelEntry(id, name);
         }
