@@ -115,7 +115,7 @@ public class UserscriptStorage {
                 root.put(k, s);
             }
         }
-        return root.toString(2);
+        return root.toString();
     }
 
     /**

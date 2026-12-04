@@ -123,6 +123,7 @@ try {
     var names = ['onload','onerror','ontimeout','onabort','onprogress','onloadstart','onreadystatechange'];
     var cleaned = false;
     var cleanTimer = null;
+    var cleanKey = id + '_cleanup';
     var _clean = function() {
       if (cleaned) return;
       cleaned = true;
@@ -131,6 +132,7 @@ try {
         cleanTimer = null;
       }
       names.forEach(function(n) { try { delete window[id + '_' + n]; } catch(e){} });
+      try { delete window[cleanKey]; } catch(e){}
     };
     var req = {
       id: id, url: String(details.url),
@@ -146,19 +148,35 @@ try {
     else if (Array.isArray(d)) d = d.join(',');
     else if (d !== undefined && d !== null && typeof d === 'object') d = _stringify(d);
     req.data = (d === undefined || d === null) ? null : String(d);
+    var hasCallback = false;
     names.forEach(function(n) {
       var fn = details[n];
       if (typeof fn === 'function') {
+        hasCallback = true;
         var key = id + '_' + n;
         window[key] = function(r) {
           try { if (r) r.context = details.context; fn(r); } catch(e){ console.error(e); }
           finally {
-            if (n !== 'onloadstart' && n !== 'onreadystatechange' && n !== 'onprogress') _clean();
+            if (n === 'onreadystatechange') {
+              if (r && r.readyState === 4) {
+                if (typeof details.onload === 'function') {
+                  try { delete window[key]; } catch(e){}
+                } else {
+                  _clean();
+                }
+              }
+            } else if (n !== 'onloadstart' && n !== 'onprogress') {
+              _clean();
+            }
           }
         };
         req[n] = key;
       }
     });
+    if (hasCallback) {
+      window[cleanKey] = _clean;
+      req.oncleanup = cleanKey;
+    }
     _callHost('xmlhttpRequest', req);
     return {
       abort: function() {
@@ -190,18 +208,23 @@ try {
           try { obj.response = new DOMParser().parseFromString(obj.responseText, 'text/html'); } catch(e){}
         } else if (type === 'blob' || type === 'arraybuffer' || type === 'stream') {
           if (obj.responseDataUrl) {
-            var parts = obj.responseDataUrl.split(',');
-            var mimeMatch = parts[0].match(/data:([^;]+)/);
-            var mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
-            var decoded = atob(parts[1]);
-            var bytes = new Uint8Array(decoded.length);
-            for (var i = 0; i < decoded.length; i++) { bytes[i] = decoded.charCodeAt(i); }
-            if (type === 'blob') {
-              obj.response = new Blob([bytes], { type: mime });
-            } else if (type === 'stream') {
-              obj.response = new ReadableStream({ start: function(c) { c.enqueue(bytes); c.close(); } });
-            } else {
-              obj.response = bytes.buffer;
+            var b64Idx = obj.responseDataUrl.lastIndexOf(';base64,');
+            var commaIdx = b64Idx >= 0 ? (b64Idx + 7) : obj.responseDataUrl.indexOf(',');
+            if (commaIdx >= 0) {
+              var prefix = obj.responseDataUrl.substring(0, commaIdx);
+              var payload = obj.responseDataUrl.substring(commaIdx + 1);
+              var mimeMatch = prefix.match(/data:([^;,]+)/);
+              var mime = mimeMatch ? mimeMatch[1].trim() : 'application/octet-stream';
+              var decoded = atob(payload);
+              var bytes = new Uint8Array(decoded.length);
+              for (var i = 0; i < decoded.length; i++) { bytes[i] = decoded.charCodeAt(i); }
+              if (type === 'blob') {
+                obj.response = new Blob([bytes], { type: mime });
+              } else if (type === 'stream') {
+                obj.response = new ReadableStream({ start: function(c) { c.enqueue(bytes); c.close(); } });
+              } else {
+                obj.response = bytes.buffer;
+              }
             }
             delete obj.responseDataUrl;
           }

@@ -122,14 +122,27 @@ public class UserscriptManager {
     };
 
     public static boolean isScriptSite(String url) {
-        if (url == null || url.isEmpty()) return false;
-        String u = url.toLowerCase(java.util.Locale.ROOT);
-        int scheme = u.indexOf("://");
-        int start = scheme < 0 ? 0 : scheme + 3;
-        int slash = u.indexOf('/', start);
-        String hostPart = slash < 0 ? u.substring(start) : u.substring(start, slash);
-        for (String site : SCRIPT_SITES) {
-            if (hostPart.equals(site) || hostPart.endsWith("." + site)) return true;
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            java.net.URI uri = new java.net.URI(url.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null) return false;
+            String lowerScheme = scheme.toLowerCase(java.util.Locale.ROOT);
+            if (!"http".equals(lowerScheme) && !"https".equals(lowerScheme)) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) return false;
+            host = host.toLowerCase(java.util.Locale.ROOT);
+            while (host.endsWith(".")) {
+                host = host.substring(0, host.length() - 1);
+            }
+            if (host.isEmpty()) return false;
+            for (String site : SCRIPT_SITES) {
+                if (host.equals(site) || host.endsWith("." + site)) return true;
+            }
+        } catch (Exception ignored) {
+            return false;
         }
         return false;
     }
@@ -720,14 +733,22 @@ public class UserscriptManager {
             return "缺少 @match 或 @include，无法确定生效范围";
         }
 
-        String safeName = safeFileName(fileName);
-        File f = new File(mUserscriptsDir, safeName);
+        File existing = resolveScriptFile(fileName);
+        String targetName;
+        File f;
+        if (existing != null && existing.isFile() && existing.getName().endsWith(".js")) {
+            f = existing;
+            targetName = existing.getName();
+        } else {
+            targetName = safeFileName(fileName);
+            f = new File(mUserscriptsDir, targetName);
+        }
         if (!AcidIo.writeFileUtf8Safe(f, content)) {
             return "写入文件失败: " + f.getAbsolutePath();
         }
         mDepResolver.prefetchDependenciesAsync(meta, null);
         invalidateCache();
-        Log.i(TAG, "Installed " + safeName + " (" + meta.describeScope() + ")");
+        Log.i(TAG, "Installed " + targetName + " (" + meta.describeScope() + ")");
         return null;
     }
 
@@ -802,7 +823,9 @@ public class UserscriptManager {
         boolean wasEnabled = meta.enabled;
         UserscriptMeta fresh = UserscriptMeta.parse(meta.fileName, content);
         if (!fresh.hasMetadata) return "更新内容缺少元数据块";
-        String finalContent = wasEnabled ? content : setAcidEnabledDirective(content, false);
+        String finalContent = (!wasEnabled || !fresh.enabled)
+            ? setAcidEnabledDirective(content, wasEnabled)
+            : content;
         return installUserscript(meta.fileName, finalContent);
     }
 
@@ -857,10 +880,32 @@ public class UserscriptManager {
             String before = content.substring(0, metaStart);
             String header = content.substring(metaStart, metaEnd);
             String after = content.substring(metaEnd);
-            String pattern = "(?m)^\\s*//+\\s*@acid-enabled\\s+.*$";
-            if (Pattern.compile(pattern).matcher(header).find()) {
-                header = header.replaceAll(pattern, directive);
-                return before + header + after;
+            Pattern directivePattern = Pattern.compile(
+                "(?i)^[ \\t]*(?://+[ \\t]*)*@(?:acid-enabled|enabled)(?:[ \\t]+.*)?$"
+            );
+            StringBuilder rebuiltHeader = new StringBuilder(header.length() + directive.length() + 4);
+            boolean replaced = false;
+            int pos = 0;
+            int len = header.length();
+            while (pos < len) {
+                int nl = header.indexOf('\n', pos);
+                int lineEnd = nl >= 0 ? nl : len;
+                String rawLine = header.substring(pos, lineEnd);
+                String lineNoCr = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
+                String lineBreak = nl >= 0 ? (rawLine.endsWith("\r") ? "\r\n" : "\n") : "";
+                if (directivePattern.matcher(lineNoCr).matches()) {
+                    if (!replaced) {
+                        rebuiltHeader.append(directive).append(lineBreak);
+                        replaced = true;
+                    }
+                } else {
+                    rebuiltHeader.append(rawLine);
+                    if (nl >= 0) rebuiltHeader.append('\n');
+                }
+                pos = nl >= 0 ? nl + 1 : len;
+            }
+            if (replaced) {
+                return before + rebuiltHeader.toString() + after;
             }
             int lineStart = content.lastIndexOf('\n', metaEnd);
             if (lineStart >= metaStart) {

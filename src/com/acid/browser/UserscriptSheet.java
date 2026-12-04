@@ -456,7 +456,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
     private String readScriptSource(UserscriptMeta meta) {
         java.io.File f = new java.io.File(mManager.getUserscriptsDir(), meta.fileName);
         if (!f.exists()) return null;
-        String src = AcidIo.readFileUtf8OrEmpty(f, 20 * 1024 * 1024);
+        String src = AcidIo.readFileUtf8OrEmpty(f, UserscriptManager.MAX_SCRIPT_BYTES);
         return src.isEmpty() ? null : src;
     }
 

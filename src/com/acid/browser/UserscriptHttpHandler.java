@@ -40,72 +40,92 @@ public class UserscriptHttpHandler {
     private static final class Inflight {
         volatile boolean aborted = false;
         volatile JSONObject details;
+        volatile String origin;
         volatile HttpURLConnection conn;
         volatile AcidAsync.Handle handle;
     }
 
     public void executeRequest(final WebView webView, final JSONObject details) {
-        if (details == null) return;
+        if (webView == null || details == null) return;
 
         final String reqId = details.optString("id", "");
         final Inflight flight = new Inflight();
         flight.details = details;
         if (!reqId.isEmpty()) mInflight.put(reqId, flight);
 
-        // Fire-and-forget lifecycle events the script may listen to.
-        dispatchCallback(webView, details, startedObject(), "onloadstart");
+        mMainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                final String origin = extractOrigin(safeGetUrl(webView));
+                flight.origin = origin;
+                if (flight.aborted) {
+                    if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
+                    return;
+                }
+                if (origin == null) {
+                    if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
+                    Log.w(TAG, "Skipping GM_xmlhttpRequest: unavailable or non-HTTP(S) page origin");
+                    return;
+                }
 
-        flight.handle = AcidAsync.run(new AcidAsync.Task<JSONObject>() {
-            @Override
-            public JSONObject execute() throws Exception {
-                return doHttpRequest(details, flight);
-            }
-        }, new AcidAsync.Callback<JSONObject>() {
-            @Override
-            public void onSuccess(JSONObject responseObj) {
-                if (!reqId.isEmpty()) mInflight.remove(reqId);
-                if (flight.aborted) return;
-                dispatchCallback(webView, details, responseObj, "onreadystatechange");
-                dispatchCallback(webView, details, responseObj, "onload");
-            }
+                // Fire-and-forget lifecycle events the script may listen to.
+                dispatchCallbackOnMain(webView, details, startedObject(), "onloadstart", origin);
 
-            @Override
-            public void onError(Exception error) {
-                if (!reqId.isEmpty()) mInflight.remove(reqId);
-                if (flight.aborted) return;
-                boolean timedOut = error instanceof java.net.SocketTimeoutException;
-                Log.w(TAG, "GM_xmlhttpRequest " + (timedOut ? "timed out" : "failed"), error);
-                JSONObject errObj = new JSONObject();
-                try {
-                    errObj.put("error", error.getMessage() != null ? error.getMessage() : "Network error");
-                    errObj.put("status", 0);
-                    errObj.put("statusText", timedOut ? "Timeout" : "Error");
-                    errObj.put("readyState", 4);
-                    errObj.put("finalUrl", details.optString("url", ""));
-                } catch (Exception ignored) {}
-                dispatchCallback(webView, details, errObj, timedOut ? "ontimeout" : "onerror");
+                flight.handle = AcidAsync.run(new AcidAsync.Task<JSONObject>() {
+                    @Override
+                    public JSONObject execute() throws Exception {
+                        return doHttpRequest(details, flight);
+                    }
+                }, new AcidAsync.Callback<JSONObject>() {
+                    @Override
+                    public void onSuccess(JSONObject responseObj) {
+                        if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
+                        if (flight.aborted) return;
+                        dispatchCallback(webView, details, responseObj, "onreadystatechange", origin);
+                        dispatchCallback(webView, details, responseObj, "onload", origin);
+                    }
+
+                    @Override
+                    public void onError(Exception error) {
+                        if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
+                        if (flight.aborted) return;
+                        boolean timedOut = error instanceof java.net.SocketTimeoutException;
+                        Log.w(TAG, "GM_xmlhttpRequest " + (timedOut ? "timed out" : "failed"), error);
+                        JSONObject errObj = new JSONObject();
+                        try {
+                            errObj.put("error", error.getMessage() != null ? error.getMessage() : "Network error");
+                            errObj.put("status", 0);
+                            errObj.put("statusText", timedOut ? "Timeout" : "Error");
+                            errObj.put("readyState", 4);
+                            errObj.put("finalUrl", details.optString("url", ""));
+                        } catch (Exception ignored) {}
+                        dispatchCallback(webView, details, errObj, timedOut ? "ontimeout" : "onerror", origin);
+                    }
+                });
             }
         });
     }
 
     /** Cancels a request started by {@link #executeRequest}; the script's onabort fires. */
-    public void abort(WebView webView, String reqId) {
+    public void abort(final WebView webView, String reqId) {
         if (reqId == null || reqId.isEmpty()) return;
-        Inflight flight = mInflight.remove(reqId);
+        final Inflight flight = mInflight.remove(reqId);
         if (flight == null) return;
         flight.aborted = true;
         try {
             if (flight.handle != null) flight.handle.cancel();
             if (flight.conn != null) flight.conn.disconnect();
         } catch (Exception ignored) {}
-        JSONObject o = new JSONObject();
+        final JSONObject o = new JSONObject();
         try {
             o.put("readyState", 4);
             o.put("status", 0);
             o.put("statusText", "abort");
             o.put("finalUrl", flight.details != null ? flight.details.optString("url", "") : "");
         } catch (Exception ignored) {}
-        if (flight.details != null) dispatchCallback(webView, flight.details, o, "onabort");
+        if (flight.details != null) {
+            dispatchCallback(webView, flight.details, o, "onabort", flight);
+        }
     }
 
     private static JSONObject startedObject() {
@@ -411,30 +431,110 @@ public class UserscriptHttpHandler {
         final WebView webView,
         final JSONObject details,
         final JSONObject responseObj,
-        final String event
+        final String event,
+        final String expectedOrigin
     ) {
         if (webView == null || details == null || responseObj == null) return;
-        final String cbName = details.optString(event, "");
-        if (cbName.isEmpty()) return;
-
-        final boolean last = !"onloadstart".equals(event) && !"onreadystatechange".equals(event)
-            && !"onprogress".equals(event);
-
         mMainHandler.post(new Runnable() {
             @Override
             public void run() {
-                try {
-                    String name = JSONObject.quote(cbName);
-                    String js = "try{if(window.__acid_dispatch_http_cb){window.__acid_dispatch_http_cb("
-                        + name + "," + responseObj.toString() + "," + last + ");}else{var _f=window["
-                        + name + "];if(typeof _f==='function'){" + (last ? "delete window[" + name + "];" : "")
-                        + "_f(" + responseObj.toString() + ");}}}catch(e){console.error('[AcidUserscriptHttpCallbackError]',e);}";
-                    webView.evaluateJavascript(js, null);
-                } catch (Exception e) {
-                    Log.w(TAG, "Failed to dispatch userscript HTTP callback", e);
-                }
+                dispatchCallbackOnMain(webView, details, responseObj, event, expectedOrigin);
             }
         });
+    }
+
+    private void dispatchCallback(
+        final WebView webView,
+        final JSONObject details,
+        final JSONObject responseObj,
+        final String event,
+        final Inflight flight
+    ) {
+        if (webView == null || details == null || responseObj == null || flight == null) return;
+        mMainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                dispatchCallbackOnMain(webView, details, responseObj, event, flight.origin);
+            }
+        });
+    }
+
+    private void dispatchCallbackOnMain(
+        WebView webView,
+        JSONObject details,
+        JSONObject responseObj,
+        String event,
+        String expectedOrigin
+    ) {
+        if (webView == null || details == null || responseObj == null) return;
+        final boolean last = !"onloadstart".equals(event) && !"onreadystatechange".equals(event)
+            && !"onprogress".equals(event);
+        final String rawCbName = details.optString(event, "");
+        final String cbName;
+        final String payloadJson;
+        if (!rawCbName.isEmpty()) {
+            cbName = rawCbName;
+            payloadJson = responseObj.toString();
+        } else if (last) {
+            cbName = details.optString("oncleanup", "");
+            if (cbName.isEmpty()) return;
+            payloadJson = "{}";
+        } else {
+            return;
+        }
+
+        String currentUrl = safeGetUrl(webView);
+        if (!isOriginMatching(expectedOrigin, currentUrl)) {
+            Log.i(TAG, "Dropped GM_xmlhttpRequest callback '" + event
+                + "': page origin changed from " + expectedOrigin + " to " + extractOrigin(currentUrl));
+            return;
+        }
+
+        try {
+            String name = JSONObject.quote(cbName);
+            String js = "try{if(window.__acid_dispatch_http_cb){window.__acid_dispatch_http_cb("
+                + name + "," + payloadJson + "," + last + ");}else{var _f=window["
+                + name + "];if(typeof _f==='function'){" + (last ? "delete window[" + name + "];" : "")
+                + "_f(" + payloadJson + ");}}}catch(e){console.error('[AcidUserscriptHttpCallbackError]',e);}";
+            webView.evaluateJavascript(js, null);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to dispatch userscript HTTP callback", e);
+        }
+    }
+
+    private static String safeGetUrl(WebView webView) {
+        if (webView == null) return null;
+        try {
+            return webView.getUrl();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static String extractOrigin(String url) {
+        if (url == null || url.trim().isEmpty()) return null;
+        try {
+            URL u = new URL(url.trim());
+            String proto = u.getProtocol() != null ? u.getProtocol().toLowerCase(java.util.Locale.ROOT) : "";
+            if (!"http".equals(proto) && !"https".equals(proto)) {
+                return null;
+            }
+            String host = u.getHost() != null ? u.getHost().toLowerCase(java.util.Locale.ROOT).trim() : "";
+            while (host.endsWith(".")) {
+                host = host.substring(0, host.length() - 1);
+            }
+            if (host.isEmpty()) return null;
+            int port = u.getPort() != -1 ? u.getPort() : u.getDefaultPort();
+            return proto + "://" + host + ":" + port;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static boolean isOriginMatching(String expectedOrigin, String currentUrl) {
+        if (expectedOrigin == null || expectedOrigin.isEmpty()) return false;
+        String currentOrigin = extractOrigin(currentUrl);
+        return expectedOrigin.equals(currentOrigin);
     }
 
     /**
