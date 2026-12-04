@@ -298,7 +298,7 @@ public class AcidFileProvider extends ContentProvider {
 
     private static boolean isSafeExternalFilePath(String path, Context ctx) {
         if (path == null || path.isEmpty()) return false;
-        if (path.startsWith("/proc/self") || "/proc/self".equals(path)) return false;
+        if (path.startsWith("/proc/self")) return false;
         String pkg = (ctx != null && ctx.getPackageName() != null && !ctx.getPackageName().trim().isEmpty())
             ? ctx.getPackageName().trim() : "com.acid.browser";
         if (isPathUnderBase(path, "/data/data/" + pkg)) return false;

@@ -270,10 +270,6 @@ public final class WindowPixelCopyCapturer {
             }
         }
 
-        public boolean isMaskingOverlays() {
-            return mMaskOverlays;
-        }
-
         public boolean hasRecordedMaskedDraw() {
             return mRecordedMaskedDraw;
         }
@@ -675,7 +671,7 @@ public final class WindowPixelCopyCapturer {
 
     private boolean isActivityInvalid() {
         if (mActivity == null || mActivity.isFinishing()) return true;
-        return Build.VERSION.SDK_INT >= 17 && mActivity.isDestroyed();
+        return mActivity.isDestroyed();
     }
 
     private static void recycleQuietly(Bitmap bmp) {

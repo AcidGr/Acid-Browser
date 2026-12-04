@@ -63,7 +63,6 @@ public final class DesktopViewportManager {
         if (desktop) {
             return "(function(){try{" +
                 "if(window.__acidBridge&&window.__acidBridge.enforceDesktopViewport){window.__acidBridge.enforceDesktopViewport(true);return;}" +
-                "var tw=" + DESKTOP_WIDTH + ";" +
                 "var tc='" + TARGET_CONTENT + "';" +
                 "var h=document.head||document.getElementsByTagName('head')[0]||document.documentElement;" +
                 "if(!h)return;" +

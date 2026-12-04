@@ -345,10 +345,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         return createTabInternal(initialUrl, switchToIt, true, mIsDesktopMode);
     }
 
-    public TabSession createNewTabBlank(boolean switchToIt) {
-        return createTabInternal(null, switchToIt, false, mIsDesktopMode);
-    }
-
     private TabSession allocateTab(
         String initialUrl,
         String initialTitle,
@@ -396,7 +392,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             String targetUrl = (initialUrl != null && !initialUrl.isEmpty()) ? initialUrl : getHomeUrl();
             tab.url = targetUrl;
             if (initialUrl != null && !initialUrl.isEmpty()) {
-                loadUrlWithTab(tab, targetUrl, true);
+                loadUrlWithTab(tab, targetUrl);
             } else {
                 wv.loadUrl(targetUrl);
             }
@@ -1049,10 +1045,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(!mIncognitoMode);
-        if (Build.VERSION.SDK_INT >= 21) {
-            s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-            cm.setAcceptThirdPartyCookies(wv, !mIncognitoMode);
-        }
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        cm.setAcceptThirdPartyCookies(wv, !mIncognitoMode);
 
         applyIdentityToSettings(wv, tab.isDesktopMode);
         applyDarkModeToSettings(wv, mDarkMode);
@@ -1134,21 +1128,19 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     Uri u = request.getUrl();
                     if ("acid-favicon.local".equalsIgnoreCase(u.getHost())) {
                         boolean refererTrusted = false;
-                        if (Build.VERSION.SDK_INT >= 21) {
-                            if (request.isForMainFrame()) {
-                                return FaviconManager.buildEmpty404Response();
-                            }
-                            Map<String, String> reqHeaders = request.getRequestHeaders();
-                            if (!isAllowedLocalHomeRequestHeaders(reqHeaders)) {
-                                return FaviconManager.buildEmpty404Response();
-                            }
-                            if (reqHeaders != null) {
-                                for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
-                                    if ("referer".equalsIgnoreCase(e.getKey())
-                                            && isTrustedLocalHomepageFileUrl(e.getValue(), getWorkspaceDir())) {
-                                        refererTrusted = true;
-                                        break;
-                                    }
+                        if (request.isForMainFrame()) {
+                            return FaviconManager.buildEmpty404Response();
+                        }
+                        Map<String, String> reqHeaders = request.getRequestHeaders();
+                        if (!isAllowedLocalHomeRequestHeaders(reqHeaders)) {
+                            return FaviconManager.buildEmpty404Response();
+                        }
+                        if (reqHeaders != null) {
+                            for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+                                if ("referer".equalsIgnoreCase(e.getKey())
+                                        && isTrustedLocalHomepageFileUrl(e.getValue(), getWorkspaceDir())) {
+                                    refererTrusted = true;
+                                    break;
                                 }
                             }
                         }
@@ -1186,7 +1178,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                             @Override
                             public void run() {
                                 if (tab != null && getTabById(tab.id) == tab && tab.webView != null) {
-                                    loadUrlWithTab(tab, targetUrl, true);
+                                    loadUrlWithTab(tab, targetUrl);
                                 }
                             }
                         });
@@ -1349,7 +1341,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
                 if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) return false;
-                // Checked before allocating anything: refusing after createNewTabBlank() would
+                // Checked before allocating anything: refusing after createTabInternal() would
                 // already have built the WebView we are trying to avoid.
                 if (!canOpenScriptedTab(mTabs.size())) {
                     Log.w(TAG, "Refused window.open(): tab limit " + MAX_TABS + " reached");
@@ -1483,7 +1475,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         return mLastTriggeredDownloadInfo;
     }
 
-    public static int resolveEffectiveAppLaunchPolicy(int configuredPolicy, int controlMode, int agentBoundTabId) {
+    public static int resolveEffectiveAppLaunchPolicy(int configuredPolicy, int controlMode) {
         if (controlMode == AgentOverlayView.MODE_AGENT) {
             return AcidSettings.APP_LAUNCH_BLOCK;
         }
@@ -1513,7 +1505,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     public int getEffectiveAppLaunchPolicy() {
         int configured = mDataStore != null ? mDataStore.getAppLaunchPolicy() : AcidSettings.APP_LAUNCH_BLOCK;
         int controlMode = mOverlayView != null ? mOverlayView.getControlMode() : AgentOverlayView.MODE_HUMAN;
-        return resolveEffectiveAppLaunchPolicy(configured, controlMode, mAgentBoundTabId);
+        return resolveEffectiveAppLaunchPolicy(configured, controlMode);
     }
 
     public void recordBlockedDeepLink(String url) {
@@ -1553,7 +1545,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 public void run() {
                     TabSession target = tab != null ? tab : mActiveTab;
                     if (target != null && getTabById(target.id) == target && target.webView != null) {
-                        loadUrlWithTab(target, normalized, true);
+                        loadUrlWithTab(target, normalized);
                     }
                 }
             });
@@ -1596,9 +1588,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             if (intent != null) {
                 intent.addCategory(Intent.CATEGORY_BROWSABLE);
                 intent.setComponent(null);
-                if (Build.VERSION.SDK_INT >= 15) {
-                    intent.setSelector(null);
-                }
+                intent.setSelector(null);
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             }
         } catch (Exception e) {
@@ -1624,7 +1614,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     public void run() {
                         TabSession target = tab != null ? tab : mActiveTab;
                         if (target != null && getTabById(target.id) == target && target.webView != null) {
-                            loadUrlWithTab(target, fb, false);
+                            loadUrlWithTab(target, fb);
                         }
                     }
                 });
@@ -1707,11 +1697,9 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         WebSettings s = wv.getSettings();
         s.setCacheMode(incognito ? WebSettings.LOAD_NO_CACHE : WebSettings.LOAD_DEFAULT);
         s.setSaveFormData(!incognito);
-        if (Build.VERSION.SDK_INT >= 21) {
-            try {
-                CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !incognito);
-            } catch (Throwable ignored) {}
-        }
+        try {
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !incognito);
+        } catch (Throwable ignored) {}
     }
 
     public boolean isIncognitoMode() {
@@ -1726,7 +1714,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
      * {@link #flushCookiesNow()} when the write must happen immediately.
      */
     public void flushCookies() {
-        if (mIncognitoMode || Build.VERSION.SDK_INT < 21) return;
+        if (mIncognitoMode) return;
         long now = System.currentTimeMillis();
         if (!shouldFlushCookies(mLastCookieFlushMs, now, COOKIE_FLUSH_THROTTLE_MS)) {
             return;
@@ -1756,7 +1744,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
     /** Flushes cookies unconditionally; use when the write must not be skipped. */
     public void flushCookiesNow() {
-        if (mIncognitoMode || Build.VERSION.SDK_INT < 21) return;
+        if (mIncognitoMode) return;
         mLastCookieFlushMs = System.currentTimeMillis();
         try {
             CookieManager.getInstance().flush();
@@ -1832,7 +1820,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     private void injectDarkModeCss(WebView wv) {
         if (wv == null) return;
         boolean dark = mDarkMode;
-        String js = "javascript:(function(){" +
+        String js = "(function(){" +
             "var dark=" + (dark ? "true" : "false") + ";" +
             "if(document.documentElement){" +
             "  document.documentElement.style.colorScheme=dark?'dark':'';" +
@@ -2183,12 +2171,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             WebResourceResponse resp = new WebResourceResponse(
                 "application/javascript", "UTF-8", new java.io.ByteArrayInputStream(jsBytes)
             );
-            if (Build.VERSION.SDK_INT >= 21) {
-                java.util.Map<String, String> headers = new java.util.HashMap<String, String>();
-                headers.put("Cache-Control", "no-store");
-                headers.put("X-Content-Type-Options", "nosniff");
-                resp.setResponseHeaders(headers);
-            }
+            java.util.Map<String, String> headers = new java.util.HashMap<String, String>();
+            headers.put("Cache-Control", "no-store");
+            headers.put("X-Content-Type-Options", "nosniff");
+            resp.setResponseHeaders(headers);
             return resp;
         }
         return FaviconManager.getInstance(mContext).interceptFaviconWebRequest(reqUri);
@@ -2239,11 +2225,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                         for (TabSession t : mTabs) {
                             if (t != null && t.webView != null && !t.pendingLazyLoad
                                     && isTrustedLocalHomepageFileUrl(t.url, getWorkspaceDir())) {
-                                if (Build.VERSION.SDK_INT >= 19) {
-                                    t.webView.evaluateJavascript(js, null);
-                                } else {
-                                    t.webView.loadUrl("javascript:" + js);
-                                }
+                                t.webView.evaluateJavascript(js, null);
                             }
                         }
                     }
@@ -2271,11 +2253,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 for (TabSession t : mTabs) {
                     if (t != null && t.webView != null && !t.pendingLazyLoad
                             && isTrustedLocalHomepageFileUrl(t.url, getWorkspaceDir())) {
-                        if (Build.VERSION.SDK_INT >= 19) {
-                            t.webView.evaluateJavascript(js, null);
-                        } else {
-                            t.webView.loadUrl("javascript:" + js);
-                        }
+                        t.webView.evaluateJavascript(js, null);
                     }
                 }
             }
@@ -2330,12 +2308,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     }
 
     public void setWebDebuggingEnabled(boolean enabled) {
-        if (Build.VERSION.SDK_INT >= 19) {
-            try {
-                WebView.setWebContentsDebuggingEnabled(enabled);
-            } catch (Exception e) {
-                Log.w(TAG, "Failed to toggle web contents debugging", e);
-            }
+        try {
+            WebView.setWebContentsDebuggingEnabled(enabled);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to toggle web contents debugging", e);
         }
     }
 
@@ -2374,17 +2350,13 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
     @Override
     public void loadUrl(String url) {
-        loadUrl(url, true);
-    }
-
-    public void loadUrl(String url, boolean userInitiated) {
         final String finalUrl = normalizeUrl(url);
         if (mActiveTab != null && mActiveTab.webView != null) {
-            loadUrlWithTab(mActiveTab, finalUrl, userInitiated);
+            loadUrlWithTab(mActiveTab, finalUrl);
         }
     }
 
-    public void loadUrlWithTab(TabSession tab, String url, boolean userInitiated) {
+    public void loadUrlWithTab(TabSession tab, String url) {
         if (tab == null || tab.webView == null || url == null) return;
         tab.pendingLazyLoad = false;
         if (!url.equals(tab.url)) {
@@ -2511,10 +2483,6 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     @Override
     public boolean isSomEnabled() {
         return mSomEnabled;
-    }
-
-    public boolean isDarkMode() {
-        return mDarkMode;
     }
 
     public void setDarkMode(boolean dark) {

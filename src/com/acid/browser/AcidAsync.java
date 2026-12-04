@@ -54,12 +54,14 @@ public final class AcidAsync {
 
     private static final String TAG = "AcidAsync";
 
+    private static final int POOL_THREADS = 8;
+
     private static final ExecutorService POOL = createBoundedPool();
 
     private static ExecutorService createBoundedPool() {
         java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
-            8,
-            16,
+            POOL_THREADS,
+            POOL_THREADS,
             60L,
             java.util.concurrent.TimeUnit.SECONDS,
             new java.util.concurrent.LinkedBlockingQueue<Runnable>(),

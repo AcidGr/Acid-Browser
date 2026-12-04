@@ -263,14 +263,12 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             }
         });
 
-        if (Build.VERSION.SDK_INT >= 23) {
-            if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{
-                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                    android.Manifest.permission.READ_EXTERNAL_STORAGE
-                }, 101);
-            }
+        if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{
+                android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                android.Manifest.permission.READ_EXTERNAL_STORAGE
+            }, 101);
         }
 
         initViewportOverlays();
@@ -1409,9 +1407,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         tv.setMaxLines(4);
         tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setPadding(dp(14), dp(9), dp(14), dp(9));
-        if (Build.VERSION.SDK_INT >= 21) {
-            tv.setElevation(dp(8));
-        }
+        tv.setElevation(dp(8));
         styleInAppToastView(tv, AcidFeedback.LEVEL_INFO);
         return tv;
     }
@@ -1435,7 +1431,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
     private boolean renderInAppToast(String translatedMessage, int level, long durationMs) {
         if (mInAppToastView == null || mRootContainer == null) return false;
-        boolean destroyed = Build.VERSION.SDK_INT >= 17 && isDestroyed();
+        boolean destroyed = isDestroyed();
         if (!AcidFeedback.isInAppHostEligible(isFinishing(), destroyed, hasWindowFocus())) {
             return false;
         }
@@ -2021,28 +2017,24 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         int accent = AcidTheme.accent(dark);
         int pressed = AcidTheme.rowPressed(dark);
 
-        if (Build.VERSION.SDK_INT >= 21) {
-            Window window = getWindow();
-            window.setStatusBarColor(bar);
-            window.setNavigationBarColor(bar);
-            if (Build.VERSION.SDK_INT >= 23) {
-                int flags = window.getDecorView().getSystemUiVisibility();
-                if (!dark) {
-                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                } else {
-                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                }
-                if (Build.VERSION.SDK_INT >= 26) {
-                    final int FLAG_LIGHT_NAV = 0x00000010;
-                    if (!dark) {
-                        flags |= FLAG_LIGHT_NAV;
-                    } else {
-                        flags &= ~FLAG_LIGHT_NAV;
-                    }
-                }
-                window.getDecorView().setSystemUiVisibility(flags);
+        Window window = getWindow();
+        window.setStatusBarColor(bar);
+        window.setNavigationBarColor(bar);
+        int flags = window.getDecorView().getSystemUiVisibility();
+        if (!dark) {
+            flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        } else {
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        }
+        if (Build.VERSION.SDK_INT >= 26) {
+            final int FLAG_LIGHT_NAV = 0x00000010;
+            if (!dark) {
+                flags |= FLAG_LIGHT_NAV;
+            } else {
+                flags &= ~FLAG_LIGHT_NAV;
             }
         }
+        window.getDecorView().setSystemUiVisibility(flags);
 
         getWindow().setBackgroundDrawable(new ColorDrawable(bg));
         mMainContentLayout.setBackgroundColor(bg);
