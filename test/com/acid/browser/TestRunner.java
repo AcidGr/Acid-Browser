@@ -2464,7 +2464,12 @@ public final class TestRunner {
         assertTrue(browserProps != null, "browser schema found");
         assertTrue(browserProps.has("text_limit"), "browser schema exposes text_limit");
         assertTrue(browserProps.has("viewport_only"), "browser schema exposes viewport_only");
-        assertTrue(browserProps.has("scope"), "browser schema exposes scope");
+        assertTrue(!browserProps.has("scope"), "browser schema omits redundant scope alias");
+        assertTrue(browserProps.has("selector"), "browser schema exposes selector");
+        assertTrue(!browserProps.optJSONObject("som").optString("description", "").contains("set_mode"),
+            "som parameter applies only to screenshot");
+        assertTrue(!browserProps.optJSONObject("action").optString("description", "").contains("toggle 'som'"),
+            "set_mode description omits som toggle");
 
         File sbx2Dir = File.createTempFile("acid_r2_sbx_", "_dir");
         sbx2Dir.delete();

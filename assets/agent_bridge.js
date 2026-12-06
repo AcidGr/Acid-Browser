@@ -941,9 +941,9 @@
 
         let rootNode = document.body;
         let scopedSelector = null;
-        if (options.selector || options.scope) {
+        if (options.selector) {
             try {
-                const sel = (options.selector || options.scope).trim();
+                const sel = options.selector.trim();
                 const matches = typeof document.querySelectorAll === 'function'
                     ? document.querySelectorAll(sel)
                     : (document.querySelector(sel) ? [document.querySelector(sel)] : []);

@@ -121,7 +121,7 @@ public class AcidSandboxTools {
                     "- 'eval': Evaluate JavaScript ('code') on current page and return {ok, result, result_type}. Accepts an expression, multiple statements (value of the last statement is returned automatically), or a function body with explicit 'return'. Supports async/await; Promises are awaited. Syntax errors return SYNTAX_ERROR without executing.\n" +
                     "- 'upload': Upload one or more files from acid_workspace/ to a webpage file input/upload button by clicking the trigger ('ref', 'text', 'selector', or 'x'/'y') and providing 'file_path' or 'file_paths' (supports multiple when webpage allows; protected workspace config/state files are blocked).\n" +
                     "- 'download': Open the browser's built-in multi-threaded download confirmation sheet for a direct file URL ('url', optional 'file_name', 'user_agent'). Automatically injects cloud-drive client User-Agent & Cookies (Baidu PCS, Quark, UC, 115) so WebView never hits HTTP 403.\n" +
-                    "- 'set_mode': Switch browser identity ('mode': 'desktop' for 1280px PC view or 'mobile'), or toggle 'som' (true/false).\n" +
+                    "- 'set_mode': Switch browser identity ('mode': 'desktop' for 1280px PC view or 'mobile').\n" +
                     "- 'tabs': Manage tabs ('tab_action': 'list'|'new'|'switch'|'close', optional 'tab_id', 'url').\n" +
                     "- 'back': Navigate back in current tab history.\n" +
                     "- 'reload': Reload current webpage.\n" +
@@ -151,7 +151,7 @@ public class AcidSandboxTools {
                 browserProps.put("amount", prop("number", "Scroll viewport multiplier for 'scroll' (default 0.75)."));
                 browserProps.put("code", prop("string", "JavaScript code expression to evaluate for 'eval'. Async functions and Promises are automatically awaited and resolved."));
                 browserProps.put("mode", prop("string", "Browser identity mode for 'set_mode': 'desktop' (1280px PC) or 'mobile'."));
-                browserProps.put("som", prop("boolean", "Optional for 'screenshot' (draw [e1..eN] element boxes strictly onto the screenshot image without altering the webpage DOM) or 'set_mode'."));
+                browserProps.put("som", prop("boolean", "Optional for 'screenshot' (draw [e1..eN] element boxes strictly onto the screenshot image without altering the webpage DOM)."));
                 browserProps.put("tab_action", prop("string", "Sub-action for 'tabs': 'list', 'new', 'switch', 'close'."));
                 browserProps.put("tab_id", prop("integer", "Target tab ID for 'tabs' switch/close."));
                 browserProps.put("x", prop("number", "X coordinate for 'click'/'upload' in the selected 'coord_space' (default: screenshot pixel coordinate after screenshot, else WebView pixel coordinate)."));
@@ -167,7 +167,6 @@ public class AcidSandboxTools {
                 browserProps.put("text_offset", prop("integer", "0-based character offset for reading page body text excerpt in 'observe' (default 0)."));
                 browserProps.put("text_limit", prop("integer", "Maximum character count for body text excerpt in 'observe' (default 1200)."));
                 browserProps.put("viewport_only", prop("boolean", "When true in 'observe', return only interactive elements currently inside the viewport (default false)."));
-                browserProps.put("scope", prop("string", "Optional semantic scope hint for 'observe'."));
 
                 return makeTool(
                     "browser",
@@ -576,10 +575,9 @@ public class AcidSandboxTools {
             if (driver == null) {
                 return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
-            boolean som = args.has("som") ? args.optBoolean("som", mController.isSomEnabled()) : mController.isSomEnabled();
+            boolean som = mController.isSomEnabled();
             JSONObject extraOpts = new JSONObject();
             if (args.has("selector")) extraOpts.put("selector", args.optString("selector").trim());
-            if (args.has("scope")) extraOpts.put("scope", args.optString("scope").trim());
             int offsetVal = args.optInt("offset", 0);
             if (args.has("offset")) extraOpts.put("offset", offsetVal);
             if (args.has("limit")) extraOpts.put("limit", args.optInt("limit", 180));
@@ -852,9 +850,6 @@ public class AcidSandboxTools {
                             String m = args.optString("mode", "mobile").toLowerCase();
                             boolean desktop = "desktop".equals(m) || "pc".equals(m);
                             mController.setDesktopMode(desktop, true, true);
-                        }
-                        if (args.has("som")) {
-                            mController.setSomEnabled(args.optBoolean("som", false));
                         }
                     } finally {
                         latch.countDown();
