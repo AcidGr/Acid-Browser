@@ -1031,4 +1031,309 @@ console.log('✓ Case 24: checkCondition(networkidle) unblocks on interactive af
 }
 console.log('✓ Case 25: scroll(down) without targetRef falls back to largest visible scrollable container');
 
-console.log('\n[TestBridgeBatch1] All 25 Batch-1/Batch-2/Session-Optimization JS regression checks PASSED!\n');
+// Case 26: Order-independent bidirectional geometric dedupe (span before a at same rect keeps a, drops span)
+{
+    const prevSpan = makeEl('span', {
+        id: 'dup_span',
+        text: '收件箱',
+        style: { cursor: 'pointer' },
+        rect: { left: 20, top: 80, width: 140, height: 32, right: 160, bottom: 112 }
+    });
+    const realLink = makeEl('a', {
+        id: 'dup_link',
+        text: '收件箱',
+        attrs: { href: '#inbox', 'aria-label': '收件箱有 1 封未读邮件' },
+        rect: { left: 20, top: 80, width: 140, height: 32, right: 160, bottom: 112 }
+    });
+    bodyEl.children = [prevSpan, realLink];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        assert.strictEqual(obs.elements.length, 1, 'Higher-priority <a> must win over earlier <span> at matching geometry');
+        assert.strictEqual(obs.elements[0].tag, 'a');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 26: Bidirectional geometric dedupe drops lower-priority overlapping span regardless of order');
+
+// Case 27: 3-point exposure check spares element whose center is occluded when corners remain exposed
+{
+    const prevEfp = global.document.elementFromPoint;
+    const cornerExposedInput = makeEl('input', {
+        id: 'subject_input',
+        type: 'text',
+        attrs: { placeholder: '主题' },
+        rect: { left: 20, top: 100, width: 200, height: 40, right: 220, bottom: 140 }
+    });
+    const fullyOccludedBtn = makeEl('button', {
+        id: 'behind_modal_btn',
+        text: 'Hidden Behind',
+        rect: { left: 20, top: 160, width: 160, height: 40, right: 180, bottom: 200 }
+    });
+    const dropdownOverlay = makeEl('div', { id: 'dropdown_tip' });
+    bodyEl.children = [cornerExposedInput, fullyOccludedBtn];
+    // Center of cornerExposedInput is (120, 120) -> occluded; top-left inset (26, 106) -> exposed!
+    global.document.elementFromPoint = (x, y) => {
+        if (y >= 160) return dropdownOverlay; // fullyOccludedBtn completely covered
+        if (Math.abs(x - 120) < 2 && Math.abs(y - 120) < 2) return dropdownOverlay; // center occluded
+        return cornerExposedInput;
+    };
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        assert.ok(obs.elements.some(e => e.label === '主题'),
+            '3-point exposure check preserves input when only center is covered');
+        assert.strictEqual(obs.elements.some(e => e.label === 'Hidden Behind'), false,
+            '3-point exposure check still prunes completely occluded button');
+    } finally {
+        bodyEl.children = [];
+        global.document.elementFromPoint = prevEfp;
+    }
+}
+console.log('✓ Case 27: 3-point occlusion sampling spares partially overlapped controls and prunes fully occluded ones');
+
+// Case 28: Duplicate-label row context disambiguation adds (in: "...") only for duplicate controls
+{
+    const row1Name = makeEl('td', {
+        text: '/GoogleDrive 谷歌云盘',
+        rect: { left: 10, top: 40, width: 140, height: 32, right: 150, bottom: 72 }
+    });
+    const row1Edit = makeEl('button', {
+        id: 'edit_1',
+        text: '编辑',
+        rect: { left: 160, top: 40, width: 60, height: 32, right: 220, bottom: 72 }
+    });
+    const row1 = makeEl('tr', {
+        rect: { left: 10, top: 40, width: 250, height: 32, right: 260, bottom: 72 },
+        children: [row1Name, makeEl('td', {
+            rect: { left: 160, top: 40, width: 60, height: 32, right: 220, bottom: 72 },
+            children: [row1Edit]
+        })]
+    });
+    const row2Name = makeEl('td', {
+        text: '/123云盘 开放平台',
+        rect: { left: 10, top: 90, width: 140, height: 32, right: 150, bottom: 122 }
+    });
+    const row2Edit = makeEl('button', {
+        id: 'edit_2',
+        text: '编辑',
+        rect: { left: 160, top: 90, width: 60, height: 32, right: 220, bottom: 122 }
+    });
+    const row2 = makeEl('tr', {
+        rect: { left: 10, top: 90, width: 250, height: 32, right: 260, bottom: 122 },
+        children: [row2Name, makeEl('td', {
+            rect: { left: 160, top: 90, width: 60, height: 32, right: 220, bottom: 122 },
+            children: [row2Edit]
+        })]
+    });
+    const uniqueSave = makeEl('button', {
+        id: 'unique_save',
+        text: '保存',
+        rect: { left: 10, top: 150, width: 80, height: 32, right: 90, bottom: 182 }
+    });
+    bodyEl.children = [row1, row2, uniqueSave];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        const edits = obs.elements.filter(e => e.label === '编辑');
+        assert.strictEqual(edits.length, 2);
+        assert.ok(edits[0].context && edits[0].context.includes('GoogleDrive'),
+            'First duplicate button receives row context: ' + edits[0].context);
+        assert.ok(edits[1].context && edits[1].context.includes('123云盘'),
+            'Second duplicate button receives row context: ' + edits[1].context);
+        assert.ok(obs.compactText.includes('(in: "/GoogleDrive'), 'compactText prints row context for duplicate buttons');
+        const saveEl = obs.elements.find(e => e.label === '保存');
+        assert.strictEqual(saveEl.context, undefined, 'Unique button receives no context bloat');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 28: Duplicate-label controls automatically receive concise row context');
+
+// Case 29: Newly appearing DOM elements are marked with *[eN]
+{
+    const baseBtn = makeEl('button', {
+        id: 'base_btn_1',
+        text: 'Existing Item',
+        rect: { left: 10, top: 20, width: 120, height: 32, right: 130, bottom: 52 }
+    });
+    const dynamicMenuItem = makeEl('button', {
+        id: 'new_btn_2',
+        text: 'New Popup Item',
+        rect: { left: 10, top: 70, width: 120, height: 32, right: 130, bottom: 102 }
+    });
+    bodyEl.children = [baseBtn];
+    try {
+        bridge.observe({ includeSom: false });
+        bodyEl.children = [baseBtn, dynamicMenuItem];
+        const obs2 = bridge.observe({ includeSom: false });
+        const existingMeta = obs2.elements.find(e => e.label === 'Existing Item');
+        const newMeta = obs2.elements.find(e => e.label === 'New Popup Item');
+        assert.strictEqual(existingMeta.isNew, undefined, 'Previously seen element has no isNew flag');
+        assert.strictEqual(newMeta.isNew, true, 'Newly appeared element is flagged isNew: true');
+        assert.ok(obs2.compactText.includes('  *[e2] button "New Popup Item"'),
+            'compactText prefixes newly appeared element with *');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 29: WeakSet marks newly appeared DOM controls with *[eN]');
+
+// Case 30: Zero-width cleaning, aria/text dedupe, and row-preserving table excerpt newlines
+{
+    const zwBtn = makeEl('button', {
+        id: 'zw_search_btn',
+        text: '\u200B  搜索',
+        attrs: { 'aria-label': '搜索' },
+        rect: { left: 10, top: 20, width: 80, height: 32, right: 90, bottom: 52 }
+    });
+    const trA = makeEl('tr', {
+        rect: { left: 10, top: 70, width: 200, height: 24, right: 210, bottom: 94 },
+        children: [
+            makeEl('td', { text: '12-06', rect: { left: 10, top: 70, width: 80, height: 24, right: 90, bottom: 94 } }),
+            makeEl('td', { text: '多云 29℃', rect: { left: 95, top: 70, width: 100, height: 24, right: 195, bottom: 94 } })
+        ]
+    });
+    const trB = makeEl('tr', {
+        rect: { left: 10, top: 100, width: 200, height: 24, right: 210, bottom: 124 },
+        children: [
+            makeEl('td', { text: '12-07', rect: { left: 10, top: 100, width: 80, height: 24, right: 90, bottom: 124 } }),
+            makeEl('td', { text: '小雨 25℃', rect: { left: 95, top: 100, width: 100, height: 24, right: 195, bottom: 124 } })
+        ]
+    });
+    bodyEl.children = [zwBtn, trA, trB];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        assert.strictEqual(obs.elements[0].label, '搜索',
+            'Zero-width prefix stripped and identical aria-label deduplicated cleanly');
+        assert.ok(obs.compactText.includes('  12-06 多云 29℃\n  12-07 小雨 25℃'),
+            'Page Text Excerpt preserves row line breaks across <tr> while keeping <td> cells together');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 30: Zero-width cleaning, aria dedupe, and row-preserving Page Text Excerpt');
+
+// Case 31: Passive td(gridcell) with tabindex=0 or wrapping interactive children is pruned
+{
+    const passiveGridCell = makeEl('td', {
+        id: 'passive_td',
+        text: '2026-12-06',
+        attrs: { role: 'gridcell', tabindex: '0' },
+        rect: { left: 10, top: 20, width: 100, height: 28, right: 110, bottom: 48 }
+    });
+    const innerAction = makeEl('button', {
+        id: 'cell_inner_btn',
+        text: 'Open Mail',
+        rect: { left: 130, top: 22, width: 90, height: 24, right: 220, bottom: 46 }
+    });
+    const wrapperTd = makeEl('td', {
+        id: 'wrapper_td',
+        attrs: { onclick: 'openRow()' },
+        rect: { left: 120, top: 20, width: 110, height: 28, right: 230, bottom: 48 },
+        children: [innerAction]
+    });
+    bodyEl.children = [passiveGridCell, wrapperTd];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        assert.strictEqual(obs.elements.length, 1, 'Passive gridcell and td wrapper dropped, leaving inner button');
+        assert.strictEqual(obs.elements[0].tag, 'button');
+        assert.strictEqual(obs.elements[0].label, 'Open Mail');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 31: Passive td(gridcell) and interactive td wrappers pruned cleanly');
+
+// Case 32: Duplicate-context self-overlap suppression & middle-label stripping
+{
+    const longSubj = '[Org] A personal access token (classic) has been added to your account - details';
+    const makeSameSubjRow = (idPrefix, topY) => makeEl('tr', {
+        rect: { left: 10, top: topY, width: 320, height: 32, right: 330, bottom: topY + 32 },
+        children: [
+            makeEl('td', {
+                text: 'Org',
+                rect: { left: 10, top: topY, width: 50, height: 32, right: 60, bottom: topY + 32 }
+            }),
+            makeEl('td', {
+                rect: { left: 65, top: topY, width: 260, height: 32, right: 325, bottom: topY + 32 },
+                children: [makeEl('a', {
+                    id: idPrefix + '_link',
+                    text: longSubj,
+                    attrs: { href: '#' + idPrefix },
+                    rect: { left: 65, top: topY, width: 260, height: 32, right: 325, bottom: topY + 32 }
+                })]
+            })
+        ]
+    });
+    const makeMidLinkRow = (idPrefix, sender, timeStr, topY) => makeEl('tr', {
+        rect: { left: 10, top: topY, width: 320, height: 32, right: 330, bottom: topY + 32 },
+        children: [
+            makeEl('td', {
+                text: sender,
+                rect: { left: 10, top: topY, width: 70, height: 32, right: 80, bottom: topY + 32 }
+            }),
+            makeEl('td', {
+                rect: { left: 85, top: topY, width: 150, height: 32, right: 235, bottom: topY + 32 },
+                children: [makeEl('a', {
+                    id: idPrefix + '_mid',
+                    text: 'Weekly Sync',
+                    attrs: { href: '#' + idPrefix },
+                    rect: { left: 85, top: topY, width: 150, height: 32, right: 235, bottom: topY + 32 }
+                })]
+            }),
+            makeEl('td', {
+                text: timeStr,
+                rect: { left: 240, top: topY, width: 80, height: 32, right: 320, bottom: topY + 32 }
+            })
+        ]
+    });
+    bodyEl.children = [
+        makeSameSubjRow('org1', 20),
+        makeSameSubjRow('org2', 60),
+        makeMidLinkRow('mid1', 'Alice', '10:00', 110),
+        makeMidLinkRow('mid2', 'Bob', '11:00', 150)
+    ];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        const longLinks = obs.elements.filter(e => e.label && e.label.startsWith('[Org] A personal access token'));
+        assert.strictEqual(longLinks.length, 2);
+        assert.strictEqual(longLinks[0].context, undefined, 'Self-overlapping duplicate context must be omitted');
+        assert.strictEqual(longLinks[1].context, undefined, 'Second self-overlapping duplicate context must be omitted');
+
+        const midLinks = obs.elements.filter(e => e.label === 'Weekly Sync');
+        assert.strictEqual(midLinks.length, 2);
+        assert.ok(midLinks[0].context && midLinks[0].context.includes('Alice') && midLinks[0].context.includes('10:00'),
+            'First mid-row link keeps prefix/suffix context: ' + midLinks[0].context);
+        assert.strictEqual(midLinks[0].context.includes('Weekly Sync'), false,
+            'First mid-row context must not repeat the label');
+        assert.ok(midLinks[1].context && midLinks[1].context.includes('Bob') && midLinks[1].context.includes('11:00'),
+            'Second mid-row link keeps prefix/suffix context: ' + midLinks[1].context);
+        assert.strictEqual(midLinks[1].context.includes('Weekly Sync'), false,
+            'Second mid-row context must not repeat the label');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 32: Self-repeating duplicate context suppressed and mid-row label stripped cleanly');
+
+// Case 33: Unicode bidi control character stripping (\u202A, \u202C, \u2066, \u2069, \u200E)
+{
+    const bidiBtn = makeEl('button', {
+        id: 'bidi_send_btn',
+        text: '发送 \u202A(Ctrl-Enter)\u202C\u2066\u2069\u200E',
+        rect: { left: 10, top: 20, width: 140, height: 32, right: 150, bottom: 52 }
+    });
+    bodyEl.children = [bidiBtn];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        assert.strictEqual(obs.elements.length, 1);
+        assert.strictEqual(obs.elements[0].label, '发送 (Ctrl-Enter)',
+            'Unicode bidi control chars stripped from element label');
+        assert.strictEqual(/[\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069]/.test(obs.compactText), false,
+            'compactText must not contain invisible bidi control characters');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 33: Unicode bidi control characters stripped from labels and snapshots');
+
+console.log('\n[TestBridgeBatch1] All 33 Batch-1/Batch-2/Bridge-V2 JS regression checks PASSED!\n');

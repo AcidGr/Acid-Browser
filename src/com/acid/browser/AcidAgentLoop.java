@@ -1773,7 +1773,7 @@ public class AcidAgentLoop {
                 continue;
             }
             if (insideElements) {
-                if (line.startsWith("  [e") || line.startsWith("  [#")) {
+                if (line.startsWith("  [e") || line.startsWith("  *[e") || line.startsWith("  [#")) {
                     continue; // Skip individual stale element lines
                 } else {
                     insideElements = false;

@@ -10,6 +10,8 @@
     }
 
     const SOM_OVERLAY_ID = '__acid_som_overlay__';
+    const seenElements = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+    let hasCompletedInitialObserve = false;
     let refMap = {};
     let refMetaMap = {};
     let lastObserveSignature = '';
@@ -151,7 +153,7 @@
         return { ok: true, mode: 'desktop' };
     }
 
-    // 5. Element Visibility & Top-Layer Anti-Occlusion Filter
+    // 5. Element Visibility, 3-Point Exposure & Priority Classification
     const INTERACTIVE_TAGS = new Set([
         'a', 'button', 'input', 'select', 'textarea', 'summary', 'details'
     ]);
@@ -167,11 +169,16 @@
     const LABELABLE_TAGS = new Set([
         'input', 'select', 'textarea', 'button', 'meter', 'output', 'progress'
     ]);
-    const BLOCK_TEXT_TAGS = new Set([
-        'div', 'p', 'li', 'tr', 'td', 'th', 'dt', 'dd', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-        'section', 'article', 'header', 'footer', 'nav', 'aside', 'main', 'br', 'hr', 'option',
-        'button', 'label'
+    const LINE_BREAK_TAGS = new Set([
+        'div', 'p', 'li', 'tr', 'dt', 'dd', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+        'section', 'article', 'header', 'footer', 'nav', 'aside', 'main', 'br', 'hr', 'option'
     ]);
+    const INLINE_SEP_TAGS = new Set([
+        'td', 'th', 'button', 'label'
+    ]);
+    const CONTEXT_CONTAINER_TAGS = new Set(['tr', 'li', 'article', 'form']);
+    const CONTEXT_CONTAINER_ROLES = new Set(['row', 'listitem', 'article', 'region', 'group']);
+    const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u00AD]/g;
 
     function isElementVisible(el, rect, style) {
         if (!style) return false;
@@ -201,92 +208,93 @@
         );
     }
 
-    function isTopMostAtCenter(el, rect) {
+    function isPointHittingElement(root, el, x, y) {
+        const hit = root.elementFromPoint(x, y);
+        if (!hit) return true;
+        if (hit === el || (el.contains && el.contains(hit)) || (hit.contains && hit.contains(el))) {
+            return true;
+        }
+        return !!(hit.tagName && hit.tagName.toLowerCase() === 'label' && hit.control === el);
+    }
+
+    /**
+     * Checks center first; only if occluded by a partial overlap (e.g. autocomplete dropdown edge),
+     * samples top-left and bottom-right inset corners so exposed targets are not falsely dropped.
+     */
+    function isElementExposed(el, rect) {
         const doc = el.ownerDocument || document;
         const win = doc.defaultView || window;
         const vw = win.innerWidth || (doc.documentElement ? doc.documentElement.clientWidth : 0) || 360;
         const vh = win.innerHeight || (doc.documentElement ? doc.documentElement.clientHeight : 0) || 640;
-        const cx = Math.min(Math.max(rect.left + rect.width / 2, 1), vw - 1);
-        const cy = Math.min(Math.max(rect.top + rect.height / 2, 1), vh - 1);
 
-        if (cx < 0 || cy < 0 || cx > vw || cy > vh) {
-            return true; // Off-screen elements skip occlusion point check
+        if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) {
+            return true;
         }
 
         let root = el.getRootNode ? el.getRootNode() : doc;
         if (!root || typeof root.elementFromPoint !== 'function') {
             root = doc;
         }
-        const hit = root.elementFromPoint(cx, cy);
-        if (!hit) return true;
-        if (hit === el || el.contains(hit) || hit.contains(el)) {
+        const clampX = (x) => Math.min(Math.max(x, 1), vw - 1);
+        const clampY = (y) => Math.min(Math.max(y, 1), vh - 1);
+        if (isPointHittingElement(root, el, clampX(rect.left + rect.width / 2), clampY(rect.top + rect.height / 2))) {
             return true;
         }
-        // Check label association
-        if (hit.tagName && hit.tagName.toLowerCase() === 'label' && hit.control === el) {
-            return true;
-        }
-        return false;
+        const insetX = Math.min(6, Math.max(1, rect.width / 4));
+        const insetY = Math.min(6, Math.max(1, rect.height / 4));
+        return isPointHittingElement(root, el, clampX(rect.left + insetX), clampY(rect.top + insetY))
+            || isPointHittingElement(root, el, clampX(rect.right - insetX), clampY(rect.bottom - insetY));
     }
 
-    function isElementInteractive(el, style, rect, pointerCapturedByAncestor, hiddenSet) {
+    /**
+     * Semantic interaction strength (0 = non-interactive, 1 = cursor:pointer card,
+     * 2 = explicit onclick/data-action/tabindex, 3 = ARIA widget role, 4 = native form/link control).
+     */
+    function getInteractionPriority(el, style, rect, pointerCapturedByAncestor, hiddenSet) {
         const tag = (el.tagName || '').toLowerCase();
-        if (!tag || IGNORED_TAGS.has(tag)) return false;
+        if (!tag || IGNORED_TAGS.has(tag)) return 0;
+        if (tag === 'input' && (el.type || '').toLowerCase() === 'hidden') return 0;
 
-        if (tag === 'input' && (el.type || '').toLowerCase() === 'hidden') {
-            return false;
-        }
         if (tag === 'label') {
-            // Skip <label> when its associated form control is already visible in DOM to avoid duplicate refs
             if (el.control) {
                 try {
                     const ctrlStyle = window.getComputedStyle(el.control);
                     const ctrlRect = el.control.getBoundingClientRect();
                     if (isElementVisible(el.control, ctrlRect, ctrlStyle)) {
-                        return false;
+                        return 0;
                     }
-                    return true;
+                    return 4;
                 } catch (e) {}
             }
         }
-        if (INTERACTIVE_TAGS.has(tag)) {
-            return true;
+        if (INTERACTIVE_TAGS.has(tag) || el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
+            return 4;
         }
 
         const role = (el.getAttribute('role') || '').toLowerCase().trim();
         if (role && INTERACTIVE_ROLES.has(role)) {
-            return true;
+            return 3;
         }
 
-        if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
-            return true;
+        if (el.hasAttribute('onclick') || typeof el.onclick === 'function' || el.hasAttribute('data-action')) {
+            return 2;
         }
 
-        if (
-            el.hasAttribute('onclick') ||
-            el.hasAttribute('ng-click') ||
-            el.hasAttribute('@click') ||
-            el.hasAttribute('v-on:click') ||
-            el.hasAttribute('data-action')
-        ) {
-            return true;
-        }
-
+        const isPassiveTableCell = (tag === 'td' || tag === 'th') && (!role || role === 'gridcell' || role === 'cell');
         const tabIdx = el.getAttribute('tabindex');
-        if (tabIdx !== null && tabIdx !== '-1' && tag !== 'body' && tag !== 'main') {
-            return true;
+        if (tabIdx !== null && tabIdx !== '-1' && tag !== 'body' && tag !== 'main' && !isPassiveTableCell) {
+            return 2;
         }
 
-        if (style && style.cursor === 'pointer' && !pointerCapturedByAncestor) {
-            // Allow clickable cards, table rows, and list items (avoid huge page wrappers > 280px high)
+        if (style && style.cursor === 'pointer' && !pointerCapturedByAncestor && !isPassiveTableCell) {
             if (rect && rect.height > 0 && rect.height <= 280 && rect.width > 0) {
-                const textLen = extractVisibleText(el, 360, hiddenSet).length;
+                const textLen = extractVisibleText(el, 360, hiddenSet, false).length;
                 if (textLen > 0 && textLen <= 350) {
-                    return true;
+                    return 1;
                 }
             }
         }
-        return false;
+        return 0;
     }
 
     function isSensitiveInput(el) {
@@ -303,27 +311,35 @@
 
     function cleanText(str, maxLen) {
         if (!str) return '';
-        const cleaned = String(str).replace(/\s+/g, ' ').trim();
+        const cleaned = String(str).replace(ZERO_WIDTH_RE, '').replace(/\s+/g, ' ').trim();
         if (maxLen && cleaned.length > maxLen) {
             return cleaned.slice(0, maxLen) + '…';
         }
         return cleaned;
     }
 
+    function requestBreak(state, ch) {
+        if (state.buf.length === 0) return;
+        if (ch === '\n' || state.pendingBreak !== '\n') {
+            state.pendingBreak = ch;
+        }
+    }
+
     function appendCollapsedText(str, state, cap) {
         if (!str || state.buf.length >= cap) return;
-        for (let i = 0; i < str.length; i++) {
-            const ch = str[i];
-            const code = str.charCodeAt(i);
+        const cleaned = String(str).replace(ZERO_WIDTH_RE, '');
+        for (let i = 0; i < cleaned.length; i++) {
+            const ch = cleaned[i];
+            const code = cleaned.charCodeAt(i);
             const isWs = code <= 32 || code === 160 || (code >= 0x2000 && /\s/.test(ch));
             if (isWs) {
-                if (state.buf.length > 0) state.pendingSpace = true;
+                requestBreak(state, ' ');
             } else {
-                if (state.pendingSpace && state.buf.length > 0) {
-                    state.buf += ' ';
+                if (state.pendingBreak && state.buf.length > 0) {
+                    state.buf += state.pendingBreak;
                     if (state.buf.length >= cap) break;
                 }
-                state.pendingSpace = false;
+                state.pendingBreak = '';
                 state.buf += ch;
                 if (state.buf.length >= cap) break;
             }
@@ -334,10 +350,10 @@
      * Zero-reflow visible text extractor: reads textContent/childNodes instead of el.innerText
      * so Chromium Blink never triggers synchronous layout recalculation while scanning.
      */
-    function extractVisibleText(root, maxChars, hiddenSet) {
+    function extractVisibleText(root, maxChars, hiddenSet, preserveLines) {
         if (!root) return '';
         const cap = (typeof maxChars === 'number' && maxChars > 0) ? Math.floor(maxChars) : 32768;
-        const state = { buf: '', pendingSpace: false };
+        const state = { buf: '', pendingBreak: '' };
 
         if (typeof root.childNodes === 'undefined' &&
             (!root.children || root.children.length === 0) &&
@@ -355,8 +371,8 @@
         while (stack.length > 0 && state.buf.length < cap && ++steps <= maxSteps) {
             const cur = stack.pop();
             if (!cur) continue;
-            if (cur.__spaceAfter) {
-                if (state.buf.length > 0) state.pendingSpace = true;
+            if (cur.__breakAfter) {
+                requestBreak(state, cur.__breakAfter);
                 continue;
             }
             if (cur.nodeType === 3) {
@@ -381,12 +397,14 @@
             if (hiddenSet && hiddenSet.has(cur)) continue;
             if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) continue;
 
-            const isBlock = BLOCK_TEXT_TAGS.has(tag);
-            if (isBlock && state.buf.length > 0) {
-                state.pendingSpace = true;
-            }
-            if (isBlock && tag !== 'br' && tag !== 'hr') {
-                stack.push({ __spaceAfter: true });
+            const isLineBreak = LINE_BREAK_TAGS.has(tag);
+            const isInlineSep = !isLineBreak && INLINE_SEP_TAGS.has(tag);
+            if (isLineBreak || isInlineSep) {
+                const sep = (preserveLines && isLineBreak) ? '\n' : ' ';
+                requestBreak(state, sep);
+                if (tag !== 'br' && tag !== 'hr') {
+                    stack.push({ __breakAfter: sep });
+                }
             }
 
             const cn = cur.childNodes;
@@ -418,7 +436,6 @@
     function extractElementLabel(el, labelLookupFn, hiddenSet) {
         let labelText = '';
         const doc = el.ownerDocument || document;
-        // 1. Check aria-labelledby
         const labelledBy = el.getAttribute('aria-labelledby');
         if (labelledBy) {
             const parts = labelledBy.trim().split(/\s+/);
@@ -428,7 +445,7 @@
                     ? doc.getElementById(parts[p])
                     : document.getElementById(parts[p]);
                 if (target) {
-                    const t = cleanText(extractVisibleText(target, 60, hiddenSet), 50);
+                    const t = cleanText(extractVisibleText(target, 60, hiddenSet, false), 50);
                     if (t) collected.push(t);
                 }
             }
@@ -437,9 +454,8 @@
             }
         }
 
-        // 2. Check native <label>
         if (!labelText && el.labels && el.labels.length > 0) {
-            labelText = cleanText(extractVisibleText(el.labels[0], 70, hiddenSet), 60);
+            labelText = cleanText(extractVisibleText(el.labels[0], 70, hiddenSet, false), 60);
         } else if (!labelText && el.id) {
             try {
                 let lbl = null;
@@ -448,45 +464,40 @@
                 } else if (LABELABLE_TAGS.has((el.tagName || '').toLowerCase()) && doc && typeof doc.querySelector === 'function') {
                     lbl = doc.querySelector('label[for="' + el.id.replace(/"/g, '\\"') + '"]');
                 }
-                if (lbl) labelText = cleanText(extractVisibleText(lbl, 70, hiddenSet), 60);
+                if (lbl) labelText = cleanText(extractVisibleText(lbl, 70, hiddenSet, false), 60);
             } catch (e) {}
         }
 
-        // 3. Check aria-label / title / placeholder / alt
-        const aria = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('alt');
+        const aria = cleanText(
+            el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('alt'),
+            90
+        );
 
-        // 4. Check inner text or child SVG title
         const tag = (el.tagName || '').toLowerCase();
         let inner = tag === 'select'
             ? ''
-            : cleanText(extractVisibleText(el, 100, hiddenSet), 90);
+            : cleanText(extractVisibleText(el, 100, hiddenSet, false), 90);
 
-        if (!inner && !aria && !labelText) {
-            const svgTitle = el.querySelector && el.querySelector('svg title, svg[aria-label]');
+        if (!inner && !aria && !labelText && el.querySelector) {
+            const svgTitle = el.querySelector('svg title, svg[aria-label]');
             if (svgTitle) {
                 inner = cleanText(svgTitle.textContent || svgTitle.getAttribute('aria-label'), 60);
             }
         }
 
-        const primary = inner || labelText || aria || el.name || el.id || '';
-        if (primary && aria && primary !== aria && !primary.includes(aria)) {
+        const primary = cleanText(inner || labelText || aria || el.name || el.id || '', 90);
+        if (primary && aria) {
+            const pLower = primary.toLowerCase();
+            const aLower = aria.toLowerCase();
+            if (pLower === aLower || pLower.includes(aLower)) {
+                return primary;
+            }
+            if (aLower.includes(pLower)) {
+                return aria;
+            }
             return cleanText(primary + ' (' + aria + ')', 100);
         }
-        return cleanText(primary, 90);
-    }
-
-    function extractBadge(el, elementLabel, hiddenSet) {
-        try {
-            if (!el.children || el.children.length === 0 || el.children.length > 12 || !el.querySelector) {
-                return undefined;
-            }
-            const badgeEl = el.querySelector('.badge, .count, .unread, [class*="badge"], [class*="count"], [aria-label*="未读"], [aria-label*="条"]');
-            if (badgeEl) {
-                const t = cleanText(extractVisibleText(badgeEl, 20, hiddenSet), 15);
-                if (t && t.length <= 10 && t !== elementLabel) return t;
-            }
-        } catch (e) {}
-        return undefined;
+        return primary;
     }
 
     // 6. Set-of-Marks (SoM) Overlay Renderer
@@ -547,38 +558,15 @@
         document.body.appendChild(container);
     }
 
-    // 7. Main Observation Function
-    function observe(options) {
-        cancelPendingSomRefresh();
-        options = options || {};
-        const offset = typeof options.offset === 'number' && options.offset >= 0 ? Math.floor(options.offset) : 0;
-        const limit = typeof options.limit === 'number' && options.limit > 0 ? Math.floor(options.limit) :
-                      (typeof options.maxElements === 'number' ? Math.floor(options.maxElements) : 180);
-        // Default viewportOnly: false for observation snapshots so total candidates and pagination
-        // stay 100% deterministic and constant regardless of offset or scroll position.
-        const viewportOnly = options.viewportOnly !== undefined
-            ? !!options.viewportOnly
-            : false;
-        const marginPx = typeof options.marginPx === 'number' ? options.marginPx : 240;
-        const showSom = options.includeSom !== undefined ? !!options.includeSom : somEnabled;
-        const scopeSig = options.selector || options.scope || '';
-        const currentSig = JSON.stringify([viewportOnly, String(scopeSig)]);
-
-        if (offset === 0 || currentSig !== lastObserveSignature) {
-            refMap = {};
-            refMetaMap = {};
-        }
-        lastObserveSignature = currentSig;
-        const items = [];
-        let totalCandidates = 0;
-        const hiddenSet = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
-        const labelLookupCache = [];
-        function lookupLabelByFor(doc, forId) {
+    // 7. Four-Stage Semantic Observation Pipeline
+    function createLabelLookup(hiddenSet) {
+        const cache = [];
+        return function lookupLabelByFor(doc, forId) {
             if (!doc || !forId) return null;
             let entry = null;
-            for (let i = 0; i < labelLookupCache.length; i++) {
-                if (labelLookupCache[i].doc === doc) {
-                    entry = labelLookupCache[i];
+            for (let i = 0; i < cache.length; i++) {
+                if (cache[i].doc === doc) {
+                    entry = cache[i];
                     break;
                 }
             }
@@ -597,70 +585,104 @@
                     }
                 } catch (e) {}
                 entry = { doc: doc, map: map };
-                labelLookupCache.push(entry);
+                cache.push(entry);
             }
             return entry.map[forId] || null;
+        };
+    }
+
+    function isOverlayElementMatch(el) {
+        if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+        const tag = (el.tagName || '').toLowerCase();
+        if (tag === 'dialog' && el.hasAttribute && el.hasAttribute('open')) return true;
+        const role = el.getAttribute ? (el.getAttribute('role') || '').toLowerCase().trim() : '';
+        if (role === 'dialog' || role === 'alertdialog') return true;
+        return !!(el.getAttribute && el.getAttribute('aria-modal') === 'true');
+    }
+
+    function findPriorityOverlays() {
+        const found = [];
+        if (!document || typeof document.querySelectorAll !== 'function') return found;
+        let rawList = null;
+        try {
+            rawList = document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+        } catch (e) {
+            return found;
         }
-        const maxNodes = (typeof options.maxNodes === 'number' && options.maxNodes > 0) ? Math.floor(options.maxNodes) : 8000;
-        const maxMs = (typeof options.maxMs === 'number' && options.maxMs > 0) ? options.maxMs : 220;
+        if (!rawList || rawList.length === 0) return found;
+        const visible = [];
+        for (let i = 0; i < rawList.length; i++) {
+            const el = rawList[i];
+            if (!el || el.isConnected === false || !isOverlayElementMatch(el)) continue;
+            if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') continue;
+            try {
+                const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) ? el.ownerDocument.defaultView : window;
+                const style = (ownerWin && typeof ownerWin.getComputedStyle === 'function' ? ownerWin : window).getComputedStyle(el);
+                if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) <= 0.02) continue;
+                const r = el.getBoundingClientRect();
+                if (!r || r.width < 20 || r.height < 20) continue;
+                visible.push(el);
+            } catch (ignored) {}
+        }
+        for (let i = visible.length - 1; i >= 0; i--) {
+            const cand = visible[i];
+            let containedByOther = false;
+            for (let j = 0; j < visible.length; j++) {
+                if (i !== j && visible[j].contains && visible[j].contains(cand)) {
+                    containedByOther = true;
+                    break;
+                }
+            }
+            if (!containedByOther) found.push(cand);
+        }
+        return found;
+    }
+
+    function resolveObserveRoot(selector) {
+        let rootNode = document.body;
+        let scopedSelector = null;
+        if (selector) {
+            try {
+                const sel = String(selector).trim();
+                const matches = typeof document.querySelectorAll === 'function'
+                    ? document.querySelectorAll(sel)
+                    : (document.querySelector(sel) ? [document.querySelector(sel)] : []);
+                if (matches && matches.length > 0) {
+                    let bestVisibleNonEmpty = null;
+                    let bestVisible = null;
+                    for (let m = 0; m < matches.length; m++) {
+                        const cand = matches[m];
+                        if (!cand) continue;
+                        try {
+                            const cWin = (cand.ownerDocument && cand.ownerDocument.defaultView) ? cand.ownerDocument.defaultView : window;
+                            const cStyle = (cWin && typeof cWin.getComputedStyle === 'function' ? cWin : window).getComputedStyle(cand);
+                            const cRect = cand.getBoundingClientRect ? cand.getBoundingClientRect() : null;
+                            const isVis = cStyle && cStyle.display !== 'none' && cStyle.visibility !== 'hidden'
+                                && cRect && cRect.width > 0 && cRect.height > 0;
+                            if (isVis) {
+                                if (!bestVisible) bestVisible = cand;
+                                if ((cand.children && cand.children.length > 0) || extractVisibleText(cand, 20, null, false).length > 0) {
+                                    bestVisibleNonEmpty = cand;
+                                    break;
+                                }
+                            }
+                        } catch (ignored) {}
+                    }
+                    rootNode = bestVisibleNonEmpty || bestVisible || matches[0];
+                    scopedSelector = sel;
+                }
+            } catch (e) {}
+        }
+        return { rootNode: rootNode, scopedSelector: scopedSelector };
+    }
+
+    function collectCandidates(rootNode, scopedSelector, viewportOnly, marginPx, maxNodes, maxMs, hiddenSet, labelLookup) {
         const scanStartMs = Date.now();
+        const rawCandidates = [];
         let visitedNodes = 0;
         let budgetTruncated = false;
 
-        function isRedundantChildOf(el, label, rect, parent) {
-            if (!parent || !label) return false;
-            const tag = (el.tagName || '').toLowerCase();
-            const role = (el.getAttribute('role') || '').toLowerCase().trim();
-
-            // Distinct action widgets are never redundant text children
-            if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') return false;
-            if (tag === 'a' && el.hasAttribute('href')) return false;
-            if (role && (role === 'button' || role === 'link' || role === 'checkbox' ||
-                         role === 'radio' || role === 'switch' || role === 'tab' ||
-                         role === 'menuitem' || role === 'option')) {
-                return false;
-            }
-            if (el.hasAttribute('onclick') || el.hasAttribute('ng-click') ||
-                el.hasAttribute('@click') || el.hasAttribute('v-on:click') ||
-                el.hasAttribute('data-action')) {
-                return false;
-            }
-
-            // Check if child text is contained inside parent container's text and child rect is within parent rect
-            const pb = parent.box;
-            if (parent.label && (parent.label === label || parent.label.includes(label))) {
-                if (rect.left >= pb.x - 4 && rect.top >= pb.y - 4 &&
-                    rect.right <= pb.x + pb.width + 4 && rect.bottom <= pb.y + pb.height + 4) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // Geometric sibling duplicate collision check (e.g. Gmail sidebar span right over a)
-        const recentPlaced = [];
-        function isGeometricSiblingDuplicate(el, rect) {
-            const tag = (el.tagName || '').toLowerCase();
-            const role = (el.getAttribute('role') || '').toLowerCase().trim();
-            for (let k = recentPlaced.length - 1; k >= 0; k--) {
-                const prev = recentPlaced[k];
-                const pb = prev.box;
-                const samePos = Math.abs(rect.left - pb.x) <= 4 &&
-                                Math.abs(rect.top - pb.y) <= 4 &&
-                                Math.abs(rect.width - pb.width) <= 6 &&
-                                Math.abs(rect.height - pb.height) <= 6;
-                if (samePos) {
-                    const isCurAction = tag === 'a' || tag === 'button' || tag === 'input' || role === 'button' || role === 'link';
-                    const isPrevAction = prev.tag === 'a' || prev.tag === 'button' || prev.tag === 'input' || prev.role === 'button' || prev.role === 'link';
-                    if (isPrevAction && !isCurAction) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        function walk(node, activeParent, frameOffsetX, frameOffsetY, pointerCapturedByAncestor, skipSet) {
+        function walk(node, parentCandIdx, frameOffsetX, frameOffsetY, pointerCapturedByAncestor, skipSet, rowContainer) {
             if (!node || budgetTruncated) return;
             if (node.nodeType !== Node.ELEMENT_NODE) return;
             if (node.id === SOM_OVERLAY_ID) return;
@@ -687,7 +709,12 @@
                 if (hiddenSet) hiddenSet.add(el);
                 return;
             }
+
             let nextPointerCaptured = !!(pointerCapturedByAncestor && style.cursor === 'pointer');
+            const roleAttr = el.getAttribute ? (el.getAttribute('role') || '').toLowerCase().trim() : '';
+            const nextRowContainer = (CONTEXT_CONTAINER_TAGS.has(tag) || CONTEXT_CONTAINER_ROLES.has(roleAttr))
+                ? el
+                : rowContainer;
 
             const localRect = el.getBoundingClientRect();
             const rect = {
@@ -698,282 +725,69 @@
                 width: localRect.width,
                 height: localRect.height
             };
-            let nextParent = activeParent;
+            let nextParentCandIdx = parentCandIdx;
 
             if (isElementVisible(el, rect, style)) {
                 const inVp = isInViewport(rect, 0);
                 const inExtendedVp = isInViewport(rect, marginPx);
+                const priority = (!viewportOnly || inExtendedVp)
+                    ? getInteractionPriority(el, style, localRect, pointerCapturedByAncestor, hiddenSet)
+                    : 0;
 
-                if ((!viewportOnly || inExtendedVp) && isElementInteractive(el, style, localRect, pointerCapturedByAncestor, hiddenSet)) {
-                    if (!inVp || isTopMostAtCenter(el, localRect)) {
-                        const role = (el.getAttribute('role') || '').toLowerCase().trim() || tag;
-                        const label = extractElementLabel(el, lookupLabelByFor, hiddenSet);
-
-                        const isRedundant = isRedundantChildOf(el, label, rect, activeParent) ||
-                                            isGeometricSiblingDuplicate(el, rect);
-
-                        if (!isRedundant && (label || tag !== 'div' && tag !== 'span' || role !== tag)) {
-                            totalCandidates++;
-                            if (style.cursor === 'pointer') {
-                                nextPointerCaptured = true;
-                            }
-
-                            const currentCandidate = {
-                                tag: tag,
-                                role: role,
-                                label: label,
-                                box: {
-                                    x: Math.round(rect.left),
-                                    y: Math.round(rect.top),
-                                    width: Math.round(rect.width),
-                                    height: Math.round(rect.height)
-                                }
-                            };
-                            recentPlaced.push(currentCandidate);
-                            if (recentPlaced.length > 8) recentPlaced.shift();
-                            nextParent = currentCandidate;
-
-                            // Only record item if within the requested [offset, offset + limit) slice
-                            if (totalCandidates > offset && items.length < limit) {
-                                const ref = 'e' + totalCandidates;
-                                refMap[ref] = el;
-                                refMetaMap[ref] = {
-                                    tag: tag,
-                                    role: role,
-                                    label: label,
-                                    id: el.id || '',
-                                    className: (el.className || '').toString().trim(),
-                                    name: el.getAttribute('name') || '',
-                                    href: el.getAttribute('href') || ''
-                                };
-                                const inputType = tag === 'input' ? (el.type || 'text').toLowerCase() : undefined;
-                                let associatedFileInput = null;
-                                if (tag === 'label') {
-                                    let ctrl = el.control || null;
-                                    if (!ctrl && el.getAttribute) {
-                                        const forId = el.getAttribute('for');
-                                        if (forId) {
-                                            const rootNode = el.getRootNode ? el.getRootNode() : (el.ownerDocument || document);
-                                            if (rootNode && typeof rootNode.getElementById === 'function') {
-                                                ctrl = rootNode.getElementById(forId);
-                                            } else if (document && typeof document.getElementById === 'function') {
-                                                ctrl = document.getElementById(forId);
-                                            }
-                                        }
-                                    }
-                                    if (ctrl && ctrl.tagName && ctrl.tagName.toLowerCase() === 'input' &&
-                                        (ctrl.type || '').toLowerCase() === 'file') {
-                                        associatedFileInput = ctrl;
-                                    }
-                                }
-                                const fileInputEl = (tag === 'input' && inputType === 'file') ? el : associatedFileInput;
-                                const fileTrigger = associatedFileInput ? true : undefined;
-                                const acceptTypes = fileInputEl ? (cleanText(fileInputEl.getAttribute('accept') || '', 60) || undefined) : undefined;
-                                const fileMultiple = (fileInputEl && fileInputEl.multiple) ? true : undefined;
-                                const disabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true';
-                                const readonly = !!el.readOnly || el.getAttribute('aria-readonly') === 'true';
-                                const checked = (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) ? !!el.checked : undefined;
-                                const ariaExp = el.getAttribute('aria-expanded');
-                                const ariaSel = el.getAttribute('aria-selected');
-                                const expanded = ariaExp !== null ? ariaExp === 'true' : undefined;
-                                const selected = ariaSel !== null ? ariaSel === 'true' : undefined;
-                                const badge = extractBadge(el, label, hiddenSet);
-
-                                let val = undefined;
-                                if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-                                    val = isSensitiveInput(el) ? '***' : cleanText(el.value, 60);
-                                } else if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
-                                    val = cleanText(extractVisibleText(el, 80, hiddenSet), 60);
-                                } else if (el.hasAttribute('aria-valuenow')) {
-                                    val = el.getAttribute('aria-valuenow');
-                                }
-
-                                let href = undefined;
-                                if (tag === 'a' && el.href) {
-                                    let rawHref = el.getAttribute('href') || el.href;
-                                    if (rawHref && rawHref !== '#' && !rawHref.startsWith('javascript:')) {
-                                        if (rawHref.includes('?') && rawHref.length > 45) {
-                                            try {
-                                                const u = new URL(rawHref, location.href);
-                                                const q = u.searchParams.get('q') || u.searchParams.get('query') || u.searchParams.get('wd');
-                                                rawHref = q ? (u.pathname + '?q=' + encodeURIComponent(q)) : u.pathname;
-                                            } catch (e) {
-                                                rawHref = rawHref.split('?')[0];
-                                            }
-                                        }
-                                        href = cleanText(rawHref, 75);
-                                    }
-                                }
-
-                                let optionsList = undefined;
-                                if (tag === 'select' && el.options) {
-                                    optionsList = [];
-                                    for (let k = 0; k < Math.min(el.options.length, 15); k++) {
-                                        const opt = el.options[k];
-                                        optionsList.push(cleanText(opt.value + ':' + opt.text, 40));
-                                    }
-                                }
-
-                                const meta = {
-                                    ref: ref,
-                                    tag: tag,
-                                    role: role,
-                                    type: inputType,
-                                    fileTrigger: fileTrigger,
-                                    accept: acceptTypes,
-                                    fileMultiple: fileMultiple,
-                                    label: label,
-                                    value: val,
-                                    badge: badge,
-                                    href: href,
-                                    options: optionsList,
-                                    disabled: disabled,
-                                    readonly: readonly ? true : undefined,
-                                    checked: checked,
-                                    expanded: expanded,
-                                    selected: selected,
-                                    inViewport: inVp,
-                                    box: {
-                                        x: Math.round(rect.left),
-                                        y: Math.round(rect.top),
-                                        width: Math.round(rect.width),
-                                        height: Math.round(rect.height)
-                                    }
-                                };
-                                refMetaMap[ref].inViewport = inVp;
-                                refMetaMap[ref].box = meta.box;
-                                items.push(meta);
-                            }
+                if (priority > 0 && (!inVp || isElementExposed(el, localRect))) {
+                    const role = roleAttr || tag;
+                    const label = extractElementLabel(el, labelLookup, hiddenSet);
+                    if (label || (tag !== 'div' && tag !== 'span') || role !== tag) {
+                        if (style.cursor === 'pointer') {
+                            nextPointerCaptured = true;
                         }
+                        const candIdx = rawCandidates.length;
+                        rawCandidates.push({
+                            el: el,
+                            tag: tag,
+                            role: role,
+                            priority: priority,
+                            label: label,
+                            inVp: inVp,
+                            parentCandIdx: parentCandIdx,
+                            rowContainer: rowContainer,
+                            rect: rect,
+                            box: {
+                                x: Math.round(rect.left),
+                                y: Math.round(rect.top),
+                                width: Math.round(rect.width),
+                                height: Math.round(rect.height)
+                            }
+                        });
+                        nextParentCandIdx = candIdx;
                     }
                 }
             }
 
-            // Traverse Shadow DOM if present
             const shadow = el.shadowRoot || el.__acidShadowRoot;
             if (shadow && shadow.children) {
-                for (let s = 0; s < shadow.children.length; s++) {
-                    if (budgetTruncated) break;
-                    walk(shadow.children[s], nextParent, fx, fy, nextPointerCaptured, skipSet);
+                for (let s = 0; s < shadow.children.length && !budgetTruncated; s++) {
+                    walk(shadow.children[s], nextParentCandIdx, fx, fy, nextPointerCaptured, skipSet, nextRowContainer);
                 }
             }
 
-            // Traverse same-origin iframe if accessible
             if (tag === 'iframe' && !budgetTruncated) {
                 try {
                     const doc = el.contentDocument;
                     if (doc && doc.body) {
                         const cl = typeof el.clientLeft === 'number' ? el.clientLeft : 0;
                         const ct = typeof el.clientTop === 'number' ? el.clientTop : 0;
-                        walk(doc.body, nextParent, rect.left + cl, rect.top + ct, false, skipSet);
+                        walk(doc.body, nextParentCandIdx, rect.left + cl, rect.top + ct, false, skipSet, null);
                     }
                 } catch (e) {}
             }
 
             const children = el.children;
             if (children) {
-                for (let i = 0; i < children.length; i++) {
-                    if (budgetTruncated) break;
-                    walk(children[i], nextParent, fx, fy, nextPointerCaptured, skipSet);
+                for (let i = 0; i < children.length && !budgetTruncated; i++) {
+                    walk(children[i], nextParentCandIdx, fx, fy, nextPointerCaptured, skipSet, nextRowContainer);
                 }
             }
-        }
-
-        function isOverlayElementMatch(el) {
-            if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-            const tag = (el.tagName || '').toLowerCase();
-            if (tag === 'dialog' && el.hasAttribute && el.hasAttribute('open')) return true;
-            const role = el.getAttribute ? (el.getAttribute('role') || '').toLowerCase().trim() : '';
-            if (role === 'dialog' || role === 'alertdialog') return true;
-            const cls = typeof el.className === 'string'
-                ? el.className
-                : (el.getAttribute ? (el.getAttribute('class') || '') : '');
-            if (cls && /(^|\s)(cdk-overlay-pane|ant-modal-wrap|ant-select-dropdown)(\s|$)/.test(cls)) {
-                return true;
-            }
-            return false;
-        }
-
-        function findPriorityOverlays() {
-            const found = [];
-            if (!document || typeof document.querySelectorAll !== 'function') return found;
-            let rawList = null;
-            try {
-                rawList = document.querySelectorAll(
-                    'dialog[open], [role="dialog"], [role="alertdialog"], .cdk-overlay-pane, .ant-modal-wrap, .ant-select-dropdown'
-                );
-            } catch (e) {
-                return found;
-            }
-            if (!rawList || rawList.length === 0) return found;
-            const visible = [];
-            for (let i = 0; i < rawList.length; i++) {
-                const el = rawList[i];
-                if (!el || el.isConnected === false || !isOverlayElementMatch(el)) continue;
-                if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') continue;
-                try {
-                    const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) ? el.ownerDocument.defaultView : window;
-                    const style = (ownerWin && typeof ownerWin.getComputedStyle === 'function' ? ownerWin : window).getComputedStyle(el);
-                    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) <= 0.02) continue;
-                    const r = el.getBoundingClientRect();
-                    if (!r || r.width < 20 || r.height < 20) continue;
-                    visible.push(el);
-                } catch (ignored) {}
-            }
-            // Deduplicate nested overlay containers (keep outer overlay root) and prioritize topmost (last in DOM)
-            for (let i = visible.length - 1; i >= 0; i--) {
-                const cand = visible[i];
-                let containedByOther = false;
-                for (let j = 0; j < visible.length; j++) {
-                    if (i === j) continue;
-                    const other = visible[j];
-                    if (other.contains && other.contains(cand)) {
-                        containedByOther = true;
-                        break;
-                    }
-                }
-                if (!containedByOther) {
-                    found.push(cand);
-                }
-            }
-            return found;
-        }
-
-        let rootNode = document.body;
-        let scopedSelector = null;
-        if (options.selector) {
-            try {
-                const sel = options.selector.trim();
-                const matches = typeof document.querySelectorAll === 'function'
-                    ? document.querySelectorAll(sel)
-                    : (document.querySelector(sel) ? [document.querySelector(sel)] : []);
-                if (matches && matches.length > 0) {
-                    let bestVisibleNonEmpty = null;
-                    let bestVisible = null;
-                    for (let m = 0; m < matches.length; m++) {
-                        const cand = matches[m];
-                        if (!cand) continue;
-                        try {
-                            const cWin = (cand.ownerDocument && cand.ownerDocument.defaultView) ? cand.ownerDocument.defaultView : window;
-                            const cStyle = (cWin && typeof cWin.getComputedStyle === 'function' ? cWin : window).getComputedStyle(cand);
-                            const cRect = cand.getBoundingClientRect ? cand.getBoundingClientRect() : null;
-                            const isVis = cStyle && cStyle.display !== 'none' && cStyle.visibility !== 'hidden'
-                                && cRect && cRect.width > 0 && cRect.height > 0;
-                            if (isVis) {
-                                if (!bestVisible) bestVisible = cand;
-                                const hasContent = (cand.children && cand.children.length > 0)
-                                    || extractVisibleText(cand, 20, null).length > 0;
-                                if (hasContent) {
-                                    bestVisibleNonEmpty = cand;
-                                    break;
-                                }
-                            }
-                        } catch (ignored) {}
-                    }
-                    rootNode = bestVisibleNonEmpty || bestVisible || matches[0];
-                    scopedSelector = sel;
-                }
-            } catch (e) {}
         }
 
         if (rootNode) {
@@ -983,60 +797,327 @@
                 if (priorityOverlays.length > 0) {
                     skipOverlaySet = new Set(priorityOverlays);
                     for (let o = 0; o < priorityOverlays.length && !budgetTruncated; o++) {
-                        walk(priorityOverlays[o], null, 0, 0, false, null);
+                        walk(priorityOverlays[o], -1, 0, 0, false, null, null);
                     }
                 }
             }
             if (!budgetTruncated) {
-                walk(rootNode, null, 0, 0, false, skipOverlaySet);
+                walk(rootNode, -1, 0, 0, false, skipOverlaySet, null);
             }
         }
 
-        // Expose self-healing window.__refs for direct access via eval
-        try {
-            window.__refs = new Proxy(refMap, {
-                get: function(target, prop) {
-                    if (typeof prop !== 'string') return target[prop];
-                    const el = target[prop];
-                    if (el && el.isConnected) return el;
-                    const res = resolveTargetElement({ ref: prop });
-                    return res.ok ? res.el : undefined;
+        return {
+            candidates: rawCandidates,
+            visitedNodes: visitedNodes,
+            budgetTruncated: budgetTruncated
+        };
+    }
+
+    function pruneCandidates(candidates) {
+        const n = candidates.length;
+        if (n === 0) return [];
+        const dropped = new Array(n);
+
+        // Pass A: Suppress redundant low-priority wrappers whose text & box sit inside a parent candidate
+        for (let i = 0; i < n; i++) {
+            const c = candidates[i];
+            if (c.priority > 1 || c.parentCandIdx < 0 || !c.label) continue;
+            let pIdx = c.parentCandIdx;
+            while (pIdx >= 0 && dropped[pIdx]) {
+                pIdx = candidates[pIdx].parentCandIdx;
+            }
+            if (pIdx < 0) continue;
+            const p = candidates[pIdx];
+            if (p.label && (p.label === c.label || p.label.includes(c.label))) {
+                const pb = p.box;
+                const cr = c.rect;
+                if (cr.left >= pb.x - 4 && cr.top >= pb.y - 4 &&
+                    cr.right <= pb.x + pb.width + 4 && cr.bottom <= pb.y + pb.height + 4) {
+                    dropped[i] = true;
                 }
-            });
-            window.__refMeta = refMetaMap;
-        } catch (e) {}
-
-        // Clear overlay before extracting body text so SoM badge numbers are not included in page excerpt
-        clearSomOverlay();
-        const textOffset = typeof options.textOffset === 'number' && options.textOffset >= 0 ? Math.floor(options.textOffset) : 0;
-        const textLimit = typeof options.textLimit === 'number' && options.textLimit > 0 ? Math.floor(options.textLimit) : 1200;
-        const textCap = Math.max(textOffset + textLimit + 4096, 32768);
-        const effectiveTextCap = budgetTruncated ? Math.min(textCap, textOffset + textLimit + 2048) : textCap;
-        const normalizedBodyText = document.body ? extractVisibleText(document.body, effectiveTextCap, hiddenSet) : '';
-        const totalTextChars = normalizedBodyText.length;
-        const slicedText = normalizedBodyText.slice(textOffset, textOffset + textLimit);
-
-        if (showSom) {
-            renderSomOverlay(items);
+            }
         }
 
-        // Build LLM-friendly compact outline (Playwright MCP + browser-use hybrid format)
-        const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
-        const vh = Math.round(window.innerHeight || document.documentElement.clientHeight || 0);
-        const vw = Math.round(window.innerWidth || document.documentElement.clientWidth || 0);
-        const scrollHeight = Math.round(Math.max(
-            document.body ? document.body.scrollHeight : 0,
-            document.documentElement ? document.documentElement.scrollHeight : 0,
-            vh
-        ));
-        const maxScroll = Math.max(scrollHeight - vh, 1);
-        const scrollPct = Math.min(100, Math.round((scrollY / maxScroll) * 100));
+        // Pass B: Order-independent spatial geometric deduplication (higher semantic priority wins)
+        const buckets = Object.create(null);
+        for (let i = 0; i < n; i++) {
+            if (dropped[i]) continue;
+            const b = Math.floor(candidates[i].box.y / 48);
+            if (!buckets[b]) buckets[b] = [];
+            buckets[b].push(i);
+        }
+        for (let i = 0; i < n; i++) {
+            if (dropped[i]) continue;
+            const a = candidates[i];
+            const bKey = Math.floor(a.box.y / 48);
+            for (let bk = bKey - 1; bk <= bKey + 1 && !dropped[i]; bk++) {
+                const list = buckets[bk];
+                if (!list) continue;
+                for (let k = 0; k < list.length && !dropped[i]; k++) {
+                    const j = list[k];
+                    if (j <= i || dropped[j]) continue;
+                    const b = candidates[j];
+                    const samePos = Math.abs(a.box.x - b.box.x) <= 4 &&
+                                    Math.abs(a.box.y - b.box.y) <= 4 &&
+                                    Math.abs(a.box.width - b.box.width) <= 6 &&
+                                    Math.abs(a.box.height - b.box.height) <= 6;
+                    if (!samePos) continue;
+                    const relatedOrSimilar = (a.el.contains && a.el.contains(b.el))
+                        || (b.el.contains && b.el.contains(a.el))
+                        || !a.label || !b.label
+                        || a.label === b.label || a.label.includes(b.label) || b.label.includes(a.label);
+                    if (!relatedOrSimilar) continue;
 
+                    if (a.priority !== b.priority) {
+                        if (a.priority < b.priority) dropped[i] = true;
+                        else dropped[j] = true;
+                    } else if ((a.el.contains && a.el.contains(b.el)) || (b.el.contains && b.el.contains(a.el))) {
+                        // Prefer nested inner widget when both are strong controls, else keep outer
+                        if (a.el.contains(b.el)) {
+                            if (b.priority >= 3) dropped[i] = true;
+                            else dropped[j] = true;
+                        } else {
+                            if (a.priority >= 3) dropped[j] = true;
+                            else dropped[i] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass C: Drop table cell wrappers (td/th) that contain a surviving interactive descendant
+        const surviving = [];
+        for (let i = 0; i < n; i++) {
+            if (!dropped[i]) surviving.push(candidates[i]);
+        }
+        const finalList = [];
+        for (let i = 0; i < surviving.length; i++) {
+            const cur = surviving[i];
+            if (cur.tag === 'td' || cur.tag === 'th') {
+                let wrapsSurvivor = false;
+                for (let j = 0; j < surviving.length; j++) {
+                    if (i !== j && cur.el.contains && cur.el.contains(surviving[j].el)) {
+                        wrapsSurvivor = true;
+                        break;
+                    }
+                }
+                if (wrapsSurvivor) continue;
+            }
+            finalList.push(cur);
+        }
+        return finalList;
+    }
+
+    function normalizeForOverlap(str) {
+        return String(str || '')
+            .replace(/…+$/, '')
+            .toLowerCase()
+            .replace(/[\s,，:：;；\-–—|·•]+/g, ' ')
+            .trim();
+    }
+
+    function resolveDuplicateContext(cand, hiddenSet) {
+        let container = cand.rowContainer;
+        let hops = 0;
+        let rawCtx = container ? cleanText(extractVisibleText(container, 110, hiddenSet, false), 90) : '';
+        if (!rawCtx || rawCtx === cand.label) {
+            let p = cand.el ? cand.el.parentElement : null;
+            while (p && p.tagName && p.tagName.toLowerCase() !== 'body' && hops < 3) {
+                const candidateTxt = cleanText(extractVisibleText(p, 110, hiddenSet, false), 90);
+                if (candidateTxt && candidateTxt !== cand.label) {
+                    rawCtx = candidateTxt;
+                    break;
+                }
+                p = p.parentElement;
+                hops++;
+            }
+        }
+        if (!rawCtx) return '';
+
+        let ctx = rawCtx;
+        const labelCore = (cand.label || '').replace(/…+$/, '').trim();
+        if (labelCore.length >= 2) {
+            const ctxLower = ctx.toLowerCase();
+            const labelLower = labelCore.toLowerCase();
+            const exactIdx = ctxLower.indexOf(labelLower);
+            if (exactIdx >= 0) {
+                ctx = (ctx.slice(0, exactIdx) + ' ' + ctx.slice(exactIdx + labelCore.length)).replace(/\s+/g, ' ').trim();
+            } else if (labelCore.length >= 16) {
+                const probe = labelLower.slice(0, 16);
+                const probeIdx = ctxLower.indexOf(probe);
+                if (probeIdx >= 0) {
+                    const tail = ctxLower.slice(probeIdx).replace(/…+$/, '').trim();
+                    if (tail && labelLower.startsWith(tail)) {
+                        ctx = ctx.slice(0, probeIdx).trim();
+                    }
+                }
+            }
+        }
+
+        ctx = cleanText(ctx, 45);
+        const normCtx = normalizeForOverlap(ctx);
+        if (!normCtx) return '';
+        const normLabel = normalizeForOverlap(cand.label);
+        if (normLabel && (normCtx === normLabel || normLabel.includes(normCtx))) {
+            return '';
+        }
+        return ctx;
+    }
+
+    function buildElementMeta(cand, ref) {
+        const el = cand.el;
+        const tag = cand.tag;
+        const inputType = tag === 'input' ? (el.type || 'text').toLowerCase() : undefined;
+
+        let associatedFileInput = null;
+        if (tag === 'label') {
+            let ctrl = el.control || null;
+            if (!ctrl && el.getAttribute) {
+                const forId = el.getAttribute('for');
+                if (forId) {
+                    const docRoot = el.getRootNode ? el.getRootNode() : (el.ownerDocument || document);
+                    if (docRoot && typeof docRoot.getElementById === 'function') {
+                        ctrl = docRoot.getElementById(forId);
+                    } else if (document && typeof document.getElementById === 'function') {
+                        ctrl = document.getElementById(forId);
+                    }
+                }
+            }
+            if (ctrl && ctrl.tagName && ctrl.tagName.toLowerCase() === 'input' &&
+                (ctrl.type || '').toLowerCase() === 'file') {
+                associatedFileInput = ctrl;
+            }
+        }
+        const fileInputEl = (tag === 'input' && inputType === 'file') ? el : associatedFileInput;
+        const fileTrigger = associatedFileInput ? true : undefined;
+        const acceptTypes = fileInputEl ? (cleanText(fileInputEl.getAttribute('accept') || '', 60) || undefined) : undefined;
+        const fileMultiple = (fileInputEl && fileInputEl.multiple) ? true : undefined;
+
+        let val = undefined;
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+            val = isSensitiveInput(el) ? '***' : cleanText(el.value, 60);
+        } else if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
+            val = cleanText(extractVisibleText(el, 80, null, false), 60);
+        } else if (el.hasAttribute('aria-valuenow')) {
+            val = el.getAttribute('aria-valuenow');
+        }
+
+        let href = undefined;
+        if (tag === 'a' && el.href) {
+            let rawHref = el.getAttribute('href') || el.href;
+            if (rawHref && rawHref !== '#' && !rawHref.startsWith('javascript:')) {
+                if (rawHref.includes('?') && rawHref.length > 45) {
+                    try {
+                        const u = new URL(rawHref, location.href);
+                        const q = u.searchParams.get('q') || u.searchParams.get('query') || u.searchParams.get('wd');
+                        rawHref = q ? (u.pathname + '?q=' + encodeURIComponent(q)) : u.pathname;
+                    } catch (e) {
+                        rawHref = rawHref.split('?')[0];
+                    }
+                }
+                href = cleanText(rawHref, 75);
+            }
+        }
+
+        let optionsList = undefined;
+        if (tag === 'select' && el.options) {
+            optionsList = [];
+            for (let k = 0; k < Math.min(el.options.length, 15); k++) {
+                const opt = el.options[k];
+                optionsList.push(cleanText(opt.value + ':' + opt.text, 40));
+            }
+        }
+
+        const ariaExp = el.getAttribute('aria-expanded');
+        const ariaSel = el.getAttribute('aria-selected');
+        return {
+            ref: ref,
+            tag: tag,
+            role: cand.role,
+            type: inputType,
+            fileTrigger: fileTrigger,
+            accept: acceptTypes,
+            fileMultiple: fileMultiple,
+            label: cand.label,
+            value: val,
+            href: href,
+            options: optionsList,
+            disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+            readonly: (!!el.readOnly || el.getAttribute('aria-readonly') === 'true') ? true : undefined,
+            checked: (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) ? !!el.checked : undefined,
+            expanded: ariaExp !== null ? ariaExp === 'true' : undefined,
+            selected: ariaSel !== null ? ariaSel === 'true' : undefined,
+            inViewport: cand.inVp,
+            box: cand.box
+        };
+    }
+
+    function annotateAndSlice(pruned, offset, limit, hiddenSet) {
+        const items = [];
+        const sliceEnd = Math.min(pruned.length, offset + limit);
+        const dupCounts = Object.create(null);
+
+        for (let i = offset; i < sliceEnd; i++) {
+            const cand = pruned[i];
+            const ref = 'e' + (i + 1);
+            refMap[ref] = cand.el;
+            refMetaMap[ref] = {
+                tag: cand.tag,
+                role: cand.role,
+                label: cand.label,
+                id: cand.el.id || '',
+                className: (cand.el.className || '').toString().trim(),
+                name: cand.el.getAttribute('name') || '',
+                href: cand.el.getAttribute('href') || '',
+                inViewport: cand.inVp,
+                box: cand.box
+            };
+            const meta = buildElementMeta(cand, ref);
+            if (hasCompletedInitialObserve && seenElements && !seenElements.has(cand.el)) {
+                meta.isNew = true;
+            }
+            if (meta.label) {
+                const key = meta.tag + '|' + meta.label.toLowerCase();
+                dupCounts[key] = (dupCounts[key] || 0) + 1;
+            }
+            items.push({ meta: meta, cand: cand });
+        }
+
+        const outItems = [];
+        for (let i = 0; i < items.length; i++) {
+            const meta = items[i].meta;
+            if (meta.label && dupCounts[meta.tag + '|' + meta.label.toLowerCase()] >= 2) {
+                const ctx = resolveDuplicateContext(items[i].cand, hiddenSet);
+                if (ctx) meta.context = ctx;
+            }
+            outItems.push(meta);
+        }
+
+        if (seenElements) {
+            for (let i = 0; i < pruned.length; i++) {
+                seenElements.add(pruned[i].el);
+            }
+            hasCompletedInitialObserve = true;
+        }
+        return outItems;
+    }
+
+    function formatSnapshotText(opts) {
+        const items = opts.items;
+        const totalCandidates = opts.totalCandidates;
+        const offset = opts.offset;
+        const limit = opts.limit;
+        const vw = opts.vw;
+        const vh = opts.vh;
+        const scrollY = opts.scrollY;
+        const scrollHeight = opts.scrollHeight;
+        const scrollPct = opts.scrollPct;
         const lines = [];
+
         lines.push('Page: ' + cleanText(document.title, 100));
         lines.push('URL: ' + location.href);
-        if (scopedSelector) {
-            lines.push('Scope: ' + scopedSelector);
+        if (opts.scopedSelector) {
+            lines.push('Scope: ' + opts.scopedSelector);
         }
         lines.push('Mode: ' + (desktopSpoofEnabled ? 'Desktop(1280px)' : 'Mobile') +
             ' | Viewport: ' + vw + 'x' + vh +
@@ -1057,12 +1138,12 @@
 
         for (let i = 0; i < items.length; i++) {
             const it = items[i];
-            let desc = '[' + it.ref + '] ' + it.tag;
+            let desc = (it.isNew ? '*' : '') + '[' + it.ref + '] ' + it.tag;
             if (it.type) desc += '(' + it.type + ')';
             else if (it.fileTrigger) desc += '(file-trigger)';
             else if (it.role && it.role !== it.tag) desc += '(' + it.role + ')';
             if (it.label) desc += ' "' + it.label + '"';
-            if (it.badge) desc += ' badge="' + it.badge + '"';
+            if (it.context) desc += ' (in: "' + it.context + '")';
             if (it.accept) desc += ' accept="' + it.accept + '"';
             if (it.fileMultiple) desc += ' [multiple]';
             if (it.value !== undefined && it.value !== '') desc += ' value="' + it.value + '"';
@@ -1074,7 +1155,7 @@
             if (it.href) desc += ' -> ' + it.href;
             if (it.options && it.options.length > 0) desc += ' options=[' + it.options.join(', ') + ']';
             if (!it.inViewport) desc += ' [offscreen]';
-            if (options.includeCoords || showSom) {
+            if (opts.includeCoords) {
                 desc += ' @(' + it.box.x + ',' + it.box.y + ',' + it.box.width + 'x' + it.box.height + ')';
             }
             lines.push('  ' + desc);
@@ -1093,24 +1174,120 @@
             const remaining = totalCandidates - endIdx;
             lines.push('Notice: [COLLAPSED_ELEMENTS] ' + remaining + ' elements omitted (offset=' + offset + ', limit=' + limit + ', total=' + totalCandidates + '). Use observe(offset=' + endIdx + ') to view next slice, or observe(selector="...") to inspect a specific sub-tree.');
         }
-        if (budgetTruncated) {
-            lines.push('Notice: [SCAN_BUDGET_REACHED] DOM scan capped (' + visitedNodes + ' nodes) to keep page responsive. Use observe(selector="...") to inspect a specific container.');
+        if (opts.budgetTruncated) {
+            lines.push('Notice: [SCAN_BUDGET_REACHED] DOM scan capped (' + opts.visitedNodes + ' nodes) to keep page responsive. Use observe(selector="...") to inspect a specific container.');
         }
 
-        if (slicedText) {
+        if (opts.slicedText) {
             let textHeader = 'Page Text Excerpt';
-            if (totalTextChars > textLimit || textOffset > 0) {
-                textHeader += ' (chars ' + textOffset + '-' + Math.min(totalTextChars, textOffset + slicedText.length) + ' of ' + totalTextChars + ')';
+            if (opts.totalTextChars > opts.textLimit || opts.textOffset > 0) {
+                textHeader += ' (chars ' + opts.textOffset + '-' + Math.min(opts.totalTextChars, opts.textOffset + opts.slicedText.length) + ' of ' + opts.totalTextChars + ')';
             }
             textHeader += ':';
             lines.push(textHeader);
-            lines.push('  ' + slicedText);
-
-            if (textOffset + slicedText.length < totalTextChars) {
-                const remChars = totalTextChars - (textOffset + slicedText.length);
-                lines.push('  [... ' + remChars + ' chars remaining. Use observe(text_offset=' + (textOffset + slicedText.length) + ') to read more]');
+            const excerptLines = opts.slicedText.split('\n');
+            for (let li = 0; li < excerptLines.length; li++) {
+                if (excerptLines[li]) lines.push('  ' + excerptLines[li]);
+            }
+            if (opts.textOffset + opts.slicedText.length < opts.totalTextChars) {
+                const remChars = opts.totalTextChars - (opts.textOffset + opts.slicedText.length);
+                lines.push('  [... ' + remChars + ' chars remaining. Use observe(text_offset=' + (opts.textOffset + opts.slicedText.length) + ') to read more]');
             }
         }
+        return lines.join('\n');
+    }
+
+    function observe(options) {
+        cancelPendingSomRefresh();
+        options = options || {};
+        const offset = typeof options.offset === 'number' && options.offset >= 0 ? Math.floor(options.offset) : 0;
+        const limit = typeof options.limit === 'number' && options.limit > 0 ? Math.floor(options.limit) : 180;
+        const viewportOnly = options.viewportOnly !== undefined ? !!options.viewportOnly : false;
+        const marginPx = typeof options.marginPx === 'number' ? options.marginPx : 240;
+        const showSom = options.includeSom !== undefined ? !!options.includeSom : somEnabled;
+        const currentSig = JSON.stringify([viewportOnly, String(options.selector || '')]);
+
+        if (offset === 0 || currentSig !== lastObserveSignature) {
+            refMap = {};
+            refMetaMap = {};
+        }
+        lastObserveSignature = currentSig;
+
+        const hiddenSet = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+        const labelLookup = createLabelLookup(hiddenSet);
+        const maxNodes = (typeof options.maxNodes === 'number' && options.maxNodes > 0) ? Math.floor(options.maxNodes) : 8000;
+        const maxMs = (typeof options.maxMs === 'number' && options.maxMs > 0) ? options.maxMs : 220;
+
+        // Stage 1: Collect candidates
+        const resolved = resolveObserveRoot(options.selector);
+        const collected = collectCandidates(
+            resolved.rootNode, resolved.scopedSelector, viewportOnly, marginPx, maxNodes, maxMs, hiddenSet, labelLookup
+        );
+
+        // Stage 2: Global order-independent pruning
+        const pruned = pruneCandidates(collected.candidates);
+        const totalCandidates = pruned.length;
+
+        // Stage 3: Slice, allocate refs, disambiguate duplicate labels & tag new elements
+        const items = annotateAndSlice(pruned, offset, limit, hiddenSet);
+
+        try {
+            window.__refs = new Proxy(refMap, {
+                get: function(target, prop) {
+                    if (typeof prop !== 'string') return target[prop];
+                    const el = target[prop];
+                    if (el && el.isConnected) return el;
+                    const res = resolveTargetElement({ ref: prop });
+                    return res.ok ? res.el : undefined;
+                }
+            });
+            window.__refMeta = refMetaMap;
+        } catch (e) {}
+
+        clearSomOverlay();
+        const textOffset = typeof options.textOffset === 'number' && options.textOffset >= 0 ? Math.floor(options.textOffset) : 0;
+        const textLimit = typeof options.textLimit === 'number' && options.textLimit > 0 ? Math.floor(options.textLimit) : 1200;
+        const textCap = Math.max(textOffset + textLimit + 4096, 32768);
+        const effectiveTextCap = collected.budgetTruncated ? Math.min(textCap, textOffset + textLimit + 2048) : textCap;
+        const normalizedBodyText = document.body ? extractVisibleText(document.body, effectiveTextCap, hiddenSet, true) : '';
+        const totalTextChars = normalizedBodyText.length;
+        const slicedText = normalizedBodyText.slice(textOffset, textOffset + textLimit);
+
+        if (showSom) {
+            renderSomOverlay(items);
+        }
+
+        const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+        const vh = Math.round(window.innerHeight || document.documentElement.clientHeight || 0);
+        const vw = Math.round(window.innerWidth || document.documentElement.clientWidth || 0);
+        const scrollHeight = Math.round(Math.max(
+            document.body ? document.body.scrollHeight : 0,
+            document.documentElement ? document.documentElement.scrollHeight : 0,
+            vh
+        ));
+        const maxScroll = Math.max(scrollHeight - vh, 1);
+        const scrollPct = Math.min(100, Math.round((scrollY / maxScroll) * 100));
+
+        // Stage 4: Format compact LLM-ready outline
+        const compactText = formatSnapshotText({
+            items: items,
+            totalCandidates: totalCandidates,
+            offset: offset,
+            limit: limit,
+            scopedSelector: resolved.scopedSelector,
+            vw: vw,
+            vh: vh,
+            scrollY: scrollY,
+            scrollHeight: scrollHeight,
+            scrollPct: scrollPct,
+            budgetTruncated: collected.budgetTruncated,
+            visitedNodes: collected.visitedNodes,
+            slicedText: slicedText,
+            totalTextChars: totalTextChars,
+            textOffset: textOffset,
+            textLimit: textLimit,
+            includeCoords: !!(options.includeCoords || showSom)
+        });
 
         const vv = (typeof window !== 'undefined' && window.visualViewport) ? window.visualViewport : null;
         const vvWidth = (vv && vv.width) ? vv.width : vw;
@@ -1118,12 +1295,13 @@
         const vvOffsetLeft = (vv && typeof vv.offsetLeft === 'number') ? vv.offsetLeft : 0;
         const vvOffsetTop = (vv && typeof vv.offsetTop === 'number') ? vv.offsetTop : 0;
         const vvScale = (vv && typeof vv.scale === 'number') ? vv.scale : 1;
+        const endIdx = offset + items.length;
 
         return {
             ok: true,
             url: location.href,
             title: document.title || '',
-            scope: scopedSelector,
+            scope: resolved.scopedSelector,
             mode: desktopSpoofEnabled ? 'desktop' : 'mobile',
             revision: documentRevision,
             msSinceLastMutation: Date.now() - lastMutationTime,
@@ -1150,14 +1328,14 @@
                 remaining: Math.max(0, totalCandidates - endIdx),
                 hasMore: totalCandidates > endIdx
             },
-            budgetTruncated: budgetTruncated,
+            budgetTruncated: collected.budgetTruncated,
             textExcerpt: {
                 totalChars: totalTextChars,
                 offset: textOffset,
                 limit: textLimit,
                 hasMore: textOffset + slicedText.length < totalTextChars
             },
-            compactText: lines.join('\n')
+            compactText: compactText
         };
     }
 

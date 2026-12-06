@@ -7937,17 +7937,20 @@ public final class TestRunner {
         // 5. FaviconManager.ProbeSingleFlight: concurrent coalescing, distinct-key parallelism, waiter timeout
         final FaviconManager.ProbeSingleFlight<byte[]> sf = new FaviconManager.ProbeSingleFlight<byte[]>();
         final AtomicInteger execCount = new AtomicInteger(0);
+        final CountDownLatch allStarted = new CountDownLatch(4);
         final CountDownLatch enterCallable = new CountDownLatch(1);
         final CountDownLatch releaseCallable = new CountDownLatch(1);
         final byte[] sharedPayload = new byte[] { (byte) 0x89, 'P', 'N', 'G', 1, 2, 3 };
         final byte[][] results = new byte[4][];
         final CountDownLatch allDone = new CountDownLatch(4);
+        final Thread[] workers = new Thread[4];
 
         for (int i = 0; i < 4; i++) {
             final int idx = i;
             Thread t = new Thread(new Runnable() {
                 @Override
                 public void run() {
+                    allStarted.countDown();
                     results[idx] = sf.getOrRun("same.host", new Callable<byte[]>() {
                         @Override
                         public byte[] call() throws Exception {
@@ -7960,9 +7963,24 @@ public final class TestRunner {
                     allDone.countDown();
                 }
             });
+            workers[i] = t;
             t.start();
         }
+        assertTrue(allStarted.await(5, TimeUnit.SECONDS), "All 4 worker threads started");
         assertTrue(enterCallable.await(5, TimeUnit.SECONDS), "Owner entered single-flight callable");
+        long waitDeadline = System.currentTimeMillis() + 2000L;
+        while (System.currentTimeMillis() < waitDeadline) {
+            boolean allWaiting = true;
+            for (Thread w : workers) {
+                Thread.State st = w.getState();
+                if (st != Thread.State.WAITING && st != Thread.State.TIMED_WAITING) {
+                    allWaiting = false;
+                    break;
+                }
+            }
+            if (allWaiting) break;
+            Thread.sleep(5);
+        }
         releaseCallable.countDown();
         assertTrue(allDone.await(5, TimeUnit.SECONDS), "All 4 coalesced threads completed");
         assertEquals(Integer.valueOf(1), Integer.valueOf(execCount.get()), "Callable ran exactly once for 4 concurrent callers");
@@ -8276,12 +8294,13 @@ public final class TestRunner {
                 "compactLongUrl folds oversized query URLs cleanly: len=" + compactedUrl.length());
 
             String oldSnap = "=== [BROWSER ACTION: WAIT] ===\nURL: " + longUrlSb.toString()
-                + "\nInteractive Elements (2):\n  [e1] button \"Continue\"\nPage Text Excerpt:\nHello";
+                + "\nInteractive Elements (2):\n  [e1] button \"Continue\"\n  *[e2] button \"New\"\nPage Text Excerpt:\nHello";
             String compactedSnap = AcidAgentLoop.compactOldObservation(oldSnap);
             assertTrue(compactedSnap.contains("URL: https://accounts.google.com/signin/oauth/warning?authuser=0")
                 && compactedSnap.contains("...[+")
+                && !compactedSnap.contains("*[e2]")
                 && compactedSnap.length() < 500,
-                "compactOldObservation folds URL line in stale snapshots");
+                "compactOldObservation folds URL line and strips *[eN] lines in stale snapshots");
 
             // 5. WebAutomationDriver EVAL_SERIALIZER_JS folds inline data:*;base64, strings (including parameterized MIME types)
             String serJs = WebAutomationDriver.getEvalSerializerJsForTest();
