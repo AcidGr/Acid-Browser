@@ -889,4 +889,146 @@ console.log('✓ Case 19: observe() scan budget halts giant 5000-node tree deter
 }
 console.log('✓ Case 20: Explicit observe() cancels pending post-action SoM refresh timer');
 
-console.log('\n[TestBridgeBatch1] All 20 Batch-1/Batch-2 JS regression checks PASSED!\n');
+// Case 21: Priority overlay scan puts visible [role="dialog"] elements first (e1..eN) ahead of giant background DOM
+{
+    const prevQsa = global.document.querySelectorAll;
+    const bgButtons = [];
+    for (let i = 0; i < 30; i++) {
+        bgButtons.push(makeEl('button', {
+            id: 'bg_' + i,
+            text: 'Background ' + i,
+            rect: { left: 10, top: 10 + i * 20, width: 100, height: 24, right: 110, bottom: 34 + i * 20 }
+        }));
+    }
+    const dialogSendBtn = makeEl('button', {
+        id: 'dlg_send',
+        text: 'Send Now',
+        rect: { left: 100, top: 200, width: 100, height: 32, right: 200, bottom: 232 }
+    });
+    const dialogBox = makeEl('div', {
+        id: 'compose_dialog',
+        attrs: { role: 'dialog' },
+        rect: { left: 40, top: 80, width: 280, height: 320, right: 320, bottom: 400 },
+        children: [dialogSendBtn]
+    });
+    bodyEl.children = [...bgButtons, dialogBox];
+    global.document.querySelectorAll = (sel) => (sel.includes('role="dialog"') ? [dialogBox] : []);
+    try {
+        const obs = bridge.observe({ includeSom: false, maxNodes: 15 });
+        assert.strictEqual(obs.ok, true);
+        assert.strictEqual(obs.elements[0].ref, 'e1');
+        assert.strictEqual(obs.elements[0].label, 'Send Now', 'Dialog button must be promoted to e1 even under tight maxNodes cap');
+        const sendMatches = obs.elements.filter(e => e.label === 'Send Now');
+        assert.strictEqual(sendMatches.length, 1, 'Priority overlay elements must not be duplicated when walking body');
+    } finally {
+        bodyEl.children = [];
+        global.document.querySelectorAll = prevQsa;
+    }
+}
+console.log('✓ Case 21: Priority overlay scan promotes [role="dialog"] elements to e1+ without duplication');
+
+// Case 22: observe({ offset: 0 }) on 0-element page does NOT emit OFFSET_OUT_OF_BOUNDS, while offset > 0 still does
+{
+    bodyEl.children = [];
+    const obsZero = bridge.observe({ offset: 0, limit: 10, includeSom: false });
+    assert.strictEqual(obsZero.collapsed.total, 0);
+    assert.strictEqual(obsZero.compactText.includes('OFFSET_OUT_OF_BOUNDS'), false,
+        'offset=0 on 0-element page must not emit OFFSET_OUT_OF_BOUNDS false alarm');
+
+    const obsOob = bridge.observe({ offset: 5, limit: 10, includeSom: false });
+    assert.strictEqual(obsOob.compactText.includes('OFFSET_OUT_OF_BOUNDS'), true,
+        'offset>0 exceeding total elements must still emit OFFSET_OUT_OF_BOUNDS');
+}
+console.log('✓ Case 22: OFFSET_OUT_OF_BOUNDS suppressed for offset=0 on 0-element pages');
+
+// Case 23: observe({ selector }) skips hidden/empty first match and picks visible non-empty container
+{
+    const prevQsa = global.document.querySelectorAll;
+    const hiddenUl = makeEl('ul', {
+        id: 'empty_nav_ul',
+        style: { display: 'none' },
+        rect: { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 },
+        children: []
+    });
+    const optBtn = makeEl('button', {
+        id: 'gdrive_opt',
+        text: 'Google Drive OAuth2',
+        rect: { left: 20, top: 100, width: 180, height: 32, right: 200, bottom: 132 }
+    });
+    const visibleListbox = makeEl('div', {
+        id: 'real_listbox',
+        attrs: { role: 'listbox' },
+        rect: { left: 20, top: 80, width: 200, height: 220, right: 220, bottom: 300 },
+        children: [optBtn]
+    });
+    bodyEl.children = [hiddenUl, visibleListbox];
+    global.document.querySelectorAll = (sel) => (sel.includes('listbox') ? [hiddenUl, visibleListbox] : []);
+    try {
+        const obs = bridge.observe({ selector: '[role="listbox"], ul', includeSom: false });
+        assert.strictEqual(obs.ok, true);
+        assert.ok(obs.elements.some(e => e.label === 'Google Drive OAuth2'),
+            'observe(selector) skips hidden empty match and scans visible listbox container');
+    } finally {
+        bodyEl.children = [];
+        global.document.querySelectorAll = prevQsa;
+    }
+}
+console.log('✓ Case 23: observe(selector) picks visible non-empty container across multi-match selectors');
+
+// Case 24: wait(networkidle) completes on readyState='interactive' after >=1000ms DOM quiet, stays false on 'loading'
+{
+    const prevReadyDesc = Object.getOwnPropertyDescriptor(global.document, 'readyState');
+    const prevNow = Date.now;
+    let fakeNow = prevNow() + 10000;
+    Date.now = () => fakeNow;
+    let stateVal = 'loading';
+    Object.defineProperty(global.document, 'readyState', {
+        configurable: true,
+        get: () => stateVal
+    });
+    try {
+        // Trigger a mutation at fakeNow = 1000000
+        const initRes = bridge.checkCondition('networkidle', null, 300, true);
+        assert.strictEqual(initRes.satisfied, false, 'loading state must not satisfy networkidle');
+
+        stateVal = 'interactive';
+        fakeNow += 500; // < 1000ms
+        const tooEarly = bridge.checkCondition('networkidle', null, 300, false);
+        assert.strictEqual(tooEarly.satisfied, false, 'interactive state <1000ms must wait longer');
+
+        fakeNow += 700; // 1200ms elapsed since start and since last mutation
+        const settled = bridge.checkCondition('networkidle', null, 300, false);
+        assert.strictEqual(settled.satisfied, true, 'interactive state >=1000ms DOM quiet satisfies networkidle');
+    } finally {
+        Date.now = prevNow;
+        if (prevReadyDesc) Object.defineProperty(global.document, 'readyState', prevReadyDesc);
+        else delete global.document.readyState;
+    }
+}
+console.log('✓ Case 24: checkCondition(networkidle) unblocks on interactive after >=1000ms quiet');
+
+// Case 25: scroll('down') without targetRef falls back to largest visible overflowY=auto container when window is non-scrollable
+{
+    const scrollPane = makeEl('div', {
+        id: 'spa_scroll_pane',
+        style: { overflowY: 'auto' },
+        scrollHeight: 1500,
+        scrollTop: 0,
+        rect: { left: 0, top: 60, width: 360, height: 500, right: 360, bottom: 560 }
+    });
+    scrollPane.clientHeight = 500;
+    bodyEl.children = [scrollPane];
+    global.windowScrollCalls = [];
+    try {
+        const res = bridge.scroll('down', 0.5, null);
+        assert.strictEqual(res.ok, true);
+        assert.strictEqual(res.scrollY, 250, 'scroll(down) scrolls fallback overflowY=auto container by 50% of its clientHeight');
+        assert.strictEqual(scrollPane.scrollTop, 250);
+        assert.strictEqual(global.windowScrollCalls.length, 0, 'Must not call window.scrollBy when falling back to inner container');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 25: scroll(down) without targetRef falls back to largest visible scrollable container');
+
+console.log('\n[TestBridgeBatch1] All 25 Batch-1/Batch-2/Session-Optimization JS regression checks PASSED!\n');

@@ -309,9 +309,13 @@ public class WebAutomationDriver {
      * Shared in-page serializer: Element/NodeList/Map/Set/circular/function/BigInt/NaN safe.
      * Defines __acidSer(value, mode) -> JSON string payload.
      */
+    static String getEvalSerializerJsForTest() {
+        return EVAL_SERIALIZER_JS;
+    }
+
     private static final String EVAL_SERIALIZER_JS =
         "function __acidSer(v, mode){\n" +
-        "  var MAXD=6, MAXN=200, MAXS=100000;\n" +
+        "  var MAXD=6, MAXN=200, MAXS=24000;\n" +
         "  var path=[];\n" +
         "  function isEl(x){ return typeof Element!=='undefined' && x instanceof Element; }\n" +
         "  function isList(x){ return (typeof NodeList!=='undefined' && x instanceof NodeList) || (typeof HTMLCollection!=='undefined' && x instanceof HTMLCollection); }\n" +
@@ -328,7 +332,14 @@ public class WebAutomationDriver {
         "  }\n" +
         "  function conv(x,d){\n" +
         "    var t=typeof x;\n" +
-        "    if (x===null||t==='boolean'||t==='string') return x;\n" +
+        "    if (t==='string'){\n" +
+        "      if (x.length>256 && /^data:[^,]{1,64};base64,/i.test(x)){\n" +
+        "        var ci=x.indexOf(',');\n" +
+        "        return x.substring(0,ci+1)+'[base64 omitted: '+(x.length-ci-1)+' chars]';\n" +
+        "      }\n" +
+        "      return x;\n" +
+        "    }\n" +
+        "    if (x===null||t==='boolean') return x;\n" +
         "    if (t==='number') return isFinite(x)?x:String(x);\n" +
         "    if (t==='undefined') return null;\n" +
         "    if (t==='bigint') return x.toString()+'n';\n" +
@@ -1144,7 +1155,27 @@ public class WebAutomationDriver {
                 boolean domChanged = (revAfter > revBefore);
                 boolean urlChanged = !urlBefore.isEmpty() && !urlBefore.equals(urlAfter);
                 boolean focusChanged = !activeBefore.equals(activeAfter);
-                boolean effectChanged = domChanged || urlChanged || focusChanged;
+                boolean navStarted = isTargetTabLoading();
+                boolean effectChanged = domChanged || urlChanged || focusChanged || navStarted;
+                if (!effectChanged && !isMainLooper()) {
+                    try {
+                        Thread.sleep(180);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    String retryRaw = evaluateJsSync("(function(){ return JSON.stringify(window.__acidBridge.getState()); })()", 1500);
+                    if (retryRaw != null && retryRaw.startsWith("{")) {
+                        JSONObject retryState = new JSONObject(retryRaw);
+                        revAfter = retryState.optInt("revision", revAfter);
+                        urlAfter = retryState.optString("url", urlAfter);
+                        activeAfter = retryState.optString("activeTag", "") + "#" + retryState.optString("activeId", "");
+                    }
+                    domChanged = (revAfter > revBefore);
+                    urlChanged = !urlBefore.isEmpty() && !urlBefore.equals(urlAfter);
+                    focusChanged = !activeBefore.equals(activeAfter);
+                    navStarted = isTargetTabLoading();
+                    effectChanged = domChanged || urlChanged || focusChanged || navStarted;
+                }
                 String strategy = "ANDROID_NATIVE_MOTION_EVENT";
 
                 mHost.emitLog("[CLICK] [" + targetRef + "] \"" + label + "\" @(" +
@@ -1156,6 +1187,9 @@ public class WebAutomationDriver {
                 effect.put("dom_mutations", Math.max(0, revAfter - revBefore));
                 effect.put("url_changed", urlChanged);
                 effect.put("focus_changed", focusChanged);
+                if (navStarted) {
+                    effect.put("navigation_started", true);
+                }
 
                 hit.put("strategy", strategy);
                 hit.put("ref", targetRef);
@@ -1177,7 +1211,7 @@ public class WebAutomationDriver {
                     if (occluded) {
                         receipt.put("hint", "目标元素中心点被上层其他浮层或弹窗遮挡 (occluded=true)，请先关闭遮挡层");
                     } else {
-                        receipt.put("hint", "点击已派发，但页面未检测到DOM变动、URL变化或焦点切换 (effect.changed=false)，可能该元素无动作绑定或处于禁用状态");
+                        receipt.put("hint", "点击已派发，暂未检测到即时 DOM/URL 变动（可能是异步请求或延迟跳转；若预期会提交或跳转，请先用 wait 观察再决定是否重试）");
                     }
                 }
                 return receipt;
@@ -1404,6 +1438,11 @@ public class WebAutomationDriver {
             }
             return err;
         }
+    }
+
+    private boolean isTargetTabLoading() {
+        BrowserController.TabSession tab = mHost != null ? mHost.getTargetTab() : null;
+        return tab != null && tab.isLoading;
     }
 
     public boolean isTargetTabCongested() {

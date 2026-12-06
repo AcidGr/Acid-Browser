@@ -32,8 +32,24 @@ public class AcidSandboxTools {
 
     private static final String TAG = "AcidSandboxTools";
 
+    interface LocalImageEncoder {
+        AgentAttachmentHelper.EncodedImage encode(File file);
+    }
+
     private final BrowserController mController;
     private final File mWorkspaceDir;
+    private LocalImageEncoder mLocalImageEncoder = new LocalImageEncoder() {
+        @Override
+        public AgentAttachmentHelper.EncodedImage encode(File file) {
+            return AgentAttachmentHelper.encodeScaledImageForModel(file);
+        }
+    };
+
+    void setLocalImageEncoderForTest(LocalImageEncoder encoder) {
+        if (encoder != null) {
+            mLocalImageEncoder = encoder;
+        }
+    }
 
     public AcidSandboxTools(BrowserController controller) {
         this(controller, controller != null ? controller.getWorkspaceDir() : null);
@@ -177,12 +193,12 @@ public class AcidSandboxTools {
             @Override
             public JSONObject buildOpenAiSchema() throws Exception {
                 JSONObject readProps = new JSONObject();
-                readProps.put("file_path", prop("string", "Path to read (relative paths resolve inside the app sandbox workspace, e.g. 'notes.md' or 'userscripts/custom.user.js')."));
-                readProps.put("offset", prop("integer", "1-based starting line number (default 1)."));
-                readProps.put("limit", prop("integer", "Maximum number of lines to read (default 200)."));
+                readProps.put("file_path", prop("string", "Path to read (relative paths resolve inside the app sandbox workspace, e.g. 'notes.md', 'userscripts/custom.user.js', or 'images/photo.jpg')."));
+                readProps.put("offset", prop("integer", "1-based starting line number for text files (default 1)."));
+                readProps.put("limit", prop("integer", "Maximum number of lines to read for text files (default 200)."));
                 return makeTool(
                     "read",
-                    "Read a UTF-8 text file inside the sandbox workspace and return line-numbered content.",
+                    "Read a UTF-8 text file (line-numbered) or inspect a local raster image file (.jpg, .jpeg, .png, .webp, .gif, .bmp) directly inside the sandbox workspace.",
                     readProps,
                     new String[]{"file_path"}
                 );
@@ -190,7 +206,7 @@ public class AcidSandboxTools {
 
             @Override
             public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
-                return new ToolExecResult(host.executeReadTool(args), false);
+                return host.executeReadTool(args);
             }
         });
 
@@ -267,8 +283,8 @@ public class AcidSandboxTools {
                 bashProps.put("timeout_ms", prop("integer", "Timeout in milliseconds (default 20000)."));
                 return makeTool(
                     "bash",
-                    "Execute a shell command (`sh -c`) with working directory set to the Acid sandbox workspace (`" +
-                    "/data/user/0/com.acid.browser/files/acid_workspace`). Returns stdout, stderr, and exit code.",
+                    "Execute a shell command (Android `/system/bin/sh -c`). Working directory is already set to the Acid sandbox workspace (`" +
+                    "/data/user/0/com.acid.browser/files/acid_workspace`, no need to `cd`). Standard toybox utilities plus `curl`, `grep`, `sed`, `awk`, and `file` are available; `python3` and `node` are NOT installed. Returns stdout, stderr, and exit code.",
                     bashProps,
                     new String[]{"command"}
                 );
@@ -386,9 +402,11 @@ public class AcidSandboxTools {
         public final String imageMimeType;
         public final int imageWidth;
         public final int imageHeight;
+        public final String imageSource;
+        public final String imageLabel;
 
         public ToolExecResult(String outputText, boolean requestedTakeover) {
-            this(outputText, requestedTakeover, null, null, 0, 0);
+            this(outputText, requestedTakeover, null, null, 0, 0, null, null);
         }
 
         public ToolExecResult(
@@ -399,12 +417,28 @@ public class AcidSandboxTools {
             int imageWidth,
             int imageHeight
         ) {
+            this(outputText, requestedTakeover, imageBase64, imageMimeType, imageWidth, imageHeight,
+                (imageBase64 != null && !imageBase64.isEmpty()) ? "screenshot" : null, null);
+        }
+
+        public ToolExecResult(
+            String outputText,
+            boolean requestedTakeover,
+            String imageBase64,
+            String imageMimeType,
+            int imageWidth,
+            int imageHeight,
+            String imageSource,
+            String imageLabel
+        ) {
             this.outputText = outputText;
             this.requestedTakeover = requestedTakeover;
             this.imageBase64 = imageBase64;
             this.imageMimeType = imageMimeType;
             this.imageWidth = imageWidth;
             this.imageHeight = imageHeight;
+            this.imageSource = imageSource;
+            this.imageLabel = imageLabel;
         }
 
         public static ToolExecResult withImage(
@@ -414,7 +448,18 @@ public class AcidSandboxTools {
             int imageWidth,
             int imageHeight
         ) {
-            return new ToolExecResult(outputText, false, imageBase64, imageMimeType, imageWidth, imageHeight);
+            return new ToolExecResult(outputText, false, imageBase64, imageMimeType, imageWidth, imageHeight, "screenshot", null);
+        }
+
+        public static ToolExecResult withLocalImage(
+            String outputText,
+            String imageBase64,
+            String imageMimeType,
+            int imageWidth,
+            int imageHeight,
+            String imageLabel
+        ) {
+            return new ToolExecResult(outputText, false, imageBase64, imageMimeType, imageWidth, imageHeight, "local_file", imageLabel);
         }
     }
 
@@ -595,7 +640,7 @@ public class AcidSandboxTools {
                 sb.append("Page: ").append(cap.title).append("\n");
             }
             if (cap.url != null && !cap.url.isEmpty()) {
-                sb.append("URL: ").append(cap.url).append("\n");
+                sb.append("URL: ").append(AcidAgentLoop.compactLongUrl(cap.url, 260)).append("\n");
             }
             sb.append("Mode: ").append(f.desktopMode ? "Desktop" : "Mobile")
               .append(" | ImageSize: ").append(f.imageWidth).append("x").append(f.imageHeight)
@@ -670,7 +715,7 @@ public class AcidSandboxTools {
                     );
                 }
             }
-            Thread.sleep(80); // Let microtasks/DOM settle after click
+            Thread.sleep(150); // Let microtasks/DOM/navigation settle after click
             long dlWait = shouldPollForDownloadAfterAction("click", args, clickRes, isTargetTabLoading()) ? 300L : 0L;
             String dlNotice = awaitAndFormatDownloadNotice(dlBefore, dlWait);
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
@@ -1108,7 +1153,7 @@ public class AcidSandboxTools {
         }
     }
 
-    private JSONObject cleanReceipt(JSONObject r) {
+    private JSONObject cleanReceipt(JSONObject r, boolean dropRedundantUrl) {
         if (r == null) return null;
         try {
             JSONObject c = new JSONObject(r.toString());
@@ -1120,6 +1165,11 @@ public class AcidSandboxTools {
             c.remove("wait_satisfied");
             c.remove("checks");
             c.remove("target");
+            if (dropRedundantUrl) {
+                c.remove("url");
+            } else if (c.has("url")) {
+                c.put("url", AcidAgentLoop.compactLongUrl(c.optString("url", ""), 200));
+            }
             if (c.optBoolean("satisfied", false)) {
                 c.remove("last_check");
                 c.remove("quiet_ms");
@@ -1141,17 +1191,35 @@ public class AcidSandboxTools {
         }
     }
 
+    private static int findHeaderLineStart(String text, String prefix) {
+        if (text == null || prefix == null || text.isEmpty()) return -1;
+        if (text.startsWith(prefix)) return 0;
+        int nlIdx = text.indexOf("\n" + prefix);
+        return nlIdx >= 0 ? nlIdx + 1 : -1;
+    }
+
+    private static String compactObservationHeaderUrls(String compactText) {
+        int urlIdx = findHeaderLineStart(compactText, "URL: ");
+        if (urlIdx < 0) return compactText;
+        int lineEnd = compactText.indexOf('\n', urlIdx);
+        String rawUrl = (lineEnd >= 0) ? compactText.substring(urlIdx + 5, lineEnd) : compactText.substring(urlIdx + 5);
+        if (rawUrl.length() <= 260) return compactText;
+        String compacted = AcidAgentLoop.compactLongUrl(rawUrl, 260);
+        return compactText.substring(0, urlIdx + 5) + compacted + (lineEnd >= 0 ? compactText.substring(lineEnd) : "");
+    }
+
     private String formatObservationWithActionHeader(String actionTitle, JSONObject receipt, JSONObject obs) {
         StringBuilder sb = new StringBuilder();
         sb.append("=== [BROWSER ACTION: ").append(actionTitle).append("] ===\n");
+        String compact = obs != null ? obs.optString("compactText", "") : "";
+        boolean hasCompactUrl = findHeaderLineStart(compact, "URL: ") >= 0;
         if (receipt != null) {
-            JSONObject cleaned = cleanReceipt(receipt);
+            JSONObject cleaned = cleanReceipt(receipt, hasCompactUrl);
             sb.append("Receipt: ").append(cleaned.toString()).append("\n");
         }
         if (obs != null) {
-            String compact = obs.optString("compactText", "");
             if (!compact.isEmpty()) {
-                sb.append(compact);
+                sb.append(compactObservationHeaderUrls(compact));
             } else {
                 sb.append(obs.toString());
             }
@@ -1240,14 +1308,26 @@ public class AcidSandboxTools {
         }
     }
 
-    private String executeReadTool(JSONObject args) {
+    private String toWorkspaceDisplayPath(File f) {
+        if (f == null) return "";
+        try {
+            String wsPath = mWorkspaceDir.getCanonicalPath();
+            String fPath = f.getCanonicalPath();
+            if (fPath.startsWith(wsPath + File.separator)) {
+                return fPath.substring(wsPath.length() + 1).replace(File.separatorChar, '/');
+            }
+        } catch (Exception ignored) {}
+        return f.getName();
+    }
+
+    private ToolExecResult executeReadTool(JSONObject args) {
         String pathStr = args.optString("file_path", "");
         int offset = Math.max(1, args.optInt("offset", 1));
         int limit = Math.max(1, Math.min(2000, args.optInt("limit", 200)));
 
         File f = resolveSandboxFile(pathStr);
         if (f == null) {
-            return "Error: Access denied: path escapes sandbox workspace (" + pathStr + ")";
+            return new ToolExecResult("Error: Access denied: path escapes sandbox workspace (" + pathStr + ")", false);
         }
         if (f.exists() && f.isDirectory() && isInsideSkills(f) && mController != null && mController.getSkillManager() != null) {
             File resolved = mController.getSkillManager().resolveSkillFile(pathStr);
@@ -1256,12 +1336,44 @@ public class AcidSandboxTools {
             }
         }
         if (!f.exists() || !f.isFile()) {
-            return "Error: File not found: " + f.getAbsolutePath();
+            return new ToolExecResult("Error: File not found: " + f.getAbsolutePath(), false);
+        }
+        if (AgentAttachmentHelper.isRasterImageFile(null, f.getName())) {
+            if (f.length() > AgentAttachmentHelper.MAX_SINGLE_FILE_BYTES) {
+                return new ToolExecResult(
+                    "Error: Image file too large to inspect (" + AgentAttachmentHelper.formatFileSize(f.length()) + ").",
+                    false
+                );
+            }
+            AgentAttachmentHelper.EncodedImage encoded = mLocalImageEncoder.encode(f);
+            if (encoded == null || encoded.base64 == null || encoded.base64.isEmpty()) {
+                return new ToolExecResult(
+                    "Error: Failed to decode image file (" + f.getName() + ", "
+                        + AgentAttachmentHelper.formatFileSize(f.length())
+                        + "). It may be corrupted or not a valid image.",
+                    false
+                );
+            }
+            String relPath = toWorkspaceDisplayPath(f);
+            String info = "File: " + f.getAbsolutePath() + "\n"
+                + "Type: image (" + encoded.mimeType + ", " + AgentAttachmentHelper.formatFileSize(f.length())
+                + ", " + encoded.width + "x" + encoded.height + " px preview attached visually)";
+            return ToolExecResult.withLocalImage(
+                info,
+                encoded.base64,
+                encoded.mimeType,
+                encoded.width,
+                encoded.height,
+                relPath
+            );
         }
         if (AgentAttachmentHelper.isBinaryFile(f)) {
-            return "Error: Binary file cannot be read as UTF-8 text (" + f.getName() + ", "
-                + AgentAttachmentHelper.formatFileSize(f.length())
-                + "). Inspect it with `bash` or upload it onto a webpage via `browser(action='upload')`.";
+            return new ToolExecResult(
+                "Error: Binary file cannot be read as UTF-8 text (" + f.getName() + ", "
+                    + AgentAttachmentHelper.formatFileSize(f.length())
+                    + "). Inspect it with `bash` or upload it onto a webpage via `browser(action='upload')`.",
+                false
+            );
         }
         try {
             final int MAX_LINE_CHARS = 16384;
@@ -1328,9 +1440,9 @@ public class AcidSandboxTools {
                     }
                 }
             }
-            return sb.toString();
+            return new ToolExecResult(sb.toString(), false);
         } catch (Exception e) {
-            return "Error: reading file: " + e.getMessage();
+            return new ToolExecResult("Error: reading file: " + e.getMessage(), false);
         }
     }
 

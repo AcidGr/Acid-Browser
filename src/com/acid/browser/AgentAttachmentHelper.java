@@ -518,19 +518,25 @@ public final class AgentAttachmentHelper {
         } catch (Exception ignored) {}
     }
 
-    private static final class EncodedImage {
-        final String base64;
-        final int width;
-        final int height;
+    public static final class EncodedImage {
+        public final String base64;
+        public final int width;
+        public final int height;
+        public final String mimeType;
 
-        EncodedImage(String base64, int width, int height) {
+        public EncodedImage(String base64, int width, int height) {
+            this(base64, width, height, ScreenshotCaptureHelper.DEFAULT_MIME_TYPE);
+        }
+
+        public EncodedImage(String base64, int width, int height, String mimeType) {
             this.base64 = base64;
             this.width = width;
             this.height = height;
+            this.mimeType = (mimeType != null && !mimeType.isEmpty()) ? mimeType : ScreenshotCaptureHelper.DEFAULT_MIME_TYPE;
         }
     }
 
-    private static EncodedImage encodeScaledImageForModel(File imageFile) {
+    public static EncodedImage encodeScaledImageForModel(File imageFile) {
         if (imageFile == null || !imageFile.exists() || !imageFile.isFile()) return null;
         Bitmap decoded = null;
         Bitmap oriented = null;

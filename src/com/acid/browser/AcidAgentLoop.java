@@ -18,6 +18,7 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -48,6 +49,10 @@ public class AcidAgentLoop {
     }
 
     public static final int DEFAULT_MAX_LOOP_STEPS = 200;
+    public static final int MAX_RETAINED_IMAGES = 30;
+    public static final long MAX_RETAINED_IMAGE_BASE64_BYTES = 16L * 1024L * 1024L;
+    public static final int IMAGE_OFFLOAD_COUNT_QUANTUM = 10;
+    public static final long IMAGE_OFFLOAD_BYTES_QUANTUM = 8L * 1024L * 1024L;
 
     private final BrowserController mController;
     private final AcidSandboxTools mSandboxTools;
@@ -746,7 +751,7 @@ public class AcidAgentLoop {
         return "You are Acid Agent, an autonomous AI agent living natively inside the Acid Android Browser.\n" +
             "You have full access to 5 core tools inside the app:\n" +
             "1. `browser`: Inspect and control the live WebView (`observe`, `screenshot`, `navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `eval`, `upload`, `download`, `set_mode`, `tabs`, `back`, `reload`, `request_takeover`).\n" +
-            "2. `read`: Read files in your private sandbox workspace (`" + wsPath + "`).\n" +
+            "2. `read`: Read UTF-8 text files or inspect local raster image files (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`) visually in your private sandbox workspace (`" + wsPath + "`).\n" +
             "3. `write`: Create or overwrite files in the sandbox (including HTML reports, scraped data, or `userscripts/<name>.user.js` persistent browser features).\n" +
             "4. `edit`: Perform exact string replacements in sandbox files.\n" +
             "5. `bash`: Execute shell commands (`/system/bin/sh`) inside the sandbox workspace.\n\n" +
@@ -755,7 +760,7 @@ public class AcidAgentLoop {
             "- **Closed-Loop Web Navigation**: Every `browser` action (`navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `upload`, `set_mode`) automatically returns the updated page observation (`[e1..eN]` interactive element handles and text excerpt). Always inspect the returned `[eN]` handles before issuing your next click or fill.\n" +
             "- **Visual Screenshot Observation**: Call `browser(action='screenshot', som=true/false, save_path='...')` whenever you need to see the rendered page visually (charts, canvas, layout checks, image/CAPTCHA inspection, visual icons). Pass `som=true` to draw `[e1..eN]` labels strictly onto the returned screenshot image (without modifying the webpage). Pass optional `save_path` (`.png`/`.jpg`/`.jpeg` inside `acid_workspace/`) to save the exact same-resolution screenshot image to disk (for post-processing via `bash` and uploading via `browser(action='upload')`). After a screenshot, `browser(action='click', x=..., y=...)` automatically accepts pixel coordinates directly in the screenshot's dimensions (`coord_space='auto'`/`'screenshot'`) in both Mobile and Desktop modes.\n" +
             "- **Uploading Workspace Files**: To upload attachments onto a webpage, NEVER call `fill` on `input(file)`. Call `browser(action='upload', ref='e...', file_path='report.pdf')` (or `file_paths=['a.png', 'b.png']` for multi-file upload) targeting the `input(file)`, `label(file-trigger)`, or upload button. Only regular non-protected files inside `acid_workspace/` may be uploaded (protected config/state/homepage/userscripts/adblock/skills entries are denied).\n" +
-            "- **User Phone Attachments (`uploads/`)**: Files uploaded by the user in chat are copied into `uploads/` inside `acid_workspace/` (images also appear visually in multimodal prompts when present). Browse text/code files via `read` or `bash`, inspect or manipulate media/archives via `bash`, and upload any attached file onto a webpage via `browser(action='upload', file_path='uploads/...')`.\n" +
+            "- **User Phone Attachments & Local Images (`uploads/` / workspace)**: Files uploaded by the user in chat are copied into `uploads/` inside `acid_workspace/` (images also appear visually in multimodal prompts when present). Inspect text/code files OR local workspace image files directly via `read` (do NOT create temporary HTML files and screenshot them just to view local images), inspect or manipulate media/archives via `bash`, and upload any attached or saved file onto a webpage via `browser(action='upload', file_path='...')`.\n" +
             "- **Deterministic Waiting**: When interacting with dynamic SPAs, waiting for AJAX requests, or waiting for a confirmation message/selector, use `browser(action='wait', condition='stable'|'selector'|'text'|'gone'|'ms', ...)` instead of busy looping.\n" +
             "- **Desktop vs Mobile Identity**: If a mobile webpage blocks content, hides buttons, or forces app download banners, immediately call `browser(action='set_mode', mode='desktop')` to switch to 1280px PC mode.\n" +
             "- **Sandbox & Local Reports**: You can save scraped data, write local HTML pages into the workspace via `write`, and display them directly in the browser via `browser(action='navigate', url='workspace://report.html')`.\n" +
@@ -1025,6 +1030,10 @@ public class AcidAgentLoop {
                             imgMeta.put("mimeType", execRes.imageMimeType != null ? execRes.imageMimeType : ScreenshotCaptureHelper.DEFAULT_MIME_TYPE);
                             imgMeta.put("width", execRes.imageWidth);
                             imgMeta.put("height", execRes.imageHeight);
+                            imgMeta.put("source", execRes.imageSource != null ? execRes.imageSource : "screenshot");
+                            if (execRes.imageLabel != null && !execRes.imageLabel.isEmpty()) {
+                                imgMeta.put("label", execRes.imageLabel);
+                            }
                             turnImages.add(imgMeta);
                         }
                         executedToolCount = i + 1;
@@ -1051,6 +1060,7 @@ public class AcidAgentLoop {
 
                 if (!takeoverTriggered && !mStopRequested && mRunGeneration.get() == runGen
                     && executedToolCount == toolCalls.length() && !turnImages.isEmpty()) {
+                    hasAttachedVisionImages = true;
                     appendTurnScreenshotMessages(session, turnImages, mSessionStore);
                 }
 
@@ -1283,17 +1293,11 @@ public class AcidAgentLoop {
 
         Object lock = sessionStore != null ? sessionStore : session;
         synchronized (lock) {
-            // Compact any previously stored browser screenshot messages so session JSON stays compact on disk,
-            // while preserving user-uploaded multimodal image attachments in the active conversation.
-            for (int i = 0; i < session.apiMessages.size(); i++) {
-                JSONObject existing = session.apiMessages.get(i);
-                if (isBrowserScreenshotMessage(existing)) {
-                    try {
-                        existing.put("content", "[Earlier browser screenshot omitted]");
-                    } catch (Exception ignored) {}
-                }
-            }
+            // Retain all multimodal images during normal sessions so KV-cache prefixes stay intact
+            // and multiple workspace/viewport images can be compared directly; only offload oldest
+            // batches in chunks if extreme limits (30 images / 16 MiB Base64) are exceeded.
             session.apiMessages.add(imgMsg);
+            offloadExcessImagesInPlace(session.apiMessages);
             if (sessionStore != null) {
                 sessionStore.saveSession(session);
             }
@@ -1304,16 +1308,54 @@ public class AcidAgentLoop {
         if (images == null || images.isEmpty()) return null;
         try {
             JSONArray parts = new JSONArray();
-            JSONObject first = images.get(0);
-            int w = first != null ? first.optInt("width", 0) : 0;
-            int h = first != null ? first.optInt("height", 0) : 0;
+            boolean allLocalFiles = true;
+            JSONObject firstScreenshot = null;
+            List<String> localLabels = new ArrayList<String>();
+            for (JSONObject img : images) {
+                if (img == null) continue;
+                String src = img.optString("source", "screenshot");
+                if (!"local_file".equals(src)) {
+                    allLocalFiles = false;
+                    if (firstScreenshot == null) {
+                        firstScreenshot = img;
+                    }
+                } else {
+                    String lbl = img.optString("label", "");
+                    int iw = img.optInt("width", 0);
+                    int ih = img.optInt("height", 0);
+                    if (!lbl.isEmpty()) {
+                        localLabels.add(iw > 0 && ih > 0 ? (lbl + " (" + iw + "x" + ih + " px)") : lbl);
+                    } else if (iw > 0 && ih > 0) {
+                        localLabels.add(iw + "x" + ih + " px");
+                    }
+                }
+            }
+
+            JSONObject refShot = firstScreenshot != null ? firstScreenshot : images.get(0);
+            int w = refShot != null ? refShot.optInt("width", 0) : 0;
+            int h = refShot != null ? refShot.optInt("height", 0) : 0;
             JSONObject intro = new JSONObject();
             intro.put("type", "text");
-            intro.put("text", w > 0 && h > 0
-                ? "[Attached Screenshot] Image resolution is " + w + "x" + h
-                    + " px. Use ref='eN' when SoM marks are drawn, or pass click(x, y) in this image's [0.."
-                    + w + ", 0.." + h + "] pixel coordinates."
-                : "[Attached Screenshot] Inspect this viewport image for visual context.");
+            if (allLocalFiles) {
+                StringBuilder lb = new StringBuilder("[Tool Image] Inspect the attached workspace image(s) visually.");
+                if (!localLabels.isEmpty()) {
+                    lb.append("\n");
+                    for (int i = 0; i < localLabels.size(); i++) {
+                        lb.append(i + 1).append(". ").append(localLabels.get(i)).append("\n");
+                    }
+                }
+                intro.put("text", lb.toString().trim());
+            } else {
+                String baseText = w > 0 && h > 0
+                    ? "[Attached Screenshot] Image resolution is " + w + "x" + h
+                        + " px. Use ref='eN' when SoM marks are drawn, or pass click(x, y) in this image's [0.."
+                        + w + ", 0.." + h + "] pixel coordinates."
+                    : "[Attached Screenshot] Inspect this viewport image for visual context.";
+                if (!localLabels.isEmpty()) {
+                    baseText += "\nAlso attached workspace image(s): " + String.join(", ", localLabels);
+                }
+                intro.put("text", baseText);
+            }
             parts.put(intro);
 
             for (JSONObject img : images) {
@@ -1342,6 +1384,149 @@ public class AcidAgentLoop {
     public static boolean isBrowserScreenshotMessage(JSONObject msg) {
         if (!isMultimodalImageMessage(msg)) return false;
         return extractMessageText(msg).startsWith("[Attached Screenshot]");
+    }
+
+    public static boolean isToolImageMessage(JSONObject msg) {
+        if (!isMultimodalImageMessage(msg)) return false;
+        return extractMessageText(msg).startsWith("[Tool Image]");
+    }
+
+    private static final class RetainedImageEntry {
+        final int index;
+        final int imageCount;
+        final long bytes;
+
+        RetainedImageEntry(int index, int imageCount, long bytes) {
+            this.index = index;
+            this.imageCount = imageCount;
+            this.bytes = bytes;
+        }
+    }
+
+    private static int countImageParts(JSONObject msg) {
+        if (msg == null) return 0;
+        Object raw = msg.opt("content");
+        if (!(raw instanceof JSONArray)) return 0;
+        JSONArray arr = (JSONArray) raw;
+        int count = 0;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject part = arr.optJSONObject(i);
+            if (part != null && "image_url".equals(part.optString("type"))) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static long measureImageBase64Bytes(JSONObject msg) {
+        if (msg == null) return 0L;
+        Object raw = msg.opt("content");
+        if (!(raw instanceof JSONArray)) return 0L;
+        JSONArray arr = (JSONArray) raw;
+        long total = 0L;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject part = arr.optJSONObject(i);
+            if (part != null && "image_url".equals(part.optString("type"))) {
+                JSONObject imgObj = part.optJSONObject("image_url");
+                if (imgObj != null) {
+                    total += imgObj.optString("url", "").length();
+                }
+            }
+        }
+        return total;
+    }
+
+    public static String buildOffloadedImagePlaceholder(JSONObject msg) {
+        if (isToolImageMessage(msg)) {
+            String text = extractMessageText(msg);
+            int nl = text.indexOf('\n');
+            if (nl >= 0) {
+                String labelLines = text.substring(nl + 1).trim();
+                if (!labelLines.isEmpty()) {
+                    return "[Earlier workspace image omitted to fit request image limits:\n" + labelLines + "]";
+                }
+            }
+            return "[Earlier workspace image omitted to fit request image limits]";
+        }
+        if (isBrowserScreenshotMessage(msg)) {
+            return "[Earlier browser screenshot omitted to fit request image limits]";
+        }
+        String userText = extractMessageText(msg);
+        String note = "[Earlier attached user image omitted to fit request image limits; original file remains in workspace uploads/]";
+        return userText.isEmpty() ? note : (userText + "\n\n" + note);
+    }
+
+    public static Set<Integer> computeImageOffloadIndices(
+        List<JSONObject> messages,
+        int maxImages,
+        long maxBytes,
+        int countQuantum,
+        long bytesQuantum
+    ) {
+        if (messages == null || messages.isEmpty()) {
+            return Collections.emptySet();
+        }
+        List<RetainedImageEntry> entries = new ArrayList<RetainedImageEntry>();
+        int totalImages = 0;
+        long totalBytes = 0L;
+        for (int i = 0; i < messages.size(); i++) {
+            JSONObject m = messages.get(i);
+            if (!isMultimodalImageMessage(m)) continue;
+            int count = countImageParts(m);
+            long bytes = measureImageBase64Bytes(m);
+            entries.add(new RetainedImageEntry(i, count, bytes));
+            totalImages += count;
+            totalBytes += bytes;
+        }
+        if (entries.size() <= 1 || (totalImages <= maxImages && totalBytes <= maxBytes)) {
+            return Collections.emptySet();
+        }
+
+        int safeCountQuantum = Math.max(1, countQuantum);
+        long safeBytesQuantum = Math.max(1L, bytesQuantum);
+        int excessImages = Math.max(0, totalImages - maxImages);
+        long excessBytes = Math.max(0L, totalBytes - maxBytes);
+        int targetRemoveImages = excessImages == 0 ? 0
+            : ((excessImages + safeCountQuantum - 1) / safeCountQuantum) * safeCountQuantum;
+        long targetRemoveBytes = excessBytes == 0L ? 0L
+            : ((excessBytes + safeBytesQuantum - 1L) / safeBytesQuantum) * safeBytesQuantum;
+
+        Set<Integer> offloadSet = new HashSet<Integer>();
+        int removedImages = 0;
+        long removedBytes = 0L;
+        // Always spare the latest multimodal image message (entries.size() - 1).
+        for (int k = 0; k < entries.size() - 1; k++) {
+            if (removedImages >= targetRemoveImages && removedBytes >= targetRemoveBytes) {
+                break;
+            }
+            RetainedImageEntry entry = entries.get(k);
+            offloadSet.add(entry.index);
+            removedImages += entry.imageCount;
+            removedBytes += entry.bytes;
+        }
+        return offloadSet;
+    }
+
+    public static int offloadExcessImagesInPlace(List<JSONObject> messages) {
+        Set<Integer> offloadSet = computeImageOffloadIndices(
+            messages,
+            MAX_RETAINED_IMAGES,
+            MAX_RETAINED_IMAGE_BASE64_BYTES,
+            IMAGE_OFFLOAD_COUNT_QUANTUM,
+            IMAGE_OFFLOAD_BYTES_QUANTUM
+        );
+        if (offloadSet.isEmpty()) return 0;
+        int offloaded = 0;
+        for (Integer idx : offloadSet) {
+            if (idx == null || idx < 0 || idx >= messages.size()) continue;
+            JSONObject msg = messages.get(idx);
+            if (msg == null) continue;
+            try {
+                msg.put("content", buildOffloadedImagePlaceholder(msg));
+                offloaded++;
+            } catch (Exception ignored) {}
+        }
+        return offloaded;
     }
 
     public static boolean isMultimodalImageMessage(JSONObject msg) {
@@ -1396,23 +1581,17 @@ public class AcidAgentLoop {
             return new ArrayList<JSONObject>();
         }
 
-        // 1. Identify DOM observations (with Interactive Elements), multimodal screenshots, user images, and oversized (>8192 chars) non-DOM tool outputs.
+        // 1. Identify DOM observations (with Interactive Elements), oversized (>8192 chars) non-DOM tool outputs,
+        //    and overflow image messages when high-watermark budgets are exceeded.
         List<Integer> domObsIndices = new ArrayList<Integer>();
         List<Integer> nonDomGiantIndices = new ArrayList<Integer>();
-        List<Integer> screenshotIndices = new ArrayList<Integer>();
-        List<Integer> userImageIndices = new ArrayList<Integer>();
         for (int i = 0; i < apiMessages.size(); i++) {
             JSONObject m = apiMessages.get(i);
             if (m == null) continue;
-            String role = m.optString("role");
             if (isMultimodalImageMessage(m)) {
-                if (isBrowserScreenshotMessage(m)) {
-                    screenshotIndices.add(i);
-                } else {
-                    userImageIndices.add(i);
-                }
                 continue;
             }
+            String role = m.optString("role");
             String content = extractMessageText(m);
             if ("tool".equals(role)) {
                 if (content.contains("Interactive Elements (")) {
@@ -1429,51 +1608,47 @@ public class AcidAgentLoop {
         // - The latest DOM observation (last in domObsIndices) MUST NEVER be pruned under any circumstances!
         // - Keep at least the last 3 DOM observations intact so pagination slices (offset=0, offset=180, offset=360) co-exist.
         // - Keep at least the last 2 oversized non-DOM tool outputs intact; compact older >8192 non-DOM outputs via DSH head/tail trimming.
-        // - Keep ONLY the latest 1 browser screenshot intact, plus the latest 2 user-attached image messages intact;
-        //   older user image turns preserve their text content while omitting image payloads.
+        // - Retain all multimodal images under normal budgets (30 images / 16 MiB Base64); when exceeded, offload the oldest chunk
+        //   via quantum offload while sparing the latest image message.
         int domKeepThreshold = domObsIndices.size() > 3
             ? domObsIndices.get(domObsIndices.size() - 3)
             : -1;
         int nonDomKeepThreshold = nonDomGiantIndices.size() > 2
             ? nonDomGiantIndices.get(nonDomGiantIndices.size() - 2)
             : -1;
-        int screenshotKeepThreshold = screenshotIndices.size() > 1
-            ? screenshotIndices.get(screenshotIndices.size() - 1)
-            : -1;
-        int userImageKeepThreshold = userImageIndices.size() > 2
-            ? userImageIndices.get(userImageIndices.size() - 2)
-            : -1;
+        Set<Integer> imageOffloadSet = computeImageOffloadIndices(
+            apiMessages,
+            MAX_RETAINED_IMAGES,
+            MAX_RETAINED_IMAGE_BASE64_BYTES,
+            IMAGE_OFFLOAD_COUNT_QUANTUM,
+            IMAGE_OFFLOAD_BYTES_QUANTUM
+        );
 
         Set<Integer> domIndicesSet = new HashSet<Integer>(domObsIndices);
         Set<Integer> nonDomGiantSet = new HashSet<Integer>(nonDomGiantIndices);
-        Set<Integer> screenshotIndicesSet = new HashSet<Integer>(screenshotIndices);
-        Set<Integer> userImageIndicesSet = new HashSet<Integer>(userImageIndices);
         int latestDomIndex = !domObsIndices.isEmpty() ? domObsIndices.get(domObsIndices.size() - 1) : -1;
 
         List<JSONObject> result = new ArrayList<JSONObject>(apiMessages.size());
         for (int i = 0; i < apiMessages.size(); i++) {
             JSONObject orig = apiMessages.get(i);
             if (orig == null) continue;
-            if (screenshotKeepThreshold >= 0 && i < screenshotKeepThreshold && screenshotIndicesSet.contains(i)) {
+            if (imageOffloadSet.contains(i)) {
                 try {
-                    result.add(copyMessageWithContent(orig, "[Earlier browser screenshot omitted to preserve context]"));
+                    result.add(copyMessageWithContent(orig, buildOffloadedImagePlaceholder(orig)));
                 } catch (Exception e) {
                     result.add(orig);
                 }
                 continue;
             }
-            if (userImageKeepThreshold >= 0 && i < userImageKeepThreshold && userImageIndicesSet.contains(i)) {
-                try {
-                    String userText = extractMessageText(orig);
-                    String note = "[Earlier attached user image omitted from context; original file remains in workspace uploads/]";
-                    result.add(copyMessageWithContent(orig, userText.isEmpty() ? note : (userText + "\n\n" + note)));
-                } catch (Exception e) {
-                    result.add(orig);
-                }
+            if (isMultimodalImageMessage(orig)) {
+                result.add(orig);
                 continue;
             }
             boolean shouldCompactDom = domKeepThreshold >= 0 && i < domKeepThreshold && domIndicesSet.contains(i) && i != latestDomIndex;
-            boolean shouldCompactGiantNonDom = nonDomKeepThreshold >= 0 && i < nonDomKeepThreshold && nonDomGiantSet.contains(i);
+            int distanceFromTail = apiMessages.size() - 1 - i;
+            boolean shouldCompactGiantNonDom = nonDomGiantSet.contains(i)
+                && i != apiMessages.size() - 1
+                && ((nonDomKeepThreshold >= 0 && i < nonDomKeepThreshold) || distanceFromTail > 12);
             if (shouldCompactDom || shouldCompactGiantNonDom) {
                 try {
                     String full = extractMessageText(orig);
@@ -1517,6 +1692,23 @@ public class AcidAgentLoop {
         return arr;
     }
 
+    public static String compactLongUrl(String url, int maxLen) {
+        if (url == null || maxLen <= 24 || url.length() <= maxLen) return url;
+        int qIdx = url.indexOf('?');
+        if (qIdx >= 0 && qIdx + 16 < maxLen) {
+            int keepQuery = Math.max(24, maxLen - qIdx - 22);
+            int cut = Math.min(url.length(), qIdx + 1 + keepQuery);
+            int omitted = url.length() - cut;
+            if (omitted > 16) {
+                return url.substring(0, cut) + "...[+" + omitted + " chars]";
+            }
+        }
+        int cut = Math.max(16, maxLen - 20);
+        int omitted = url.length() - cut;
+        if (omitted <= 16) return url;
+        return url.substring(0, cut) + "...[+" + omitted + " chars]";
+    }
+
     public static String compactOldObservation(String full) {
         if (full == null || full.length() < 100) return full;
 
@@ -1540,6 +1732,26 @@ public class AcidAgentLoop {
         int keptLines = 0;
 
         for (String line : lines) {
+            if (line.startsWith("URL: ")) {
+                sb.append("URL: ").append(compactLongUrl(line.substring(5), 180)).append("\n");
+                continue;
+            }
+            if (line.startsWith("Receipt: ") && line.length() > 400) {
+                try {
+                    JSONObject rec = new JSONObject(line.substring("Receipt: ".length()));
+                    if (rec.has("url")) {
+                        rec.put("url", compactLongUrl(rec.optString("url", ""), 140));
+                    }
+                    String recStr = rec.toString();
+                    if (recStr.length() > 400) {
+                        recStr = recStr.substring(0, 360) + "...[truncated]";
+                    }
+                    sb.append("Receipt: ").append(recStr).append("\n");
+                } catch (Exception ignored) {
+                    sb.append(line.substring(0, 360)).append("...[truncated]\n");
+                }
+                continue;
+            }
             if (line.startsWith("Interactive Elements (")) {
                 insideElements = true;
                 try {

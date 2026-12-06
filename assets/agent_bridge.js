@@ -660,10 +660,11 @@
             return false;
         }
 
-        function walk(node, activeParent, frameOffsetX, frameOffsetY, pointerCapturedByAncestor) {
+        function walk(node, activeParent, frameOffsetX, frameOffsetY, pointerCapturedByAncestor, skipSet) {
             if (!node || budgetTruncated) return;
             if (node.nodeType !== Node.ELEMENT_NODE) return;
             if (node.id === SOM_OVERLAY_ID) return;
+            if (skipSet && skipSet.has(node)) return;
 
             visitedNodes++;
             if (visitedNodes > maxNodes || ((visitedNodes & 63) === 0 && (Date.now() - scanStartMs) > maxMs)) {
@@ -853,7 +854,7 @@
             if (shadow && shadow.children) {
                 for (let s = 0; s < shadow.children.length; s++) {
                     if (budgetTruncated) break;
-                    walk(shadow.children[s], nextParent, fx, fy, nextPointerCaptured);
+                    walk(shadow.children[s], nextParent, fx, fy, nextPointerCaptured, skipSet);
                 }
             }
 
@@ -864,7 +865,7 @@
                     if (doc && doc.body) {
                         const cl = typeof el.clientLeft === 'number' ? el.clientLeft : 0;
                         const ct = typeof el.clientTop === 'number' ? el.clientTop : 0;
-                        walk(doc.body, nextParent, rect.left + cl, rect.top + ct, false);
+                        walk(doc.body, nextParent, rect.left + cl, rect.top + ct, false, skipSet);
                     }
                 } catch (e) {}
             }
@@ -873,9 +874,69 @@
             if (children) {
                 for (let i = 0; i < children.length; i++) {
                     if (budgetTruncated) break;
-                    walk(children[i], nextParent, fx, fy, nextPointerCaptured);
+                    walk(children[i], nextParent, fx, fy, nextPointerCaptured, skipSet);
                 }
             }
+        }
+
+        function isOverlayElementMatch(el) {
+            if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+            const tag = (el.tagName || '').toLowerCase();
+            if (tag === 'dialog' && el.hasAttribute && el.hasAttribute('open')) return true;
+            const role = el.getAttribute ? (el.getAttribute('role') || '').toLowerCase().trim() : '';
+            if (role === 'dialog' || role === 'alertdialog') return true;
+            const cls = typeof el.className === 'string'
+                ? el.className
+                : (el.getAttribute ? (el.getAttribute('class') || '') : '');
+            if (cls && /(^|\s)(cdk-overlay-pane|ant-modal-wrap|ant-select-dropdown)(\s|$)/.test(cls)) {
+                return true;
+            }
+            return false;
+        }
+
+        function findPriorityOverlays() {
+            const found = [];
+            if (!document || typeof document.querySelectorAll !== 'function') return found;
+            let rawList = null;
+            try {
+                rawList = document.querySelectorAll(
+                    'dialog[open], [role="dialog"], [role="alertdialog"], .cdk-overlay-pane, .ant-modal-wrap, .ant-select-dropdown'
+                );
+            } catch (e) {
+                return found;
+            }
+            if (!rawList || rawList.length === 0) return found;
+            const visible = [];
+            for (let i = 0; i < rawList.length; i++) {
+                const el = rawList[i];
+                if (!el || el.isConnected === false || !isOverlayElementMatch(el)) continue;
+                if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') continue;
+                try {
+                    const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) ? el.ownerDocument.defaultView : window;
+                    const style = (ownerWin && typeof ownerWin.getComputedStyle === 'function' ? ownerWin : window).getComputedStyle(el);
+                    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) <= 0.02) continue;
+                    const r = el.getBoundingClientRect();
+                    if (!r || r.width < 20 || r.height < 20) continue;
+                    visible.push(el);
+                } catch (ignored) {}
+            }
+            // Deduplicate nested overlay containers (keep outer overlay root) and prioritize topmost (last in DOM)
+            for (let i = visible.length - 1; i >= 0; i--) {
+                const cand = visible[i];
+                let containedByOther = false;
+                for (let j = 0; j < visible.length; j++) {
+                    if (i === j) continue;
+                    const other = visible[j];
+                    if (other.contains && other.contains(cand)) {
+                        containedByOther = true;
+                        break;
+                    }
+                }
+                if (!containedByOther) {
+                    found.push(cand);
+                }
+            }
+            return found;
         }
 
         let rootNode = document.body;
@@ -883,16 +944,52 @@
         if (options.selector || options.scope) {
             try {
                 const sel = (options.selector || options.scope).trim();
-                const matched = document.querySelector(sel);
-                if (matched) {
-                    rootNode = matched;
+                const matches = typeof document.querySelectorAll === 'function'
+                    ? document.querySelectorAll(sel)
+                    : (document.querySelector(sel) ? [document.querySelector(sel)] : []);
+                if (matches && matches.length > 0) {
+                    let bestVisibleNonEmpty = null;
+                    let bestVisible = null;
+                    for (let m = 0; m < matches.length; m++) {
+                        const cand = matches[m];
+                        if (!cand) continue;
+                        try {
+                            const cWin = (cand.ownerDocument && cand.ownerDocument.defaultView) ? cand.ownerDocument.defaultView : window;
+                            const cStyle = (cWin && typeof cWin.getComputedStyle === 'function' ? cWin : window).getComputedStyle(cand);
+                            const cRect = cand.getBoundingClientRect ? cand.getBoundingClientRect() : null;
+                            const isVis = cStyle && cStyle.display !== 'none' && cStyle.visibility !== 'hidden'
+                                && cRect && cRect.width > 0 && cRect.height > 0;
+                            if (isVis) {
+                                if (!bestVisible) bestVisible = cand;
+                                const hasContent = (cand.children && cand.children.length > 0)
+                                    || extractVisibleText(cand, 20, null).length > 0;
+                                if (hasContent) {
+                                    bestVisibleNonEmpty = cand;
+                                    break;
+                                }
+                            }
+                        } catch (ignored) {}
+                    }
+                    rootNode = bestVisibleNonEmpty || bestVisible || matches[0];
                     scopedSelector = sel;
                 }
             } catch (e) {}
         }
 
         if (rootNode) {
-            walk(rootNode, null, 0, 0, false);
+            let skipOverlaySet = null;
+            if (!scopedSelector && rootNode === document.body) {
+                const priorityOverlays = findPriorityOverlays();
+                if (priorityOverlays.length > 0) {
+                    skipOverlaySet = new Set(priorityOverlays);
+                    for (let o = 0; o < priorityOverlays.length && !budgetTruncated; o++) {
+                        walk(priorityOverlays[o], null, 0, 0, false, null);
+                    }
+                }
+            }
+            if (!budgetTruncated) {
+                walk(rootNode, null, 0, 0, false, skipOverlaySet);
+            }
         }
 
         // Expose self-healing window.__refs for direct access via eval
@@ -983,7 +1080,7 @@
             lines.push('  ' + desc);
         }
 
-        if (totalCandidates <= offset) {
+        if (offset > 0 && totalCandidates <= offset) {
             const isMobile = !desktopSpoofEnabled && vw < 600;
             let outNotice = 'Notice: [OFFSET_OUT_OF_BOUNDS] offset=' + offset + ' exceeds total elements (' + totalCandidates + '). ';
             if (isMobile) {
@@ -1821,6 +1918,47 @@
         };
     }
 
+    function findLargestScrollableContainer(vh) {
+        if (!document || !document.body) return null;
+        const queue = [document.body];
+        let visited = 0;
+        let best = null;
+        let bestArea = 0;
+        while (queue.length > 0 && visited < 2000) {
+            const el = queue.shift();
+            if (!el || el.nodeType !== Node.ELEMENT_NODE) continue;
+            visited++;
+            if (el !== document.body && el.id !== SOM_OVERLAY_ID) {
+                try {
+                    const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) ? el.ownerDocument.defaultView : window;
+                    const style = (ownerWin && typeof ownerWin.getComputedStyle === 'function' ? ownerWin : window).getComputedStyle(el);
+                    if (!style || style.display === 'none' || style.visibility === 'hidden') continue;
+                    const oy = (style.overflowY || '').toLowerCase();
+                    if (oy === 'auto' || oy === 'scroll') {
+                        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                        const rw = rect ? rect.width : 0;
+                        const rh = rect ? rect.height : 0;
+                        const ch = (typeof el.clientHeight === 'number' && el.clientHeight > 0) ? el.clientHeight : Math.round(rh);
+                        if (rw >= 100 && rh >= 100 && typeof el.scrollHeight === 'number' && el.scrollHeight > ch + 8) {
+                            const area = rw * Math.min(rh, vh || rh);
+                            if (area > bestArea) {
+                                bestArea = area;
+                                best = el;
+                            }
+                        }
+                    }
+                } catch (ignored) {}
+            }
+            const children = el.children;
+            if (children) {
+                for (let i = 0; i < children.length; i++) {
+                    queue.push(children[i]);
+                }
+            }
+        }
+        return best;
+    }
+
     // 12. Page & Container Scroll
     function scroll(direction, amount, targetRef) {
         const dir = (direction || 'down').toLowerCase();
@@ -1844,10 +1982,27 @@
         const vh = window.innerHeight || 640;
         const vw = window.innerWidth || 360;
 
+        if (!targetRef && (dir === 'down' || dir === 'up' || dir === 'top' || dir === 'bottom')) {
+            const docEl = document.documentElement;
+            const docScrollH = Math.max(
+                docEl ? docEl.scrollHeight : 0,
+                document.body ? document.body.scrollHeight : 0
+            );
+            if (docScrollH <= vh + 4) {
+                const fallback = findLargestScrollableContainer(vh);
+                if (fallback) {
+                    container = fallback;
+                }
+            }
+        }
+
+        const stepH = container === window
+            ? vh
+            : Math.min(vh, (typeof container.clientHeight === 'number' && container.clientHeight > 0) ? container.clientHeight : vh);
         let dx = 0;
         let dy = 0;
-        if (dir === 'down') dy = Math.round(vh * factor);
-        else if (dir === 'up') dy = -Math.round(vh * factor);
+        if (dir === 'down') dy = Math.round(stepH * factor);
+        else if (dir === 'up') dy = -Math.round(stepH * factor);
         else if (dir === 'right') dx = Math.round(vw * factor);
         else if (dir === 'left') dx = -Math.round(vw * factor);
         else if (dir === 'top') {
@@ -1946,7 +2101,11 @@
         }
 
         if (cond === 'networkidle' || cond === 'load' || cond === 'complete') {
-            const ready = document.readyState === 'complete';
+            const interactiveQuietThreshold = Math.max(effectiveQuietMs, 1000);
+            const ready = document.readyState === 'complete'
+                || (document.readyState === 'interactive'
+                    && elapsedSinceMutation >= interactiveQuietThreshold
+                    && elapsedSinceStart >= interactiveQuietThreshold);
             const windowElapsedSatisfied = elapsedSinceStart >= effectiveQuietMs;
             const quietSatisfied = elapsedSinceMutation >= effectiveQuietMs;
             return {

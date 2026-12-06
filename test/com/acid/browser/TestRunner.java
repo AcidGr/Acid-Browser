@@ -38,8 +38,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
@@ -283,6 +285,16 @@ public final class TestRunner {
         // 42. Userscript Export & Preset Identification
         run("42. Userscript Export: Preset Detection, Safe Source Read, Single .user.js & Streaming ZIP Export + Locale", new TestCase() {
             @Override public void execute() throws Exception { testUserscriptExportAndPresets(); }
+        });
+
+        // 43. UserscriptStorage Quota Bound & FaviconManager Cache / Single-Flight / Deadline
+        run("43. Storage & Favicon Perf: UserscriptStorage Incremental Quota & FaviconManager ByteLruCache / ProbeSingleFlight / Timeouts", new TestCase() {
+            @Override public void execute() throws Exception { testUserscriptStorageQuotaAndFaviconCache(); }
+        });
+
+        // 44. Baseline Session Tool Optimizations (Local Image Read, Base64 Eval Folding, Long URL Compaction, Giant Non-DOM Decay & Temp Cleanup)
+        run("44. Baseline Session Tool Optimizations: Local Image Read, Base64 Eval Folding, Long URL Compaction, Giant Non-DOM Decay & Temp Cleanup", new TestCase() {
+            @Override public void execute() throws Exception { testBaselineSessionToolOptimizations(); }
         });
 
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
@@ -3576,21 +3588,21 @@ public final class TestRunner {
         for (int i = 0; i < 60000; i++) bigB64.append('B');
         JSONObject img2 = new JSONObject().put("base64", bigB64.toString()).put("mimeType", "image/jpeg").put("width", 768).put("height", 1536);
         AcidAgentLoop.appendTurnScreenshotMessages(mmSession, java.util.Collections.singletonList(img2), null);
-        assertTrue(!AcidAgentLoop.isMultimodalImageMessage(mmSession.apiMessages.get(1)),
-            "Older screenshot compacted inside session apiMessages on disk");
+        assertTrue(AcidAgentLoop.isMultimodalImageMessage(mmSession.apiMessages.get(1)),
+            "Both screenshots retained intact under high-watermark budget (30 images / 16 MiB)");
         assertTrue(AcidAgentLoop.isMultimodalImageMessage(mmSession.apiMessages.get(2)),
             "Latest screenshot retained in session apiMessages");
         int estTokens = AcidAgentLoop.estimateTokens(mmSession);
         assertTrue(estTokens > 500 && estTokens < 5000,
             "Token estimator avoids raw Base64 char inflation (got " + estTokens + ")");
 
-        // Prune directly on two raw multimodal messages as well
+        // Prune directly on two raw multimodal messages as well (retained when within high-watermark)
         List<JSONObject> rawHist = new ArrayList<JSONObject>();
         rawHist.add(AcidAgentLoop.buildMultimodalImageMessage(java.util.Collections.singletonList(img1)));
         rawHist.add(new JSONObject().put("role", "assistant").put("content", "step1"));
         rawHist.add(AcidAgentLoop.buildMultimodalImageMessage(java.util.Collections.singletonList(img2)));
         List<JSONObject> prunedHist = AcidAgentLoop.pruneHistoryForRequest(rawHist);
-        assertTrue(!AcidAgentLoop.isMultimodalImageMessage(prunedHist.get(0)), "pruneHistoryForRequest drops older image");
+        assertTrue(AcidAgentLoop.isMultimodalImageMessage(prunedHist.get(0)), "pruneHistoryForRequest retains earlier image within budget");
         assertTrue(AcidAgentLoop.isMultimodalImageMessage(prunedHist.get(2)), "pruneHistoryForRequest keeps latest image");
 
         // 7. MCP schema & MCP image content output
@@ -3862,7 +3874,7 @@ public final class TestRunner {
             assertTrue(AcidAgentLoop.isMultimodalImageMessage(s.apiMessages.get(1)),
                 "Latest browser screenshot also retained");
 
-            // Pruning older user image turns (>2) preserves text while compacting old images
+            // Under high-watermark budget (30 images / 16 MiB), 3 user image turns all stay intact without premature eviction
             List<JSONObject> hist = new ArrayList<JSONObject>();
             hist.add(AcidAgentLoop.buildUserApiMessage("First pic", "", wsRoot, Collections.singletonList(mix.get(3))));
             hist.add(new JSONObject().put("role", "assistant").put("content", "ok1"));
@@ -3870,12 +3882,10 @@ public final class TestRunner {
             hist.add(new JSONObject().put("role", "assistant").put("content", "ok2"));
             hist.add(AcidAgentLoop.buildUserApiMessage("Third pic", "", wsRoot, Collections.singletonList(mix.get(3))));
             List<JSONObject> pruned = AcidAgentLoop.pruneHistoryForRequest(hist);
-            assertTrue(pruned.get(0).opt("content") instanceof String
-                    && pruned.get(0).optString("content").contains("First pic"),
-                "Compacted oldest user image keeps original prompt text intact");
-            assertTrue(AcidAgentLoop.isMultimodalImageMessage(pruned.get(2))
+            assertTrue(AcidAgentLoop.isMultimodalImageMessage(pruned.get(0))
+                    && AcidAgentLoop.isMultimodalImageMessage(pruned.get(2))
                     && AcidAgentLoop.isMultimodalImageMessage(pruned.get(4)),
-                "Keeps latest 2 user image messages intact");
+                "All 3 user image messages stay intact under high-watermark budget");
 
             // 5. UiMessageItem JSON round-trip preserves attachment metadata without leaking base64
             AcidSessionStore.UiMessageItem uiItem = new AcidSessionStore.UiMessageItem();
@@ -7819,6 +7829,473 @@ public final class TestRunner {
             }
         } finally {
             AcidIo.deleteRecursively(tmpRoot);
+        }
+    }
+
+    static void testUserscriptStorageQuotaAndFaviconCache() throws Exception {
+        // 1. UserscriptStorage: debounced writes avoid full-store re-serialization while keeping quota rollback
+        File stDir = new File("build/test_b43_us_storage");
+        SkillStorageVault.deleteRecursiveSafe(stDir);
+        stDir.mkdirs();
+        try {
+            UserscriptStorage st = new UserscriptStorage(stDir);
+            for (int i = 0; i < 200; i++) {
+                st.setValue("loop.user.js", "k_" + i, "val_" + i, true);
+            }
+            assertTrue(st.getExactSerializeCountForTest() <= 2,
+                "200 debounced setValue calls should not serialize per call, got " + st.getExactSerializeCountForTest());
+            st.flushSync();
+            UserscriptStorage reloaded = new UserscriptStorage(stDir);
+            assertEquals("val_0", reloaded.getValue("loop.user.js", "k_0", null), "First debounced key persisted");
+            assertEquals("val_199", reloaded.getValue("loop.user.js", "k_199", null), "Last debounced key persisted");
+
+            // 2. Incremental debounced writes crossing MAX_PERSIST_BYTES trigger exact verification & rollback
+            int chunkLen = 1024 * 1024;
+            char[] oneMbChars = new char[chunkLen];
+            Arrays.fill(oneMbChars, 'a');
+            String oneMbStr = new String(oneMbChars);
+            for (int i = 0; i < 7; i++) {
+                reloaded.setValue("quota.user.js", "chunk_" + i, oneMbStr, true);
+            }
+            assertEquals(oneMbStr, reloaded.getValue("quota.user.js", "chunk_6", null),
+                "7 MB cumulative debounced writes accepted");
+            char[] twoMbChars = new char[2 * 1024 * 1024];
+            Arrays.fill(twoMbChars, 'b');
+            reloaded.setValue("quota.user.js", "overflow", new String(twoMbChars), true);
+            assertEquals(null, reloaded.getValue("quota.user.js", "overflow", null),
+                "Debounced write crossing MAX_PERSIST_BYTES rejected and rolled back synchronously");
+            assertEquals(oneMbStr, reloaded.getValue("quota.user.js", "chunk_6", null),
+                "Existing debounced entries preserved after quota rollback");
+
+            // 3. estimateEntryUpperBoundBytes strictly bounds actual encoded UTF-8 delta
+            String[] sampleValues = new String[] {
+                "ascii-value-123",
+                "中文测试数据🚀",
+                "ctrl\u0001\u0007\n\t\"\\",
+            };
+            for (int i = 0; i < sampleValues.length; i++) {
+                String sid = "s" + i + ".user.js";
+                String key = "key_" + i;
+                String val = sampleValues[i];
+                long est = UserscriptStorage.estimateEntryUpperBoundBytes(sid, key, val);
+                JSONObject inner = new JSONObject();
+                inner.put(key, val);
+                JSONObject outer = new JSONObject();
+                outer.put(sid, inner);
+                int actualUtf8 = outer.toString().getBytes(StandardCharsets.UTF_8).length;
+                assertTrue(est >= actualUtf8, "Upper bound (" + est + ") must be >= actual UTF-8 (" + actualUtf8 + ") for sample " + i);
+            }
+            JSONObject objVal = new JSONObject();
+            objVal.put("nested", "中文\u0002");
+            long objEst = UserscriptStorage.estimateEntryUpperBoundBytes("obj.user.js", "cfg", objVal);
+            JSONObject objOuter = new JSONObject();
+            JSONObject objInner = new JSONObject();
+            objInner.put("cfg", objVal);
+            objOuter.put("obj.user.js", objInner);
+            int objActual = objOuter.toString().getBytes(StandardCharsets.UTF_8).length;
+            assertTrue(objEst >= objActual, "Upper bound for JSONObject (" + objEst + ") >= actual (" + objActual + ")");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(stDir);
+        }
+
+        // 4. FaviconManager.ByteLruCache: byte-weight eviction, LRU refresh, oversized rejection, overwrite & clear
+        FaviconManager.ByteLruCache cache = new FaviconManager.ByteLruCache(10, 6);
+        byte[] b4a = new byte[] { 1, 2, 3, 4 };
+        byte[] b4b = new byte[] { 5, 6, 7, 8 };
+        byte[] b4c = new byte[] { 9, 10, 11, 12 };
+        cache.put("a.com", b4a);
+        cache.put("b.com", b4b);
+        assertEquals(Integer.valueOf(8), Integer.valueOf(cache.totalBytes()), "Total bytes tracked accurately");
+        assertTrue(cache.get("a.com") == b4a, "LRU get refreshes a.com");
+        cache.put("c.com", b4c); // should evict b.com (LRU), keeping a.com and c.com (total 8 <= 10)
+        assertTrue(cache.get("b.com") == null, "Eldest b.com evicted");
+        assertTrue(cache.get("a.com") == b4a && cache.get("c.com") == b4c, "Recently used entries retained");
+        assertEquals(Integer.valueOf(8), Integer.valueOf(cache.totalBytes()), "Total bytes updated after eviction");
+
+        byte[] b5a = new byte[] { 1, 2, 3, 4, 5 };
+        cache.put("a.com", b5a); // overwrite 4 -> 5, total 9 <= 10
+        assertEquals(Integer.valueOf(9), Integer.valueOf(cache.totalBytes()), "Overwrite adjusts byte count");
+
+        cache.put("a.com", new byte[] { 1, 2, 3, 4, 5, 6, 7 }); // > maxEntryBytes (6) -> removes old entry
+        assertTrue(cache.get("a.com") == null, "Oversized replacement removes stale entry");
+        assertEquals(Integer.valueOf(4), Integer.valueOf(cache.totalBytes()), "Total bytes reflects removal");
+
+        cache.clear();
+        assertEquals(Integer.valueOf(0), Integer.valueOf(cache.size()), "Clear empties ByteLruCache");
+        assertEquals(Integer.valueOf(0), Integer.valueOf(cache.totalBytes()), "Clear resets byte count");
+
+        // 5. FaviconManager.ProbeSingleFlight: concurrent coalescing, distinct-key parallelism, waiter timeout
+        final FaviconManager.ProbeSingleFlight<byte[]> sf = new FaviconManager.ProbeSingleFlight<byte[]>();
+        final AtomicInteger execCount = new AtomicInteger(0);
+        final CountDownLatch enterCallable = new CountDownLatch(1);
+        final CountDownLatch releaseCallable = new CountDownLatch(1);
+        final byte[] sharedPayload = new byte[] { (byte) 0x89, 'P', 'N', 'G', 1, 2, 3 };
+        final byte[][] results = new byte[4][];
+        final CountDownLatch allDone = new CountDownLatch(4);
+
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    results[idx] = sf.getOrRun("same.host", new Callable<byte[]>() {
+                        @Override
+                        public byte[] call() throws Exception {
+                            execCount.incrementAndGet();
+                            enterCallable.countDown();
+                            releaseCallable.await(5, TimeUnit.SECONDS);
+                            return sharedPayload;
+                        }
+                    }, 5000L);
+                    allDone.countDown();
+                }
+            });
+            t.start();
+        }
+        assertTrue(enterCallable.await(5, TimeUnit.SECONDS), "Owner entered single-flight callable");
+        releaseCallable.countDown();
+        assertTrue(allDone.await(5, TimeUnit.SECONDS), "All 4 coalesced threads completed");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(execCount.get()), "Callable ran exactly once for 4 concurrent callers");
+        for (int i = 0; i < 4; i++) {
+            assertTrue(results[i] == sharedPayload, "Caller " + i + " received exact shared payload");
+        }
+
+        // Distinct keys proceed without blocking on slow key, and waiter timeout does not cancel owner
+        final CountDownLatch slowEntered = new CountDownLatch(1);
+        final CountDownLatch releaseSlow = new CountDownLatch(1);
+        final byte[] slowBytes = new byte[] { 7, 7, 7 };
+        final byte[][] ownerRes = new byte[1][];
+        final CountDownLatch ownerDone = new CountDownLatch(1);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                ownerRes[0] = sf.getOrRun("slow.host", new Callable<byte[]>() {
+                    @Override
+                    public byte[] call() throws Exception {
+                        slowEntered.countDown();
+                        releaseSlow.await(5, TimeUnit.SECONDS);
+                        return slowBytes;
+                    }
+                }, 5000L);
+                ownerDone.countDown();
+            }
+        }).start();
+        assertTrue(slowEntered.await(5, TimeUnit.SECONDS), "Slow owner entered");
+
+        byte[] otherRes = sf.getOrRun("other.host", new Callable<byte[]>() {
+            @Override
+            public byte[] call() {
+                return new byte[] { 42 };
+            }
+        }, 1000L);
+        assertEquals(Integer.valueOf(42), Integer.valueOf(otherRes[0] & 0xFF), "Distinct key ran immediately");
+
+        byte[] timedOutWaiter = sf.getOrRun("slow.host", new Callable<byte[]>() {
+            @Override
+            public byte[] call() {
+                return new byte[] { 99 };
+            }
+        }, 50L);
+        assertTrue(timedOutWaiter == null, "Waiter returns null on timeout without cancelling owner");
+        releaseSlow.countDown();
+        assertTrue(ownerDone.await(5, TimeUnit.SECONDS), "Owner finishes after waiter timeout");
+        assertTrue(ownerRes[0] == slowBytes, "Owner result intact after waiter timeout");
+
+        // 6. FaviconManager.sanitizeHostForFileName & computeCandidateTimeouts
+        assertEquals("sub.example.com_8080", FaviconManager.sanitizeHostForFileName("sub.example.com:8080"),
+            "Colon sanitized cleanly");
+        assertEquals("___1__8080", FaviconManager.sanitizeHostForFileName("[::1]:8080"),
+            "IPv6 brackets and colons sanitized identically to legacy regex");
+        assertTrue(FaviconManager.computeCandidateTimeouts(299L) == null,
+            "Exhausted deadline returns null");
+        int[] partial = FaviconManager.computeCandidateTimeouts(900L);
+        assertTrue(partial != null && partial[0] == 900 && partial[1] == 900,
+            "Remaining deadline clamps candidate connect and read timeouts");
+        int[] full = FaviconManager.computeCandidateTimeouts(4000L);
+        assertTrue(full != null && full[0] == 2000 && full[1] == 2500,
+            "Abundant deadline caps per-candidate timeouts");
+    }
+
+    static void testBaselineSessionToolOptimizations() throws Exception {
+        File wsRoot = new File("build/test_b44_tool_opt");
+        AcidIo.deleteRecursively(wsRoot);
+        try {
+            File imgDir = new File(wsRoot, "images");
+            imgDir.mkdirs();
+            File jpgFile = new File(imgDir, "cuso4_crystal.jpg");
+            AcidIo.writeBytes(jpgFile, new byte[] { (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10 });
+            File badImgFile = new File(imgDir, "broken.png");
+            AcidIo.writeBytes(badImgFile, new byte[] { 1, 2, 3, 4 });
+            File pdfFile = new File(wsRoot, "doc.pdf");
+            AcidIo.writeBytes(pdfFile, new byte[] { '%', 'P', 'D', 'F', 0, 1 });
+
+            // 1. read tool inspects local raster images via ToolExecResult.withLocalImage
+            AcidSandboxTools tools = new AcidSandboxTools(null, wsRoot);
+            tools.setLocalImageEncoderForTest(new AcidSandboxTools.LocalImageEncoder() {
+                @Override
+                public AgentAttachmentHelper.EncodedImage encode(File file) {
+                    if ("broken.png".equals(file.getName())) return null;
+                    return new AgentAttachmentHelper.EncodedImage("FAKEB64JPEG", 800, 600, "image/jpeg");
+                }
+            });
+
+            AcidSandboxTools.ToolExecResult imgRes = tools.executeTool(
+                "read",
+                new JSONObject().put("file_path", "images/cuso4_crystal.jpg")
+            );
+            assertEquals("FAKEB64JPEG", imgRes.imageBase64, "read tool attaches encoded imageBase64 for local JPEG");
+            assertEquals("local_file", imgRes.imageSource, "read tool marks imageSource as local_file");
+            assertEquals("images/cuso4_crystal.jpg", imgRes.imageLabel, "read tool preserves workspace-relative label");
+            assertTrue(imgRes.outputText.contains("800x600 px"), "read tool reports decoded dimensions");
+
+            AcidSandboxTools.ToolExecResult badImgRes = tools.executeTool(
+                "read",
+                new JSONObject().put("file_path", "images/broken.png")
+            );
+            assertTrue(badImgRes.imageBase64 == null && badImgRes.outputText.contains("Failed to decode image file"),
+                "read tool reports clean decode error for corrupted image");
+
+            AcidSandboxTools.ToolExecResult pdfRes = tools.executeTool(
+                "read",
+                new JSONObject().put("file_path", "doc.pdf")
+            );
+            assertTrue(pdfRes.outputText.contains("Binary file cannot be read as UTF-8 text"),
+                "read tool still blocks non-image binary files");
+
+            // 2. Local tool images format as [Tool Image], stay distinct from screenshots, and do NOT evict each other
+            JSONObject localImgMeta = new JSONObject()
+                .put("base64", "FAKEB64JPEG")
+                .put("mimeType", "image/jpeg")
+                .put("width", 800)
+                .put("height", 600)
+                .put("source", "local_file")
+                .put("label", "images/cuso4_crystal.jpg");
+            JSONObject localImgMsg = AcidAgentLoop.buildMultimodalImageMessage(Collections.singletonList(localImgMeta));
+            assertTrue(localImgMsg != null, "Local image multimodal message built");
+            String localPromptText = localImgMsg.getJSONArray("content").getJSONObject(0).getString("text");
+            assertTrue(localPromptText.startsWith("[Tool Image]"), "Local image message uses [Tool Image] header");
+            assertTrue(localPromptText.contains("images/cuso4_crystal.jpg"), "Local image message lists file label");
+            assertTrue(!localPromptText.contains("click(x, y)"), "Local image message omits screenshot click coordinate hint");
+            assertTrue(AcidAgentLoop.isToolImageMessage(localImgMsg),
+                "isToolImageMessage recognizes [Tool Image] messages");
+            assertTrue(!AcidAgentLoop.isBrowserScreenshotMessage(localImgMsg),
+                "isBrowserScreenshotMessage only matches viewport screenshots, not [Tool Image]");
+
+            // 2b. Multiple sequential [Tool Image] + [Attached Screenshot] messages coexist without ping-pong erasure
+            AcidSessionStore.AgentSession multiImgSession = new AcidSessionStore.AgentSession();
+            multiImgSession.id = "s_multi_img";
+            for (int m = 1; m <= 4; m++) {
+                JSONObject toolMeta = new JSONObject()
+                    .put("base64", "TOOLB64_" + m)
+                    .put("mimeType", "image/jpeg")
+                    .put("width", 400 + m)
+                    .put("height", 300 + m)
+                    .put("source", "local_file")
+                    .put("label", "images/cand_" + m + ".jpg");
+                AcidAgentLoop.appendTurnScreenshotMessages(multiImgSession, Collections.singletonList(toolMeta), null);
+            }
+            for (int sIdx = 1; sIdx <= 2; sIdx++) {
+                JSONObject shotMeta = new JSONObject()
+                    .put("base64", "SHOTB64_" + sIdx)
+                    .put("mimeType", "image/jpeg")
+                    .put("width", 768)
+                    .put("height", 1536)
+                    .put("source", "screenshot");
+                AcidAgentLoop.appendTurnScreenshotMessages(multiImgSession, Collections.singletonList(shotMeta), null);
+            }
+            assertEquals(Integer.valueOf(6), Integer.valueOf(multiImgSession.apiMessages.size()),
+                "All 6 multimodal messages appended");
+            for (int idx = 0; idx < 6; idx++) {
+                assertTrue(AcidAgentLoop.isMultimodalImageMessage(multiImgSession.apiMessages.get(idx)),
+                    "Session retains multimodal image #" + idx + " without ping-pong eviction");
+            }
+            List<JSONObject> prunedMulti = AcidAgentLoop.pruneHistoryForRequest(multiImgSession.apiMessages);
+            for (int idx = 0; idx < 6; idx++) {
+                assertTrue(AcidAgentLoop.isMultimodalImageMessage(prunedMulti.get(idx)),
+                    "pruneHistoryForRequest retains multimodal image #" + idx + " under budget");
+            }
+
+            // 2c. High-watermark count limit (30) + quantum offload (10) with neutral factual placeholders & prefix stability
+            List<JSONObject> overflowHist = new ArrayList<JSONObject>();
+            for (int idx = 0; idx < 31; idx++) {
+                if (idx % 3 == 0) {
+                    JSONObject tm = new JSONObject()
+                        .put("base64", "B64_" + idx)
+                        .put("mimeType", "image/jpeg")
+                        .put("width", 640)
+                        .put("height", 480)
+                        .put("source", "local_file")
+                        .put("label", "images/sample_" + idx + ".jpg");
+                    overflowHist.add(AcidAgentLoop.buildMultimodalImageMessage(Collections.singletonList(tm)));
+                } else if (idx % 3 == 1) {
+                    JSONObject sm = new JSONObject()
+                        .put("base64", "SB64_" + idx)
+                        .put("mimeType", "image/jpeg")
+                        .put("width", 768)
+                        .put("height", 1536)
+                        .put("source", "screenshot");
+                    overflowHist.add(AcidAgentLoop.buildMultimodalImageMessage(Collections.singletonList(sm)));
+                } else {
+                    JSONArray userParts = new JSONArray();
+                    userParts.put(new JSONObject().put("type", "text").put("text", "User prompt #" + idx));
+                    userParts.put(new JSONObject().put("type", "image_url")
+                        .put("image_url", new JSONObject().put("url", "data:image/jpeg;base64,UB64_" + idx)));
+                    overflowHist.add(new JSONObject().put("role", "user").put("content", userParts));
+                }
+            }
+            List<JSONObject> offloaded31 = AcidAgentLoop.pruneHistoryForRequest(overflowHist);
+            int retainedAfter31 = 0;
+            for (int idx = 0; idx < 31; idx++) {
+                boolean hasImg = AcidAgentLoop.isMultimodalImageMessage(offloaded31.get(idx));
+                if (idx < 10) {
+                    assertTrue(!hasImg, "Oldest quantum index #" + idx + " offloaded");
+                    String ph = offloaded31.get(idx).optString("content", "");
+                    assertTrue(!ph.toLowerCase().contains("do not re-read"),
+                        "Offload placeholder contains zero leading/instructional text");
+                    if (idx == 0) {
+                        assertTrue(ph.contains("images/sample_0.jpg (640x480 px)"),
+                            "[Tool Image] placeholder retains filename and dimensions: " + ph);
+                    } else if (idx == 1) {
+                        assertTrue(ph.contains("Earlier browser screenshot omitted"),
+                            "Screenshot placeholder uses neutral screenshot notice: " + ph);
+                    } else if (idx == 2) {
+                        assertTrue(ph.contains("User prompt #2") && ph.contains("uploads/"),
+                            "User image placeholder preserves prompt text and uploads note: " + ph);
+                    }
+                } else {
+                    assertTrue(hasImg, "Image #" + idx + " stays intact after quantum offload");
+                    retainedAfter31++;
+                }
+            }
+            assertEquals(Integer.valueOf(21), Integer.valueOf(retainedAfter31),
+                "Exactly 21 newest images remain after offloading 10-image quantum at 31 images");
+
+            // Adding a 32nd image keeps exact same first 10 indices offloaded (prefix stability for KV cache)
+            JSONObject img32 = new JSONObject()
+                .put("base64", "SB64_31").put("mimeType", "image/jpeg").put("width", 768).put("height", 1536).put("source", "screenshot");
+            overflowHist.add(AcidAgentLoop.buildMultimodalImageMessage(Collections.singletonList(img32)));
+            java.util.Set<Integer> offloadSet32 = AcidAgentLoop.computeImageOffloadIndices(
+                overflowHist,
+                AcidAgentLoop.MAX_RETAINED_IMAGES,
+                AcidAgentLoop.MAX_RETAINED_IMAGE_BASE64_BYTES,
+                AcidAgentLoop.IMAGE_OFFLOAD_COUNT_QUANTUM,
+                AcidAgentLoop.IMAGE_OFFLOAD_BYTES_QUANTUM
+            );
+            assertEquals(Integer.valueOf(10), Integer.valueOf(offloadSet32.size()),
+                "32nd image reuses exact same 10-image offload prefix without churning cache");
+            for (int idx = 0; idx < 10; idx++) {
+                assertTrue(offloadSet32.contains(idx), "Offload set includes index " + idx);
+            }
+
+            // 2d. Byte high-watermark + quantum offload test (maxBytes=1000, bytesQuantum=500, 4x400B -> remove 3 freeing 1200B, spare latest)
+            List<JSONObject> byteHist = new ArrayList<JSONObject>();
+            StringBuilder payload400 = new StringBuilder();
+            for (int p = 0; p < 377; p++) payload400.append('X'); // "data:image/jpeg;base64," (23) + 377 = 400 chars
+            for (int b = 0; b < 4; b++) {
+                JSONArray bp = new JSONArray();
+                bp.put(new JSONObject().put("type", "text").put("text", "img " + b));
+                bp.put(new JSONObject().put("type", "image_url")
+                    .put("image_url", new JSONObject().put("url", "data:image/jpeg;base64," + payload400.toString())));
+                byteHist.add(new JSONObject().put("role", "user").put("content", bp));
+            }
+            java.util.Set<Integer> byteOffload = AcidAgentLoop.computeImageOffloadIndices(byteHist, 30, 1000L, 10, 500L);
+            assertEquals(Integer.valueOf(3), Integer.valueOf(byteOffload.size()),
+                "Byte quantum offloads oldest 3 messages (1200B >= 1000B target) while sparing latest");
+            assertTrue(!byteOffload.contains(3), "Latest image is always spared on byte overflow");
+
+            // 2e. appendTurnScreenshotMessages persists quantum offload in-place when crossing 30 images
+            AcidSessionStore.AgentSession overflowSession = new AcidSessionStore.AgentSession();
+            overflowSession.id = "s_overflow_disk";
+            for (int idx = 0; idx < 31; idx++) {
+                JSONObject sm = new JSONObject()
+                    .put("base64", "DISKB64_" + idx)
+                    .put("mimeType", "image/jpeg")
+                    .put("width", 768)
+                    .put("height", 1536)
+                    .put("source", idx % 2 == 0 ? "local_file" : "screenshot")
+                    .put("label", "images/d_" + idx + ".jpg");
+                AcidAgentLoop.appendTurnScreenshotMessages(overflowSession, Collections.singletonList(sm), null);
+            }
+            int activeInSession = 0;
+            for (int idx = 0; idx < overflowSession.apiMessages.size(); idx++) {
+                if (AcidAgentLoop.isMultimodalImageMessage(overflowSession.apiMessages.get(idx))) {
+                    activeInSession++;
+                }
+            }
+            assertEquals(Integer.valueOf(21), Integer.valueOf(activeInSession),
+                "appendTurnScreenshotMessages offloads oldest 10 in-place on reaching 31 images");
+
+            // 2f. Mixed same-turn [local_file + screenshot] uses viewport screenshot dimensions for click(x, y) header
+            JSONObject mixedLocal = new JSONObject()
+                .put("base64", "LOCALB64")
+                .put("mimeType", "image/jpeg")
+                .put("width", 400)
+                .put("height", 300)
+                .put("source", "local_file")
+                .put("label", "images/ref.jpg");
+            JSONObject mixedShot = new JSONObject()
+                .put("base64", "SHOTB64")
+                .put("mimeType", "image/jpeg")
+                .put("width", 918)
+                .put("height", 1536)
+                .put("source", "screenshot");
+            JSONObject mixedMsg = AcidAgentLoop.buildMultimodalImageMessage(java.util.Arrays.asList(mixedLocal, mixedShot));
+            String mixedText = mixedMsg.getJSONArray("content").getJSONObject(0).getString("text");
+            assertTrue(mixedText.contains("Image resolution is 918x1536 px") && mixedText.contains("images/ref.jpg"),
+                "Mixed local+screenshot turn uses viewport dimensions and lists local image label: " + mixedText);
+
+            // 3. Single >8KB non-DOM output decays after >12 messages elapse
+            List<JSONObject> decayHist = new ArrayList<JSONObject>();
+            decayHist.add(new JSONObject().put("role", "user").put("content", "start"));
+            StringBuilder giantEval = new StringBuilder("=== [BROWSER ACTION: EVAL] ===\n");
+            for (int k = 0; k < 2000; k++) giantEval.append("0123456789");
+            decayHist.add(new JSONObject().put("role", "tool").put("name", "browser").put("content", giantEval.toString()));
+            for (int t = 0; t < 14; t++) {
+                decayHist.add(new JSONObject().put("role", "assistant").put("content", "step " + t));
+            }
+            List<JSONObject> decayed = AcidAgentLoop.pruneHistoryForRequest(decayHist);
+            String decayedEval = decayed.get(1).optString("content", "");
+            assertTrue(decayedEval.contains("historical output middle pruned") && decayedEval.length() < 6000,
+                "Single >8KB non-DOM output decays once >12 messages elapse");
+
+            // 4. compactLongUrl & compactOldObservation fold giant OAuth URLs
+            StringBuilder longUrlSb = new StringBuilder("https://accounts.google.com/signin/oauth/warning?authuser=0&part=");
+            for (int k = 0; k < 900; k++) longUrlSb.append('A');
+            String compactedUrl = AcidAgentLoop.compactLongUrl(longUrlSb.toString(), 180);
+            assertTrue(compactedUrl.length() <= 190 && compactedUrl.contains("...[+"),
+                "compactLongUrl folds oversized query URLs cleanly: len=" + compactedUrl.length());
+
+            String oldSnap = "=== [BROWSER ACTION: WAIT] ===\nURL: " + longUrlSb.toString()
+                + "\nInteractive Elements (2):\n  [e1] button \"Continue\"\nPage Text Excerpt:\nHello";
+            String compactedSnap = AcidAgentLoop.compactOldObservation(oldSnap);
+            assertTrue(compactedSnap.contains("URL: https://accounts.google.com/signin/oauth/warning?authuser=0")
+                && compactedSnap.contains("...[+")
+                && compactedSnap.length() < 500,
+                "compactOldObservation folds URL line in stale snapshots");
+
+            // 5. WebAutomationDriver EVAL_SERIALIZER_JS folds inline data:*;base64, strings (including parameterized MIME types)
+            String serJs = WebAutomationDriver.getEvalSerializerJsForTest();
+            assertTrue(serJs.contains("MAXS=24000") && serJs.contains("/^data:[^,]{1,64};base64,/i") && serJs.contains("[base64 omitted:"),
+                "EVAL_SERIALIZER_JS enforces 24KB cap and omits inline data:base64 payloads");
+
+            // 6. AcidIo.cleanupStaleTempFiles removes old .tmp_/.bak_ leftovers while sparing fresh ones
+            File tmpDir = new File(wsRoot, "tmp_cleanup");
+            tmpDir.mkdirs();
+            File staleTmp = new File(tmpDir, "userscript_storage.json.tmp_100_1");
+            File freshTmp = new File(tmpDir, "userscript_storage.json.tmp_200_2");
+            File realFile = new File(tmpDir, "userscript_storage.json");
+            AcidIo.writeFileUtf8(staleTmp, "{}");
+            AcidIo.writeFileUtf8(freshTmp, "{}");
+            AcidIo.writeFileUtf8(realFile, "{\"k\":1}");
+            staleTmp.setLastModified(System.currentTimeMillis() - 300_000L);
+            freshTmp.setLastModified(System.currentTimeMillis());
+            int removed = AcidIo.cleanupStaleTempFiles(tmpDir, "userscript_storage.json", 60_000L);
+            assertEquals(Integer.valueOf(1), Integer.valueOf(removed), "cleanupStaleTempFiles deletes exactly 1 stale temp file");
+            assertTrue(!staleTmp.exists(), "Stale .tmp_ file deleted");
+            assertTrue(freshTmp.exists(), "Fresh .tmp_ file preserved");
+            assertTrue(realFile.exists(), "Target data file preserved");
+        } finally {
+            AcidIo.deleteRecursively(wsRoot);
         }
     }
 }

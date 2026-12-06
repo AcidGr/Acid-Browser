@@ -24,12 +24,20 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 
 /**
  * Universal Favicon & Web Brand Icon Subsystem for Acid Browser.
@@ -48,8 +56,129 @@ public final class FaviconManager {
 
     private static final String TAG = "AcidFaviconManager";
     private static final int MEM_CACHE_MAX_KB = 4 * 1024; // 4 MB in-memory bitmap cache (sizeOf returns KB)
+    private static final int RAW_BYTES_MEM_CACHE_MAX_BYTES = 1024 * 1024; // 1 MB raw icon bytes cache
+    private static final int RAW_BYTES_MEM_CACHE_MAX_ENTRY_BYTES = 128 * 1024;
+    private static final int MAX_INLINE_DATA_URI_BYTES = 65536;
     private static final long NEGATIVE_CACHE_TTL_MS = 15 * 60 * 1000L; // 15 mins
     private static final int MAX_FAVICON_BYTES = 512 * 1024; // 512 KB
+    static final long PROBE_TOTAL_DEADLINE_MS = 4000L;
+    private static final int PROBE_CANDIDATE_CONNECT_MAX_MS = 2000;
+    private static final int PROBE_CANDIDATE_READ_MAX_MS = 2500;
+    private static final long PROBE_MIN_REMAINING_MS = 300L;
+    private static final Pattern IPV4_PATTERN =
+        Pattern.compile("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$");
+
+    static final class ByteLruCache {
+        private final int mMaxBytes;
+        private final int mMaxEntryBytes;
+        private final LinkedHashMap<String, byte[]> mMap =
+            new LinkedHashMap<String, byte[]>(64, 0.75f, true);
+        private int mCurrentBytes = 0;
+
+        ByteLruCache(int maxBytes, int maxEntryBytes) {
+            mMaxBytes = Math.max(0, maxBytes);
+            mMaxEntryBytes = Math.max(0, maxEntryBytes);
+        }
+
+        synchronized byte[] get(String key) {
+            if (key == null) return null;
+            return mMap.get(key);
+        }
+
+        synchronized void put(String key, byte[] value) {
+            if (key == null) return;
+            if (value == null || value.length == 0 || value.length > mMaxEntryBytes || value.length > mMaxBytes) {
+                remove(key);
+                return;
+            }
+            byte[] prev = mMap.put(key, value);
+            if (prev != null) {
+                mCurrentBytes -= prev.length;
+            }
+            mCurrentBytes += value.length;
+            trimToSizeLocked();
+        }
+
+        synchronized void remove(String key) {
+            if (key == null) return;
+            byte[] prev = mMap.remove(key);
+            if (prev != null) {
+                mCurrentBytes -= prev.length;
+            }
+        }
+
+        synchronized void clear() {
+            mMap.clear();
+            mCurrentBytes = 0;
+        }
+
+        synchronized int totalBytes() {
+            return mCurrentBytes;
+        }
+
+        synchronized int size() {
+            return mMap.size();
+        }
+
+        private void trimToSizeLocked() {
+            if (mCurrentBytes <= mMaxBytes) return;
+            Iterator<Map.Entry<String, byte[]>> it = mMap.entrySet().iterator();
+            while (mCurrentBytes > mMaxBytes && it.hasNext()) {
+                Map.Entry<String, byte[]> eldest = it.next();
+                byte[] val = eldest.getValue();
+                it.remove();
+                if (val != null) {
+                    mCurrentBytes -= val.length;
+                }
+            }
+        }
+    }
+
+    static final class ProbeSingleFlight<T> {
+        private final ConcurrentHashMap<String, FutureTask<T>> mInFlight =
+            new ConcurrentHashMap<String, FutureTask<T>>();
+
+        T getOrRun(String key, Callable<T> action, long waitTimeoutMs) {
+            if (key == null || action == null) return null;
+            FutureTask<T> created = new FutureTask<T>(action);
+            FutureTask<T> existing = mInFlight.putIfAbsent(key, created);
+            boolean isOwner = (existing == null);
+            FutureTask<T> task = isOwner ? created : existing;
+            if (isOwner) {
+                try {
+                    task.run();
+                } finally {
+                    mInFlight.remove(key, created);
+                }
+            }
+            try {
+                if (!isOwner && waitTimeoutMs > 0L) {
+                    return task.get(waitTimeoutMs, TimeUnit.MILLISECONDS);
+                }
+                return task.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (TimeoutException e) {
+                return null;
+            } catch (ExecutionException e) {
+                return null;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+    }
+
+    private static final class ProbeOutcome {
+        static final ProbeOutcome EMPTY = new ProbeOutcome(null, null);
+        final byte[] rawBytes;
+        final Bitmap bitmap;
+
+        ProbeOutcome(byte[] rawBytes, Bitmap bitmap) {
+            this.rawBytes = rawBytes;
+            this.bitmap = bitmap;
+        }
+    }
 
     public interface FaviconCallback {
         /**
@@ -93,6 +222,10 @@ public final class FaviconManager {
         }
     };
 
+    // Fast in-memory raw icon bytes cache (single authority for Data URI and WebResourceResponse)
+    private final ByteLruCache mRawBytesCache =
+        new ByteLruCache(RAW_BYTES_MEM_CACHE_MAX_BYTES, RAW_BYTES_MEM_CACHE_MAX_ENTRY_BYTES);
+
     // Cooldown tracker for hosts that returned 404 or timed out
     private final ConcurrentHashMap<String, Long> mNegativeCache = new ConcurrentHashMap<String, Long>();
 
@@ -101,6 +234,9 @@ public final class FaviconManager {
 
     // Generation counter incremented on clearAllCaches() so in-flight loads do not re-populate cleared state
     private final java.util.concurrent.atomic.AtomicInteger mCacheGeneration = new java.util.concurrent.atomic.AtomicInteger(0);
+
+    // Deduplicates concurrent network probes across async callers and WebView IO intercept requests
+    private final ProbeSingleFlight<ProbeOutcome> mProbeSingleFlight = new ProbeSingleFlight<ProbeOutcome>();
 
     // In-flight task queue to deduplicate simultaneous requests for the same host
     private final Map<String, List<FaviconCallback>> mInFlightCallbacks = new HashMap<String, List<FaviconCallback>>();
@@ -151,6 +287,7 @@ public final class FaviconManager {
         synchronized (mMemCache) {
             mMemCache.evictAll();
         }
+        mRawBytesCache.clear();
         mNegativeCache.clear();
         mUndecodableBitmapCache.clear();
         mVisitedDiskWriteAtMs.clear();
@@ -226,9 +363,22 @@ public final class FaviconManager {
         }
     }
 
+    static String sanitizeHostForFileName(String host) {
+        if (host == null || host.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(host.length());
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        return sb.toString();
+    }
+
     private File getCacheFileForHost(String host) {
-        if (host == null || host.isEmpty()) return null;
-        String safe = host.replaceAll("[^a-z0-9._-]", "_");
+        String safe = sanitizeHostForFileName(host);
         if (safe.isEmpty()) return null;
         return new File(mCacheDir, safe + ".bin");
     }
@@ -258,59 +408,67 @@ public final class FaviconManager {
         return null;
     }
 
-    private Bitmap getFaviconFromDisk(String host, int expectedGen) {
-        File file = getCacheFileForHost(host);
-        if (file != null && file.exists() && file.length() > 32) {
-            byte[] bytes = readFileBytes(file);
-            if (bytes != null && isValidFaviconBytes(bytes)) {
-                Bitmap bmp = decodeFaviconBitmap(bytes);
-                if (bmp != null) {
-                    synchronized (mMemCache) {
-                        if (mCacheGeneration.get() == expectedGen) {
-                            mMemCache.put(host, bmp);
-                        }
-                    }
-                    mUndecodableBitmapCache.remove(host);
-                    return bmp;
-                }
-                if (mCacheGeneration.get() == expectedGen) {
-                    recordUndecodableBitmap(host);
+    private Bitmap decodeAndCacheBitmap(String host, byte[] bytes, int expectedGen) {
+        if (bytes == null || !isValidFaviconBytes(bytes)) {
+            return null;
+        }
+        Bitmap bmp = decodeFaviconBitmap(bytes);
+        if (bmp != null) {
+            synchronized (mMemCache) {
+                if (expectedGen < 0 || mCacheGeneration.get() == expectedGen) {
+                    mMemCache.put(host, bmp);
                 }
             }
+            mUndecodableBitmapCache.remove(host);
+            return bmp;
+        }
+        if (expectedGen < 0 || mCacheGeneration.get() == expectedGen) {
+            recordUndecodableBitmap(host);
         }
         return null;
     }
 
+    private Bitmap getFaviconFromDisk(String host, int expectedGen) {
+        byte[] bytes = getFaviconBytesFastInternal(host, expectedGen);
+        return decodeAndCacheBitmap(host, bytes, expectedGen);
+    }
+
     /**
-     * Returns the cached Base64 Data URI (e.g. {@code "data:image/png;base64,..."}) from disk,
-     * or {@code null} if not cached.
+     * Returns the cached Base64 Data URI (e.g. {@code "data:image/png;base64,..."}) from memory
+     * or disk cache, or {@code null} if not cached.
      */
     public String getFaviconDataUriFast(String urlOrHost) {
-        final String host = extractHost(urlOrHost);
-        if (host.isEmpty()) return null;
-
-        File file = getCacheFileForHost(host);
-        if (file != null && file.exists() && file.length() > 32 && file.length() < 65536) {
-            byte[] bytes = readFileBytes(file);
-            if (bytes != null && isValidFaviconBytes(bytes)) {
-                String mime = detectFaviconMime(bytes);
-                String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
-                return "data:" + mime + ";base64," + b64;
-            }
+        byte[] bytes = getFaviconBytesFast(urlOrHost);
+        if (bytes != null && bytes.length < MAX_INLINE_DATA_URI_BYTES) {
+            String mime = detectFaviconMime(bytes);
+            String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+            return "data:" + mime + ";base64," + b64;
         }
         return null;
     }
 
     /**
-     * Returns raw cached bytes from disk, or {@code null} if not cached.
+     * Returns raw cached bytes from in-memory LRU or disk, or {@code null} if not cached.
      */
     public byte[] getFaviconBytesFast(String urlOrHost) {
         final String host = extractHost(urlOrHost);
         if (host.isEmpty()) return null;
+        return getFaviconBytesFastInternal(host, mCacheGeneration.get());
+    }
+
+    private byte[] getFaviconBytesFastInternal(String host, int expectedGen) {
+        if (host == null || host.isEmpty()) return null;
+        byte[] mem = mRawBytesCache.get(host);
+        if (mem != null && isValidFaviconBytes(mem)) {
+            return mem;
+        }
         File file = getCacheFileForHost(host);
         if (file != null && file.exists() && file.length() > 32) {
             byte[] bytes = readFileBytes(file);
             if (bytes != null && isValidFaviconBytes(bytes)) {
+                if (expectedGen < 0 || mCacheGeneration.get() == expectedGen) {
+                    mRawBytesCache.put(host, bytes);
+                }
                 return bytes;
             }
         }
@@ -398,31 +556,9 @@ public final class FaviconManager {
                         if (allowNetworkProbe && resultBmp == null
                                 && !isWithinCooldown(mUndecodableBitmapCache, host)
                                 && mCacheGeneration.get() == startGen) {
-                            byte[] downloaded = probeAndDownloadFaviconBytes(host);
-                            if (mCacheGeneration.get() == startGen) {
-                                if (downloaded != null && isValidFaviconBytes(downloaded)) {
-                                    resultBmp = decodeFaviconBitmap(downloaded);
-                                    if (resultBmp != null) {
-                                        saveToDisk(host, downloaded);
-                                        mNegativeCache.remove(host);
-                                        mUndecodableBitmapCache.remove(host);
-                                        synchronized (mMemCache) {
-                                            if (mCacheGeneration.get() == startGen) {
-                                                mMemCache.put(host, resultBmp);
-                                            }
-                                        }
-                                    } else {
-                                        if (isSvgFaviconBytes(downloaded)) {
-                                            saveToDisk(host, downloaded);
-                                            mNegativeCache.remove(host);
-                                        } else {
-                                            recordNegativeLookup(host);
-                                        }
-                                        recordUndecodableBitmap(host);
-                                    }
-                                } else {
-                                    recordNegativeLookup(host);
-                                }
+                            ProbeOutcome outcome = probeAndCacheFavicon(host, startGen);
+                            if (mCacheGeneration.get() == startGen && outcome != null) {
+                                resultBmp = outcome.bitmap;
                             }
                         }
                     } catch (Throwable t) {
@@ -508,7 +644,7 @@ public final class FaviconManager {
                     cachedIcon.compress(Bitmap.CompressFormat.PNG, 95, bos);
                     byte[] bytes = bos.toByteArray();
                     if (bytes.length > 32 && mCacheGeneration.get() == startGen) {
-                        saveToDisk(host, bytes);
+                        saveToDiskInternal(host, bytes, startGen);
                     }
                 } catch (Exception ignored) {}
             }
@@ -519,11 +655,20 @@ public final class FaviconManager {
      * Saves raw favicon bytes to disk under {@code cache/favicons/<host>.bin}.
      */
     public boolean saveToDisk(String host, byte[] bytes) {
+        return saveToDiskInternal(host, bytes, -1);
+    }
+
+    private boolean saveToDiskInternal(String host, byte[] bytes, int expectedGen) {
         File file = getCacheFileForHost(host);
         if (file == null || bytes == null || bytes.length == 0) return false;
         boolean ok = AcidIo.writeBytesSafe(file, bytes);
-        if (ok && (mDiskWriteCount.incrementAndGet() % 32) == 0) {
-            trimDiskCacheIfNeeded();
+        if (ok) {
+            if (isValidFaviconBytes(bytes) && (expectedGen < 0 || mCacheGeneration.get() == expectedGen)) {
+                mRawBytesCache.put(host, bytes);
+            }
+            if ((mDiskWriteCount.incrementAndGet() % 32) == 0) {
+                trimDiskCacheIfNeeded();
+            }
         }
         return ok;
     }
@@ -585,7 +730,58 @@ public final class FaviconManager {
                 || h.startsWith("10.") || h.endsWith(".local") || h.endsWith(".lan")) {
             return true;
         }
-        return h.matches("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$");
+        return IPV4_PATTERN.matcher(h).matches();
+    }
+
+    static int[] computeCandidateTimeouts(long remainingMs) {
+        if (remainingMs < PROBE_MIN_REMAINING_MS) {
+            return null;
+        }
+        int connectMs = (int) Math.min(PROBE_CANDIDATE_CONNECT_MAX_MS, remainingMs);
+        int readMs = (int) Math.min(PROBE_CANDIDATE_READ_MAX_MS, remainingMs);
+        return new int[] { connectMs, readMs };
+    }
+
+    private ProbeOutcome probeAndCacheFavicon(final String host, final int startGen) {
+        if (host == null || host.isEmpty()) return ProbeOutcome.EMPTY;
+        String sfKey = startGen + ":" + host;
+        ProbeOutcome outcome = mProbeSingleFlight.getOrRun(sfKey, new Callable<ProbeOutcome>() {
+            @Override
+            public ProbeOutcome call() {
+                byte[] existing = getFaviconBytesFastInternal(host, startGen);
+                if (existing != null) {
+                    Bitmap bmp = getFaviconFromMemCache(host);
+                    if (bmp == null && !isWithinCooldown(mUndecodableBitmapCache, host)) {
+                        bmp = decodeAndCacheBitmap(host, existing, startGen);
+                    }
+                    return new ProbeOutcome(existing, bmp);
+                }
+                byte[] downloaded = probeAndDownloadFaviconBytes(host);
+                if (downloaded != null && isValidFaviconBytes(downloaded)) {
+                    Bitmap bmp = decodeFaviconBitmap(downloaded);
+                    if (mCacheGeneration.get() == startGen) {
+                        saveToDiskInternal(host, downloaded, startGen);
+                        mNegativeCache.remove(host);
+                        if (bmp != null) {
+                            synchronized (mMemCache) {
+                                if (mCacheGeneration.get() == startGen) {
+                                    mMemCache.put(host, bmp);
+                                }
+                            }
+                            mUndecodableBitmapCache.remove(host);
+                        } else {
+                            recordUndecodableBitmap(host);
+                        }
+                    }
+                    return new ProbeOutcome(downloaded, bmp);
+                }
+                if (mCacheGeneration.get() == startGen) {
+                    recordNegativeLookup(host);
+                }
+                return ProbeOutcome.EMPTY;
+            }
+        }, PROBE_TOTAL_DEADLINE_MS + 500L);
+        return outcome != null ? outcome : ProbeOutcome.EMPTY;
     }
 
     private byte[] probeAndDownloadFaviconBytes(String host) {
@@ -605,11 +801,17 @@ public final class FaviconManager {
             }
         }
 
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROBE_TOTAL_DEADLINE_MS);
         for (String cand : candidates) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime());
+            int[] timeouts = computeCandidateTimeouts(remainingMs);
+            if (timeouts == null) {
+                break;
+            }
             AcidHttp.UrlValidator validator = isLocalOrIp
                 ? AcidHttp.createDownloadValidator(cand)
                 : AcidHttp.REMOTE_FETCH_VALIDATOR;
-            byte[] b = fetchUrlBytes(cand, validator);
+            byte[] b = fetchUrlBytes(cand, validator, timeouts[0], timeouts[1]);
             if (b != null && isValidFaviconBytes(b)) {
                 return b;
             }
@@ -622,6 +824,15 @@ public final class FaviconManager {
     }
 
     public static byte[] fetchUrlBytes(String urlStr, AcidHttp.UrlValidator validator) {
+        return fetchUrlBytes(urlStr, validator, 2500, 3000);
+    }
+
+    static byte[] fetchUrlBytes(
+        String urlStr,
+        AcidHttp.UrlValidator validator,
+        int connectTimeoutMs,
+        int readTimeoutMs
+    ) {
         HttpURLConnection conn = null;
         InputStream is = null;
         try {
@@ -629,7 +840,7 @@ public final class FaviconManager {
             headers.put("User-Agent", BrowserController.UA_MOBILE);
             headers.put("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8");
             conn = AcidHttp.openConnectionWithRedirects(
-                urlStr, "GET", headers, 2500, 3000, 3,
+                urlStr, "GET", headers, connectTimeoutMs, readTimeoutMs, 3,
                 validator != null ? validator : AcidHttp.REMOTE_FETCH_VALIDATOR,
                 AcidHttp.SAME_ORIGIN_CREDENTIALS, null
             );
@@ -747,28 +958,9 @@ public final class FaviconManager {
             }
 
             final int startGen = mCacheGeneration.get();
-            byte[] downloaded = probeAndDownloadFaviconBytes(host);
-            if (mCacheGeneration.get() == startGen) {
-                if (downloaded != null && isValidFaviconBytes(downloaded)) {
-                    saveToDisk(host, downloaded);
-                    Bitmap bmp = decodeFaviconBitmap(downloaded);
-                    if (bmp != null) {
-                        synchronized (mMemCache) {
-                            if (mCacheGeneration.get() == startGen) {
-                                mMemCache.put(host, bmp);
-                            }
-                        }
-                        mUndecodableBitmapCache.remove(host);
-                    } else {
-                        recordUndecodableBitmap(host);
-                    }
-                    mNegativeCache.remove(host);
-                    return buildFaviconResponse(downloaded);
-                }
-
-                recordNegativeLookup(host);
-            } else if (downloaded != null && isValidFaviconBytes(downloaded)) {
-                return buildFaviconResponse(downloaded);
+            ProbeOutcome outcome = probeAndCacheFavicon(host, startGen);
+            if (outcome != null && outcome.rawBytes != null && isValidFaviconBytes(outcome.rawBytes)) {
+                return buildFaviconResponse(outcome.rawBytes);
             }
         } catch (Exception ignored) {}
         return buildEmpty404Response();

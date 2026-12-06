@@ -36,11 +36,25 @@ public class UserscriptStorage {
             }
         });
 
+    private static final class SerializedSnapshot {
+        final String json;
+        final int byteLen;
+
+        SerializedSnapshot(String json, int byteLen) {
+            this.json = json;
+            this.byteLen = byteLen;
+        }
+    }
+
     private final File mStorageFile;
     private final ConcurrentHashMap<String, JSONObject> mStores = new ConcurrentHashMap<String, JSONObject>();
     private final Object mLock = new Object();
     private boolean mLoadFailedReadOnly = false;
     private java.util.concurrent.ScheduledFuture<?> mPendingSaveFuture;
+    // -1L means loaded non-empty from disk and not yet serialized/measured in this process.
+    private long mLastVerifiedBytes = 2L;
+    private long mUnverifiedAddedBytes = 0L;
+    private int mExactSerializeCount = 0;
 
     public UserscriptStorage(File workspaceDir) {
         mStorageFile = new File(workspaceDir, STORAGE_FILE);
@@ -55,8 +69,11 @@ public class UserscriptStorage {
 
     public void load() {
         synchronized (mLock) {
+            AcidIo.cleanupStaleTempFiles(mStorageFile.getParentFile(), STORAGE_FILE, 60_000L);
             mStores.clear();
             mLoadFailedReadOnly = false;
+            mLastVerifiedBytes = 2L;
+            mUnverifiedAddedBytes = 0L;
             if (!mStorageFile.exists()) {
                 return;
             }
@@ -84,6 +101,9 @@ public class UserscriptStorage {
                         if (store != null) {
                             mStores.put(k, store);
                         }
+                    }
+                    if (!mStores.isEmpty()) {
+                        mLastVerifiedBytes = -1L;
                     }
                 }
             } catch (Exception e) {
@@ -118,6 +138,50 @@ public class UserscriptStorage {
         return root.toString();
     }
 
+    static long estimateEntryUpperBoundBytes(String scriptId, String key, Object value) {
+        long overhead = ((long) scriptId.length() + (long) key.length()) * 6L + 32L;
+        long valBytes;
+        if (value == null || value == JSONObject.NULL
+                || value instanceof Boolean || value instanceof Number) {
+            valBytes = 32L;
+        } else if (value instanceof CharSequence) {
+            valBytes = ((CharSequence) value).length() * 6L + 8L;
+        } else if (value instanceof JSONObject || value instanceof org.json.JSONArray) {
+            valBytes = value.toString().length() * 3L + 16L;
+        } else {
+            valBytes = String.valueOf(value).length() * 6L + 16L;
+        }
+        return overhead + valBytes;
+    }
+
+    int getExactSerializeCountForTest() {
+        synchronized (mLock) {
+            return mExactSerializeCount;
+        }
+    }
+
+    private SerializedSnapshot verifyAndSerializeLocked() throws Exception {
+        String serialized = serializeStoresLocked();
+        mExactSerializeCount++;
+        int byteLen = serialized.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        return new SerializedSnapshot(serialized, byteLen);
+    }
+
+    private boolean persistSnapshotLocked(SerializedSnapshot snap) {
+        if (mPendingSaveFuture != null && !mPendingSaveFuture.isDone()) {
+            mPendingSaveFuture.cancel(false);
+        }
+        if (snap.byteLen > MAX_PERSIST_BYTES) {
+            Log.w(TAG, "Refusing to persist userscript storage: serialized size " + snap.byteLen
+                + " exceeds quota " + MAX_PERSIST_BYTES);
+            return false;
+        }
+        AcidIo.writeFileUtf8Safe(mStorageFile, snap.json);
+        mLastVerifiedBytes = snap.byteLen;
+        mUnverifiedAddedBytes = 0L;
+        return true;
+    }
+
     /**
      * Persists storage state immediately to disk. Cancels any pending debounced flushes.
      */
@@ -131,14 +195,8 @@ public class UserscriptStorage {
                 return;
             }
             try {
-                String serialized = serializeStoresLocked();
-                int byteLen = serialized.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-                if (byteLen > MAX_PERSIST_BYTES) {
-                    Log.w(TAG, "Refusing to persist userscript storage: serialized size " + byteLen
-                        + " exceeds quota " + MAX_PERSIST_BYTES);
-                    return;
-                }
-                AcidIo.writeFileUtf8Safe(mStorageFile, serialized);
+                SerializedSnapshot snap = verifyAndSerializeLocked();
+                persistSnapshotLocked(snap);
             } catch (Exception e) {
                 Log.w(TAG, "Failed to persist userscript storage", e);
             }
@@ -170,30 +228,38 @@ public class UserscriptStorage {
             boolean hadKey = store.has(key);
             Object previous = hadKey ? store.opt(key) : null;
             try {
-                store.put(key, value == null ? JSONObject.NULL : value);
-                String serialized = serializeStoresLocked();
-                int byteLen = serialized.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-                if (byteLen > MAX_PERSIST_BYTES) {
-                    // Roll back mutation so in-memory state stays strictly within persistable quota
-                    if (hadKey) {
-                        store.put(key, previous);
-                    } else {
-                        store.remove(key);
-                        if (!hadStore && store.length() == 0) {
-                            mStores.remove(scriptId);
+                Object normalizedVal = value == null ? JSONObject.NULL : value;
+                store.put(key, normalizedVal);
+                long addedUpperBound = estimateEntryUpperBoundBytes(scriptId, key, normalizedVal);
+                boolean needsExactCheck = !debounce
+                    || mLastVerifiedBytes < 0L
+                    || (mLastVerifiedBytes + mUnverifiedAddedBytes + addedUpperBound) > MAX_PERSIST_BYTES;
+                if (needsExactCheck) {
+                    SerializedSnapshot snap = verifyAndSerializeLocked();
+                    if (snap.byteLen > MAX_PERSIST_BYTES) {
+                        // Roll back mutation so in-memory state stays strictly within persistable quota
+                        if (hadKey) {
+                            store.put(key, previous);
+                        } else {
+                            store.remove(key);
+                            if (!hadStore && store.length() == 0) {
+                                mStores.remove(scriptId);
+                            }
                         }
+                        Log.w(TAG, "Rejected setValue for " + scriptId + "/" + key + ": quota exceeded ("
+                            + snap.byteLen + " > " + MAX_PERSIST_BYTES + ")");
+                        return;
                     }
-                    Log.w(TAG, "Rejected setValue for " + scriptId + "/" + key + ": quota exceeded ("
-                        + byteLen + " > " + MAX_PERSIST_BYTES + ")");
-                    return;
-                }
-                if (debounce) {
-                    scheduleDebounceSave();
+                    mLastVerifiedBytes = snap.byteLen;
+                    mUnverifiedAddedBytes = 0L;
+                    if (debounce) {
+                        scheduleDebounceSave();
+                    } else {
+                        persistSnapshotLocked(snap);
+                    }
                 } else {
-                    if (mPendingSaveFuture != null && !mPendingSaveFuture.isDone()) {
-                        mPendingSaveFuture.cancel(false);
-                    }
-                    AcidIo.writeFileUtf8Safe(mStorageFile, serialized);
+                    mUnverifiedAddedBytes += addedUpperBound;
+                    scheduleDebounceSave();
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Failed to set value for script " + scriptId + ", key " + key, e);

@@ -177,6 +177,7 @@ public class AcidSessionStore {
         if (!mSessionsDir.exists()) {
             mSessionsDir.mkdirs();
         }
+        AcidIo.cleanupStaleTempFiles(mSessionsDir, null, 60_000L);
         loadOrCreateInitialSession();
     }
 

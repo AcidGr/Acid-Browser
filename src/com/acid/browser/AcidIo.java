@@ -298,6 +298,37 @@ public final class AcidIo {
         }
     }
 
+    /**
+     * Removes stale {@code .tmp_*} and {@code .bak_*} leftovers created by interrupted atomic writes.
+     *
+     * @param dir Directory to scan.
+     * @param baseFileName Optional base file name prefix (null matches any {@code *.tmp_*} or {@code *.bak_*}).
+     * @param minAgeMs Minimum age in milliseconds before a temp/backup file is eligible for deletion.
+     * @return Number of deleted stale files.
+     */
+    public static int cleanupStaleTempFiles(File dir, String baseFileName, long minAgeMs) {
+        if (dir == null || !dir.isDirectory()) return 0;
+        File[] children = dir.listFiles();
+        if (children == null || children.length == 0) return 0;
+        long now = System.currentTimeMillis();
+        long ageThreshold = Math.max(0L, minAgeMs);
+        int deleted = 0;
+        for (File child : children) {
+            if (child == null || !child.isFile()) continue;
+            String name = child.getName();
+            boolean matches = (baseFileName != null && !baseFileName.isEmpty())
+                ? (name.startsWith(baseFileName + ".tmp_") || name.startsWith(baseFileName + ".bak_"))
+                : (name.contains(".tmp_") || name.contains(".bak_"));
+            if (!matches) continue;
+            if ((now - child.lastModified()) >= ageThreshold) {
+                if (child.delete()) {
+                    deleted++;
+                }
+            }
+        }
+        return deleted;
+    }
+
     /** Formats a byte count as a human-readable size string ({@code 0 B}, {@code KB}, {@code MB}, {@code GB}). */
     public static String formatFileSize(long bytes) {
         if (bytes <= 0L) return "0 B";
