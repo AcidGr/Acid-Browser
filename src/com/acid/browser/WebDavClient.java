@@ -200,22 +200,41 @@ public final class WebDavClient {
         if (context == null) {
             return new WebDavConfig("", DEFAULT_REMOTE_FOLDER, "", "");
         }
-        SharedPreferences sp = prefs(context);
+        return loadConfig(prefs(context));
+    }
+
+    static WebDavConfig loadConfig(SharedPreferences sp) {
+        if (sp == null) {
+            return new WebDavConfig("", DEFAULT_REMOTE_FOLDER, "", "");
+        }
+        String rawPwd = sp.getString(KEY_PASSWORD, "");
+        String pwd = AcidSecretCipher.decrypt(rawPwd);
+        if (AcidSecretCipher.needsMigration(rawPwd) && AcidSecretCipher.isAvailable()) {
+            String enc = AcidSecretCipher.encrypt(pwd);
+            if (AcidSecretCipher.isEncrypted(enc)) {
+                sp.edit().putString(KEY_PASSWORD, enc).apply();
+            }
+        }
         return new WebDavConfig(
             sp.getString(KEY_SERVER_URL, ""),
             sp.getString(KEY_REMOTE_FOLDER, DEFAULT_REMOTE_FOLDER),
             sp.getString(KEY_USERNAME, ""),
-            sp.getString(KEY_PASSWORD, "")
+            pwd
         );
     }
 
     public static void saveConfig(Context context, WebDavConfig config) {
         if (context == null || config == null) return;
-        prefs(context).edit()
+        saveConfig(prefs(context), config);
+    }
+
+    static void saveConfig(SharedPreferences sp, WebDavConfig config) {
+        if (sp == null || config == null) return;
+        sp.edit()
             .putString(KEY_SERVER_URL, config.serverUrl)
             .putString(KEY_REMOTE_FOLDER, config.remoteFolder)
             .putString(KEY_USERNAME, config.username)
-            .putString(KEY_PASSWORD, config.password)
+            .putString(KEY_PASSWORD, AcidSecretCipher.encrypt(config.password))
             .apply();
     }
 

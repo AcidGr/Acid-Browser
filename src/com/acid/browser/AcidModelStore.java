@@ -176,7 +176,7 @@ public class AcidModelStore {
                 o.put("displayName", displayName);
                 o.put("isCustom", isCustom);
                 o.put("baseUrl", baseUrl);
-                o.put("apiKey", apiKey);
+                o.put("apiKey", AcidSecretCipher.encrypt(apiKey));
                 JSONArray arr = new JSONArray();
                 for (ModelEntry m : models) {
                     arr.put(m.toJson());
@@ -194,7 +194,7 @@ public class AcidModelStore {
                 o.optString("displayName", ""),
                 o.optBoolean("isCustom", false),
                 o.optString("baseUrl", ""),
-                o.optString("apiKey", "")
+                AcidSecretCipher.decrypt(o.optString("apiKey", ""))
             );
             JSONArray arr = o.optJSONArray("models");
             if (arr != null) {
@@ -322,6 +322,8 @@ public class AcidModelStore {
         String raw = sp.getString(KEY_PROVIDERS_JSON, null);
         mProviders.clear();
 
+        boolean needsKeyEncryptionMigration = false;
+        boolean hasEncryptedKey = false;
         if (raw != null && !raw.isEmpty()) {
             try {
                 JSONArray arr = new JSONArray(raw);
@@ -330,6 +332,13 @@ public class AcidModelStore {
                     if (o == null) {
                         Log.w(TAG, "provider[" + i + "] is not a JSON object; skipped");
                         continue;
+                    }
+                    String rawKey = o.optString("apiKey", "");
+                    if (!hasEncryptedKey && AcidSecretCipher.isEncrypted(rawKey)) {
+                        hasEncryptedKey = true;
+                    }
+                    if (!needsKeyEncryptionMigration && AcidSecretCipher.needsMigration(rawKey)) {
+                        needsKeyEncryptionMigration = true;
                     }
                     ConfiguredProvider cp = ConfiguredProvider.fromJson(o);
                     if (cp.id.isEmpty()) {
@@ -361,10 +370,16 @@ public class AcidModelStore {
                     mSelectedModelId = "deepseek-flash";
                 }
             }
-            if (savedVer < CURRENT_CATALOG_VERSION) {
+            boolean upgraded = false;
+            boolean keystoreReady = !hasEncryptedKey || AcidSecretCipher.isAvailable();
+            if (savedVer < CURRENT_CATALOG_VERSION && keystoreReady) {
                 upgradeBuiltinCatalog();
+                upgraded = true;
             }
             ensureValidSelection();
+            if (!upgraded && needsKeyEncryptionMigration && AcidSecretCipher.isAvailable()) {
+                saveToPrefsInternal(false);
+            }
         }
     }
 

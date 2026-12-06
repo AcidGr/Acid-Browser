@@ -297,6 +297,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testBaselineSessionToolOptimizations(); }
         });
 
+        // 45. Secret At-Rest Encryption (Android Keystore AES-GCM, Legacy Migration & Fail-Closed Corruption Handling)
+        run("45. Secret At-Rest Encryption: Android Keystore AES-GCM Cipher, Seamless Legacy Migration & Corruption Fail-Closed", new TestCase() {
+            @Override public void execute() throws Exception { testSecretAtRestEncryption(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -8301,6 +8306,178 @@ public final class TestRunner {
             assertTrue(realFile.exists(), "Target data file preserved");
         } finally {
             AcidIo.deleteRecursively(wsRoot);
+        }
+    }
+
+    // =========================================================================
+    // 45. Secret At-Rest Encryption (Android Keystore AES-GCM & Auto-Migration)
+    // =========================================================================
+
+    private static void testSecretAtRestEncryption() throws Exception {
+        try {
+            javax.crypto.KeyGenerator kg = javax.crypto.KeyGenerator.getInstance("AES");
+            kg.init(256);
+            final javax.crypto.SecretKey primaryKey = kg.generateKey();
+            final javax.crypto.SecretKey wrongKey = kg.generateKey();
+
+            AcidSecretCipher.setKeyProviderForTest(new AcidSecretCipher.KeyProvider() {
+                @Override
+                public javax.crypto.SecretKey getOrCreateKey() {
+                    return primaryKey;
+                }
+            });
+
+            // 1. Cipher round-trip, randomized IV, idempotent encrypt, empty pass-through
+            assertTrue(AcidSecretCipher.isAvailable(), "Test Keystore provider is available");
+            assertEquals("", AcidSecretCipher.encrypt(""), "Empty plaintext encrypts to empty");
+            assertEquals("", AcidSecretCipher.decrypt(""), "Empty ciphertext decrypts to empty");
+
+            String secretSample = "sk-test-中文密钥-!@#$%^&*()_+-=123456";
+            String enc1 = AcidSecretCipher.encrypt(secretSample);
+            String enc2 = AcidSecretCipher.encrypt(secretSample);
+            assertTrue(AcidSecretCipher.isEncrypted(enc1) && AcidSecretCipher.isEncrypted(enc2),
+                "Encrypted output starts with enc:v1: prefix");
+            assertTrue(!enc1.contains("sk-test-") && !enc1.equals(enc2),
+                "Ciphertext hides plaintext and uses randomized 12-byte GCM IV");
+            assertEquals(enc1, AcidSecretCipher.encrypt(enc1),
+                "Encrypting an already-encrypted payload is idempotent");
+            assertEquals(secretSample, AcidSecretCipher.decrypt(enc1),
+                "Decrypt recovers exact UTF-8 plaintext");
+            assertEquals(secretSample, AcidSecretCipher.decrypt(enc2),
+                "Decrypt recovers exact UTF-8 plaintext from second IV");
+
+            // 2. Legacy plaintext pass-through vs tampered/corrupted/wrong-key fail-closed
+            assertTrue(AcidSecretCipher.needsMigration("legacy-plain-key"),
+                "Unprefixed non-empty string requires migration");
+            assertTrue(!AcidSecretCipher.needsMigration("") && !AcidSecretCipher.needsMigration(enc1),
+                "Empty or already-encrypted string does not require migration");
+            assertEquals("legacy-plain-key", AcidSecretCipher.decrypt("legacy-plain-key"),
+                "Unprefixed legacy plaintext passes through decrypt safely");
+
+            assertEquals("", AcidSecretCipher.decrypt(AcidSecretCipher.PREFIX_V1 + "!!!not-base64!!!"),
+                "Malformed Base64 payload fails closed to empty");
+            assertEquals("", AcidSecretCipher.decrypt(AcidSecretCipher.PREFIX_V1 + "AAAA"),
+                "Truncated payload fails closed to empty");
+            byte[] rawCombined = java.util.Base64.getDecoder().decode(enc1.substring(AcidSecretCipher.PREFIX_V1.length()));
+            rawCombined[rawCombined.length - 1] ^= 0x01;
+            String tampered = AcidSecretCipher.PREFIX_V1 + java.util.Base64.getEncoder().encodeToString(rawCombined);
+            assertEquals("", AcidSecretCipher.decrypt(tampered),
+                "Tampered GCM tag fails closed to empty");
+
+            AcidSecretCipher.setKeyProviderForTest(new AcidSecretCipher.KeyProvider() {
+                @Override
+                public javax.crypto.SecretKey getOrCreateKey() {
+                    return wrongKey;
+                }
+            });
+            assertEquals("", AcidSecretCipher.decrypt(enc1),
+                "Wrong key fails closed to empty without crashing");
+
+            AcidSecretCipher.setKeyProviderForTest(new AcidSecretCipher.KeyProvider() {
+                @Override
+                public javax.crypto.SecretKey getOrCreateKey() {
+                    return primaryKey;
+                }
+            });
+
+            // 3. AcidModelStore seamless legacy migration & encrypted persistence
+            JSONArray legacyProviders = new JSONArray();
+            legacyProviders.put(new JSONObject()
+                .put("id", "deepseek")
+                .put("displayName", "DeepSeek")
+                .put("isCustom", false)
+                .put("baseUrl", "https://api.deepseek.com/v1")
+                .put("apiKey", "sk-legacy-ds-999")
+                .put("models", new JSONArray().put(new JSONObject().put("id", "deepseek-flash").put("name", "DeepSeek Flash"))));
+            legacyProviders.put(new JSONObject()
+                .put("id", "ollama-local")
+                .put("displayName", "Ollama")
+                .put("isCustom", true)
+                .put("baseUrl", "http://127.0.0.1:11434/v1")
+                .put("apiKey", "")
+                .put("models", new JSONArray().put(new JSONObject().put("id", "qwen3").put("name", "Qwen3"))));
+
+            InMemoryPrefs modelPrefs = new InMemoryPrefs();
+            modelPrefs.edit()
+                .putString("configured_providers_json", legacyProviders.toString())
+                .putString("selected_provider_id", "deepseek")
+                .putString("selected_model_id", "deepseek-flash")
+                .putInt("catalog_version", 99)
+                .apply();
+
+            AcidModelStore migratedStore = new AcidModelStore(modelPrefs);
+            assertEquals("sk-legacy-ds-999", migratedStore.getProvider("deepseek").apiKey,
+                "AcidModelStore decrypts/returns legacy plaintext apiKey seamlessly");
+            assertEquals("", migratedStore.getProvider("ollama-local").apiKey,
+                "AcidModelStore keeps unauthenticated empty apiKey empty");
+            String savedProvidersJson = modelPrefs.getString("configured_providers_json", "");
+            assertTrue(!savedProvidersJson.contains("sk-legacy-ds-999")
+                    && savedProvidersJson.contains(AcidSecretCipher.PREFIX_V1),
+                "AcidModelStore auto-migrates legacy plaintext apiKey to enc:v1: on disk");
+
+            AcidModelStore reloadedStore = new AcidModelStore(modelPrefs);
+            assertEquals("sk-legacy-ds-999", reloadedStore.getProvider("deepseek").apiKey,
+                "AcidModelStore reloads and decrypts encrypted apiKey cleanly");
+
+            // 4. WebDavClient saveConfig / loadConfig & legacy password auto-migration
+            InMemoryPrefs webdavPrefs = new InMemoryPrefs();
+            WebDavClient.WebDavConfig wdCfg = new WebDavClient.WebDavConfig(
+                "https://dav.example.com/remote.php/dav/files/u/", "Acid", "alice", "wd-secret-pwd");
+            WebDavClient.saveConfig(webdavPrefs, wdCfg);
+            String storedPwd = webdavPrefs.getString("webdav_password", "");
+            assertTrue(!storedPwd.equals("wd-secret-pwd") && AcidSecretCipher.isEncrypted(storedPwd),
+                "WebDavClient stores encrypted password with enc:v1: prefix");
+            WebDavClient.WebDavConfig loadedWd = WebDavClient.loadConfig(webdavPrefs);
+            assertEquals("wd-secret-pwd", loadedWd.password,
+                "WebDavClient decrypts stored password on loadConfig");
+
+            InMemoryPrefs legacyWdPrefs = new InMemoryPrefs();
+            legacyWdPrefs.edit()
+                .putString("webdav_url", "https://dav.example.com/")
+                .putString("webdav_username", "bob")
+                .putString("webdav_password", "old-plain-wd-pass")
+                .apply();
+            WebDavClient.WebDavConfig migratedWd = WebDavClient.loadConfig(legacyWdPrefs);
+            assertEquals("old-plain-wd-pass", migratedWd.password,
+                "WebDavClient returns legacy plaintext password seamlessly");
+            String migratedStoredPwd = legacyWdPrefs.getString("webdav_password", "");
+            assertTrue(AcidSecretCipher.isEncrypted(migratedStoredPwd) && !migratedStoredPwd.contains("old-plain-wd-pass"),
+                "WebDavClient auto-migrates legacy plaintext password to enc:v1: on disk");
+
+            // 5. AcidSettings.MCP_AUTH_TOKEN encryption & legacy auto-migration
+            InMemoryPrefs browserPrefs = new InMemoryPrefs();
+            InMemoryPrefs legacyBrowserPrefs = new InMemoryPrefs();
+            android.content.SharedPreferences.Editor tokEd = browserPrefs.edit();
+            AcidSettings.MCP_AUTH_TOKEN.write(tokEd, "mcp-tok-abcdef123456");
+            tokEd.apply();
+            String rawStoredTok = browserPrefs.getString("mcp_auth_token", "");
+            assertTrue(AcidSecretCipher.isEncrypted(rawStoredTok) && !rawStoredTok.contains("mcp-tok-abcdef123456"),
+                "MCP_AUTH_TOKEN writes enc:v1: ciphertext into SharedPreferences");
+            assertEquals("mcp-tok-abcdef123456", AcidSettings.MCP_AUTH_TOKEN.read(browserPrefs, legacyBrowserPrefs),
+                "MCP_AUTH_TOKEN decrypts cleanly on read");
+
+            InMemoryPrefs legacyMcpPrefs = new InMemoryPrefs();
+            legacyMcpPrefs.edit().putString("mcp_auth_token", "legacy-mcp-plain-987").apply();
+            assertEquals("legacy-mcp-plain-987", AcidSettings.MCP_AUTH_TOKEN.read(legacyMcpPrefs, legacyBrowserPrefs),
+                "Legacy plaintext MCP token reads cleanly");
+            String migratedMcpStored = legacyMcpPrefs.getString("mcp_auth_token", "");
+            assertTrue(AcidSecretCipher.isEncrypted(migratedMcpStored) && !migratedMcpStored.contains("legacy-mcp-plain-987"),
+                "Legacy plaintext MCP token auto-migrates in place to enc:v1:");
+
+            // 6. Unavailable Keystore provider degrades safely
+            AcidSecretCipher.setKeyProviderForTest(new AcidSecretCipher.KeyProvider() {
+                @Override
+                public javax.crypto.SecretKey getOrCreateKey() throws Exception {
+                    throw new java.security.KeyStoreException("Simulated unavailable TEE");
+                }
+            });
+            assertTrue(!AcidSecretCipher.isAvailable(), "Unavailable Keystore reports isAvailable()=false");
+            assertEquals("fallback-plain", AcidSecretCipher.encrypt("fallback-plain"),
+                "Unavailable Keystore preserves plaintext input on encrypt without crashing");
+            assertEquals("", AcidSecretCipher.decrypt(enc1),
+                "Unavailable Keystore fails closed to empty on encrypted payload");
+        } finally {
+            AcidSecretCipher.resetForTest();
         }
     }
 }

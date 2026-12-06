@@ -178,10 +178,16 @@ public final class AcidSettings {
 
     public static final class StringKey extends SettingKey<String> {
         private final boolean mTrimOnWrite;
+        private final boolean mEncryptAtRest;
 
         StringKey(String prefKey, String jsonKey, String defaultValue, String title, boolean exportToJson, boolean trimOnWrite) {
+            this(prefKey, jsonKey, defaultValue, title, exportToJson, trimOnWrite, false);
+        }
+
+        StringKey(String prefKey, String jsonKey, String defaultValue, String title, boolean exportToJson, boolean trimOnWrite, boolean encryptAtRest) {
             super(prefKey, jsonKey, defaultValue != null ? defaultValue : "", title, exportToJson);
             mTrimOnWrite = trimOnWrite;
+            mEncryptAtRest = encryptAtRest;
         }
 
         @Override
@@ -192,13 +198,27 @@ public final class AcidSettings {
 
         @Override
         public String read(SharedPreferences primary, SharedPreferences legacy) {
-            String val = primary.getString(prefKey, defaultValue);
-            return val != null ? val : defaultValue;
+            String raw = primary.getString(prefKey, defaultValue);
+            if (!mEncryptAtRest) {
+                return raw != null ? raw : defaultValue;
+            }
+            if (raw == null) {
+                return defaultValue;
+            }
+            String clean = sanitize(AcidSecretCipher.decrypt(raw));
+            if (AcidSecretCipher.needsMigration(raw) && !clean.isEmpty() && AcidSecretCipher.isAvailable()) {
+                String enc = AcidSecretCipher.encrypt(clean);
+                if (AcidSecretCipher.isEncrypted(enc)) {
+                    primary.edit().putString(prefKey, enc).apply();
+                }
+            }
+            return clean;
         }
 
         @Override
         public void write(SharedPreferences.Editor editor, String value) {
-            editor.putString(prefKey, sanitize(value));
+            String clean = sanitize(value);
+            editor.putString(prefKey, mEncryptAtRest ? AcidSecretCipher.encrypt(clean) : clean);
         }
 
         @Override
@@ -526,9 +546,9 @@ public final class AcidSettings {
         "mcp_lan_enabled", null, false, "MCP 允许局域网连接", false, false
     ));
 
-    // Internal persisted state (not exported to settings.json)
+    // Internal persisted state (not exported to settings.json; encrypted at rest)
     public static final StringKey MCP_AUTH_TOKEN = register(new StringKey(
-        "mcp_auth_token", null, "", "MCP 访问令牌", false, true
+        "mcp_auth_token", null, "", "MCP 访问令牌", false, true, true
     ));
 
     // Internal persisted state (not exported to settings.json)
