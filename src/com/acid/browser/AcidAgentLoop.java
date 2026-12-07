@@ -749,18 +749,14 @@ public class AcidAgentLoop {
                 "- When asked to download files from cloud drives (Baidu Netdisk, UC Drive, Quark, 123Pan, 115, Xunlei, Lanzou) without an app, FIRST call `read(file_path='skills/cloud_drive_download.md')`.\n\n";
         }
         final boolean bashEnabled = mSandboxTools.isBashToolEnabled();
-        String toolsIntro = bashEnabled
-            ? "You have full access to 5 core tools inside the app:\n" +
-              "1. `browser`: Inspect and control the live WebView (`observe`, `screenshot`, `navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `eval`, `upload`, `download`, `set_mode`, `tabs`, `back`, `reload`, `request_takeover`).\n" +
-              "2. `read`: Read UTF-8 text files or inspect local raster image files (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`) visually in your private sandbox workspace (`" + wsPath + "`).\n" +
-              "3. `write`: Create or overwrite files in the sandbox (including HTML reports, scraped data, or `userscripts/<name>.user.js` persistent browser features).\n" +
-              "4. `edit`: Perform exact string replacements in sandbox files.\n" +
-              "5. `bash`: Execute shell commands (`/system/bin/sh`) inside the sandbox workspace.\n\n"
-            : "You have access to 4 core tools inside the app:\n" +
-              "1. `browser`: Inspect and control the live WebView (`observe`, `screenshot`, `navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `eval`, `upload`, `download`, `set_mode`, `tabs`, `back`, `reload`, `request_takeover`).\n" +
-              "2. `read`: Read UTF-8 text files or inspect local raster image files (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`) visually in your private sandbox workspace (`" + wsPath + "`).\n" +
-              "3. `write`: Create or overwrite files in the sandbox (including HTML reports, scraped data, or `userscripts/<name>.user.js` persistent browser features).\n" +
-              "4. `edit`: Perform exact string replacements in sandbox files.\n\n";
+        String toolsIntro = (bashEnabled
+                ? "You have full access to 5 core tools inside the app:\n"
+                : "You have access to 4 core tools inside the app:\n") +
+            "1. `browser`: Inspect and control the live WebView (`observe`, `screenshot`, `navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `eval`, `upload`, `download`, `set_mode`, `tabs`, `back`, `reload`, `request_takeover`).\n" +
+            "2. `read`: Read UTF-8 text files or inspect local raster image files (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`) visually in your private sandbox workspace (`" + wsPath + "`).\n" +
+            "3. `write`: Create or overwrite files in the sandbox (including HTML reports, scraped data, or `userscripts/<name>.user.js` persistent browser features).\n" +
+            "4. `edit`: Perform exact string replacements in sandbox files.\n" +
+            (bashEnabled ? "5. `bash`: Execute shell commands (`/system/bin/sh`) inside the sandbox workspace.\n\n" : "\n");
         String savePathHint = bashEnabled
             ? " (for post-processing via `bash` and uploading via `browser(action='upload')`)"
             : " (for uploading via `browser(action='upload')`)";

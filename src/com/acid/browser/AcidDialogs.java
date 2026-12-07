@@ -147,7 +147,6 @@ public final class AcidDialogs {
         String initialValue,
         String hint,
         int minLines,
-        int maxLines,
         String confirmText,
         final String emptyErrorToast,
         final InputSubmitListener listener
@@ -159,7 +158,6 @@ public final class AcidDialogs {
         }
         final EditText et = AcidWidgets.inputField(ctx, dark, initialValue, hint, false);
         et.setMinLines(minLines);
-        et.setMaxLines(maxLines);
         et.setGravity(Gravity.TOP | Gravity.START);
         form.addView(et);
 
@@ -169,12 +167,12 @@ public final class AcidDialogs {
             .setPositiveButton(confirmText, new AcidDialog.OnActionListener() {
                 @Override
                 public boolean onAction(Dialog dialog) {
-                    String val = et.getText() != null ? et.getText().toString().trim() : "";
-                    if (val.isEmpty() && !TextUtils.isEmpty(emptyErrorToast)) {
+                    String raw = et.getText() != null ? et.getText().toString() : "";
+                    if (raw.trim().isEmpty() && !TextUtils.isEmpty(emptyErrorToast)) {
                         AcidFeedback.warn(ctx, emptyErrorToast);
                         return false;
                     }
-                    return listener == null || listener.onSubmit(val);
+                    return listener == null || listener.onSubmit(raw);
                 }
             })
             .setNegativeButton("取消", null)

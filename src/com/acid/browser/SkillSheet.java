@@ -3,11 +3,13 @@ package com.acid.browser;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Typeface;
+import android.text.Editable;
 import android.text.InputType;
-import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.View;
 import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -589,7 +591,7 @@ public class SkillSheet extends AcidBottomSheetView {
             "Markdown 内容",
             initialContent,
             "---\nname: my-skill\ndescription: 技能描述\n---\n",
-            5, 12,
+            5,
             "下一步",
             "内容不能为空",
             new AcidDialogs.InputSubmitListener() {
@@ -630,30 +632,70 @@ public class SkillSheet extends AcidBottomSheetView {
     }
 
     private void showEditSkillDialog(final String relSkillPath, String currentContent) {
-        final Context ctx = getContext();
-        AcidDialogs.inputMultiLine(
-            ctx, mIsDarkMode,
-            "编辑: " + relSkillPath,
-            "编辑文件内容...",
-            currentContent,
-            "",
-            6, 15,
-            "保存修改",
-            "内容不能为空",
-            new AcidDialogs.InputSubmitListener() {
-                @Override
-                public boolean onSubmit(String content) {
-                    boolean ok = mManager != null && mManager.saveSkill(relSkillPath, content);
-                    if (ok) {
-                        AcidFeedback.ok(ctx, "已更新 " + relSkillPath);
-                        refreshActivePage();
-                        return true;
-                    } else {
-                        AcidFeedback.warn(ctx, "保存失败");
-                        return false;
+        pushPage(buildSkillEditorPage(relSkillPath, currentContent));
+    }
+
+    private SheetPage buildSkillEditorPage(final String relSkillPath, String initialContent) {
+        final String original = initialContent != null ? initialContent : "";
+        final String[] draft = new String[] { original };
+        return new SheetPage("编辑: " + relSkillPath, new FullPageRenderer() {
+            @Override
+            public void render(LinearLayout pinned, LinearLayout container, LinearLayout footer) {
+                final Context ctx = getContext();
+                container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "文件内容"));
+
+                final EditText et = AcidWidgets.codeEditorField(ctx, mIsDarkMode, draft[0], "", 16);
+                et.addTextChangedListener(new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                    @Override public void afterTextChanged(Editable s) {
+                        draft[0] = s != null ? s.toString() : "";
                     }
-                }
+                });
+                container.addView(et);
+
+                TextView btnCancel = AcidWidgets.secondaryButton(
+                    ctx, mIsDarkMode, "取消", AcidTheme.muted(mIsDarkMode),
+                    new OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            popPage();
+                        }
+                    }
+                );
+                TextView btnSave = AcidWidgets.primaryButton(
+                    ctx, mIsDarkMode, "保存修改", AcidTheme.accent(mIsDarkMode),
+                    new OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            AcidTheme.hideKeyboard(SkillSheet.this);
+                            String content = et.getText() != null ? et.getText().toString() : "";
+                            if (content.trim().isEmpty()) {
+                                AcidFeedback.warn(ctx, "内容不能为空");
+                                return;
+                            }
+                            if (content.equals(original)) {
+                                popPage();
+                                return;
+                            }
+                            boolean ok;
+                            mSuppressRefreshOnToggle = true;
+                            try {
+                                ok = mManager != null && mManager.saveSkill(relSkillPath, content);
+                            } finally {
+                                mSuppressRefreshOnToggle = false;
+                            }
+                            if (ok) {
+                                AcidFeedback.ok(ctx, "已更新 " + relSkillPath);
+                                popPage();
+                            } else {
+                                AcidFeedback.warn(ctx, "保存失败");
+                            }
+                        }
+                    }
+                );
+                footer.addView(AcidWidgets.buttonRow(ctx, btnCancel, btnSave));
             }
-        );
+        });
     }
 }

@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -864,6 +865,31 @@ public final class AcidWidgets {
         );
         lp.bottomMargin = AcidTheme.dp(ctx, 10);
         et.setLayoutParams(lp);
+        return et;
+    }
+
+    /**
+     * Multi-line monospace code/Markdown editor field that expands naturally inside an outer
+     * {@link android.widget.ScrollView} without triggering nested-scroll touch interception lock.
+     */
+    public static EditText codeEditorField(
+        Context ctx,
+        boolean dark,
+        String initialValue,
+        String hint,
+        int minLines
+    ) {
+        EditText et = inputField(ctx, dark, initialValue, hint, false);
+        et.setTypeface(Typeface.MONOSPACE);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, AcidTheme.SP_FIELD_LABEL);
+        et.setGravity(Gravity.TOP | Gravity.START);
+        et.setInputType(
+            InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        );
+        et.setSingleLine(false);
+        et.setMinLines(Math.max(1, minLines));
         return et;
     }
 

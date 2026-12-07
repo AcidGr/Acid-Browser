@@ -1452,7 +1452,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         FrameLayout btn = new FrameLayout(this);
         btn.setClickable(true);
         btn.setFocusable(true);
-        btn.setBackground(AcidTheme.pillBg(this, Color.parseColor("#99000000"), Color.parseColor("#44FFFFFF"), dp(21)));
+        btn.setBackground(AcidTheme.pillBg(this, AcidTheme.FULLSCREEN_EXIT_BG, AcidTheme.FULLSCREEN_EXIT_STROKE, dp(21)));
         AcidIcons.SvgIconView icon = new AcidIcons.SvgIconView(this, AcidIcons.ICON_FULLSCREEN_EXIT, Color.WHITE, 20);
         btn.addView(icon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
         btn.setOnClickListener(new View.OnClickListener() {
@@ -1487,7 +1487,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
     private void styleInAppToastView(TextView tv, int level) {
         if (tv == null) return;
-        int bg = mIsDarkMode ? Color.parseColor("#EE16161C") : Color.parseColor("#F01E293B");
+        int bg = AcidTheme.toastBg(mIsDarkMode);
         int stroke;
         if (level == AcidFeedback.LEVEL_OK) {
             stroke = AcidTheme.COLOR_GREEN;
@@ -1496,10 +1496,10 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         } else if (level == AcidFeedback.LEVEL_ERROR) {
             stroke = AcidTheme.COLOR_RED;
         } else {
-            stroke = mIsDarkMode ? Color.parseColor("#334155") : Color.parseColor("#475569");
+            stroke = AcidTheme.toastStroke(mIsDarkMode);
         }
         tv.setBackground(AcidTheme.cardBorderBg(this, bg, stroke, 1, AcidTheme.RADIUS_CARD));
-        tv.setTextColor(Color.parseColor("#F8FAFC"));
+        tv.setTextColor(AcidTheme.TOAST_TEXT);
     }
 
     private boolean renderInAppToast(String translatedMessage, int level, long durationMs) {

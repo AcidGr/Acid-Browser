@@ -3,11 +3,14 @@ package com.acid.browser;
 import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Typeface;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -537,7 +540,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
         });
     }
 
-    /** Full-screen source editor; saves back to the same file and reloads the engine. */
+    /** Opens the Tier-2 full-sheet source editor; saves back to the same file and reloads the engine. */
     private void showEditor(final UserscriptMeta meta) {
         final Context ctx = getContext();
         final String original = (mManager != null && meta != null) ? mManager.readScriptSource(meta.fileName) : null;
@@ -545,36 +548,77 @@ public class UserscriptSheet extends AcidBottomSheetView {
             AcidFeedback.error(ctx, "无法读取脚本文件");
             return;
         }
-        AcidDialogs.inputMultiLine(
-            ctx, mIsDarkMode,
-            "编辑「" + meta.name + "」",
-            "脚本源码",
-            original,
-            "// ==UserScript== ...",
-            12, 40,
-            "保存",
-            "脚本内容不能为空",
-            new AcidDialogs.InputSubmitListener() {
-                @Override
-                public boolean onSubmit(String input) {
-                    if (input.equals(original.trim())) return true;
-                    UserscriptMeta fresh = UserscriptMeta.parse(meta.fileName, input);
-                    if (!fresh.hasMetadata) {
-                        AcidFeedback.warn(ctx, "缺少 ==UserScript== 元数据块");
-                        return false;
+        pushPage(buildSourceEditorPage(meta, original));
+    }
+
+    private SheetPage buildSourceEditorPage(final UserscriptMeta meta, final String original) {
+        final String[] draft = new String[] { original };
+        return new SheetPage("编辑「" + meta.name + "」", new FullPageRenderer() {
+            @Override
+            public void render(LinearLayout pinned, LinearLayout container, LinearLayout footer) {
+                final Context ctx = getContext();
+                container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "脚本源码"));
+                container.addView(AcidWidgets.descriptionText(ctx, mIsDarkMode, meta.fileName));
+
+                final EditText et = AcidWidgets.codeEditorField(
+                    ctx, mIsDarkMode, draft[0], "// ==UserScript== ...", 16
+                );
+                et.addTextChangedListener(new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                    @Override public void afterTextChanged(Editable s) {
+                        draft[0] = s != null ? s.toString() : "";
                     }
-                    String err = mManager.installUserscript(meta.fileName, input);
-                    if (err != null) {
-                        AcidFeedback.error(ctx, "保存失败: " + err);
-                        return false;
+                });
+                container.addView(et);
+
+                TextView btnCancel = AcidWidgets.secondaryButton(
+                    ctx, mIsDarkMode, "取消", AcidTheme.muted(mIsDarkMode),
+                    new OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            popPage();
+                        }
                     }
-                    AcidFeedback.ok(ctx, "已保存「" + fresh.name + "」");
-                    if (mActionListener != null) mActionListener.onScriptsChanged();
-                    refreshActivePage();
-                    return true;
-                }
+                );
+                TextView btnSave = AcidWidgets.primaryButton(
+                    ctx, mIsDarkMode, "保存", AcidTheme.accent(mIsDarkMode),
+                    new OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            AcidTheme.hideKeyboard(UserscriptSheet.this);
+                            String input = et.getText() != null ? et.getText().toString() : "";
+                            if (input.trim().isEmpty()) {
+                                AcidFeedback.warn(ctx, "脚本内容不能为空");
+                                return;
+                            }
+                            if (input.equals(original)) {
+                                popPage();
+                                return;
+                            }
+                            UserscriptMeta fresh = UserscriptMeta.parse(meta.fileName, input);
+                            if (!fresh.hasMetadata) {
+                                AcidFeedback.warn(ctx, "缺少 ==UserScript== 元数据块");
+                                return;
+                            }
+                            if (mManager == null) {
+                                AcidFeedback.error(ctx, "保存失败");
+                                return;
+                            }
+                            String err = mManager.installUserscript(meta.fileName, input);
+                            if (err != null) {
+                                AcidFeedback.error(ctx, "保存失败: " + err);
+                                return;
+                            }
+                            AcidFeedback.ok(ctx, "已保存「" + fresh.name + "」");
+                            if (mActionListener != null) mActionListener.onScriptsChanged();
+                            popPage();
+                        }
+                    }
+                );
+                footer.addView(AcidWidgets.buttonRow(ctx, btnCancel, btnSave));
             }
-        );
+        });
     }
 
     /** Checks {@code @updateURL} in the background and offers to install a newer version. */
@@ -664,15 +708,16 @@ public class UserscriptSheet extends AcidBottomSheetView {
             "脚本 URL 或源码",
             "",
             "https://.../script.user.js",
-            4, 8,
+            4,
             "安装",
             "请输入脚本链接或源码",
             new AcidDialogs.InputSubmitListener() {
                 @Override
                 public boolean onSubmit(String input) {
-                    if (input.startsWith("http://") || input.startsWith("https://")) {
-                        String inferred = UserscriptManager.inferFileNameFromUrl(input);
-                        requestInstallFromUrl(input, inferred);
+                    String trimmed = input.trim();
+                    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                        String inferred = UserscriptManager.inferFileNameFromUrl(trimmed);
+                        requestInstallFromUrl(trimmed, inferred);
                         return true;
                     } else if (input.contains("==UserScript==")) {
                         String resolved = (mManager != null)

@@ -137,6 +137,15 @@ public final class AcidTheme {
     private static final int DARK_TAKEOVER_BG = Color.parseColor("#261B06");
     /** Floating HUD label background above the web view. */
     public static final int OVERLAY_LABEL_BG = Color.parseColor("#E60A0E14");
+    /** Fullscreen exit floating button colors. */
+    public static final int FULLSCREEN_EXIT_BG = Color.parseColor("#99000000");
+    public static final int FULLSCREEN_EXIT_STROKE = Color.parseColor("#44FFFFFF");
+    /** In-app floating toast colors. */
+    public static final int TOAST_TEXT = Color.parseColor("#F8FAFC");
+    private static final int LIGHT_TOAST_BG = Color.parseColor("#F01E293B");
+    private static final int DARK_TOAST_BG = Color.parseColor("#EE16161C");
+    private static final int LIGHT_TOAST_STROKE = Color.parseColor("#475569");
+    private static final int DARK_TOAST_STROKE = Color.parseColor("#334155");
 
     // Unified neutral surfaces (no blue-slate vs carbon clash in dark mode)
     private static final int LIGHT_SUBTLE = Color.parseColor("#F1F5F9");
@@ -246,6 +255,8 @@ public final class AcidTheme {
     public static int pressedBg(boolean dark) { return dark ? DARK_ROW_PRESSED : LIGHT_ROW_PRESSED; }
     public static int overviewHeaderBg(boolean dark) { return dark ? DARK_MENU_ITEM_BG : LIGHT_MENU_ITEM_BG; }
     public static int rowPressed(boolean dark) { return dark ? DARK_ROW_PRESSED : LIGHT_ROW_PRESSED; }
+    public static int toastBg(boolean dark) { return dark ? DARK_TOAST_BG : LIGHT_TOAST_BG; }
+    public static int toastStroke(boolean dark) { return dark ? DARK_TOAST_STROKE : LIGHT_TOAST_STROKE; }
 
     public static int switchThumb(boolean dark, boolean checked) {
         if (checked) return accent(dark);

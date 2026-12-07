@@ -9,9 +9,9 @@
 | 层级 | 组件基类 | 视觉与导航语义 |
 |---|---|---|
 | **Tier 0：视口浮层** | `TabsOverviewView`、`AgentFloatingView`（实现 `AcidOverlay`） | 嵌入在主视口内的抽屉或网格，统一通过 `show()` / `dismiss()` 控制显隐。 |
-| **Tier 1：一级底部弹窗** | `AcidBottomSheetView`（通过 `OverlayStackManager.openRootModal` 打开） | 顶栏显示 `[标题 (16sp Bold)] ... [右上角动作?] [✕]`，**不显示** `←`；点击 `[✕]`、背景遮罩或系统返回键均关闭弹窗。 |
-| **Tier 2：二级子页面** | `SheetPage`（通过 `pushPage` 或 `OverlayStackManager.pushModal` 压栈） | 顶栏自动显示 **`[← 标题 (16sp Bold)] ... [右上角动作?] [✕]`**；点击 **`[←]` 或系统返回键**始终回退上一级并恢复滚动位置与草稿；点击 **`[✕]` 或背景遮罩**始终一次性关闭整个弹窗流回到网页。 |
-| **Tier 3：模态对话框** | `AcidDialog` / `AcidDialogs` | 居中 `16dp` 圆角卡片，标题采用 `SP_DIALOG_TITLE (15sp Bold)`，仅用于确认、单/多选选择器、轻量输入框。复杂详情（如脚本详情）一律使用 Tier-2 子页而非对话框。 |
+| **Tier 1：一级底部弹窗** | `AcidBottomSheetView`（通过 `OverlayStackManager.openRootModal` 打开） | 顶栏显示 `[标题 (17sp Bold)] ... [右上角动作?] [✕]`，**不显示** `←`；点击 `[✕]`、背景遮罩或系统返回键均关闭弹窗。 |
+| **Tier 2：二级子页面** | `SheetPage`（通过 `pushPage` 或 `OverlayStackManager.pushModal` 压栈） | 顶栏自动显示 **`[← 标题 (17sp Bold)] ... [右上角动作?] [✕]`**；点击 **`[←]` 或系统返回键**始终回退上一级并恢复滚动位置与草稿；点击 **`[✕]` 或背景遮罩**始终一次性关闭整个弹窗流回到网页。 |
+| **Tier 3：模态对话框** | `AcidDialog` / `AcidDialogs` | 居中 `16dp` 圆角卡片，标题采用 `SP_DIALOG_TITLE (16sp Bold)`，仅用于确认、单/多选选择器、轻量输入框。复杂详情与长文/源码编辑（如脚本详情、源码编辑）一律使用 Tier-2 子页而非对话框。 |
 | **Tier 4：上下文菜单** | `AcidContextMenu` | 跟随长按坐标或锚点行弹出的 `12dp` 圆角菜单，自动防越界裁剪。 |
 
 ---

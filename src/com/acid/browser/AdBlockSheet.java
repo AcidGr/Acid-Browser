@@ -234,16 +234,12 @@ public class AdBlockSheet extends AcidBottomSheetView {
                 customCard.addView(AcidWidgets.fieldLabel(ctx, mIsDarkMode, "规则列表（支持 ||domain^ 与 ##selector）"));
 
                 String initialCustom = mDraftCustomRules != null ? mDraftCustomRules : mManager.getCustomRulesText();
-                final EditText etCustom = AcidWidgets.inputField(
+                final EditText etCustom = AcidWidgets.codeEditorField(
                     ctx, mIsDarkMode,
                     initialCustom,
                     "||ads.example.com^\nexample.com##.banner",
-                    false
+                    5
                 );
-                etCustom.setTypeface(Typeface.MONOSPACE);
-                etCustom.setMinLines(4);
-                etCustom.setMaxLines(8);
-                etCustom.setGravity(Gravity.TOP | Gravity.START);
                 etCustom.addTextChangedListener(new TextWatcher() {
                     @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
                     @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}

@@ -1295,7 +1295,6 @@ public final class AcidLocale {
         EN_MAP.put("复制内容", "Copy Content");
         EN_MAP.put("已复制附属文件内容", "Copied companion file content");
         EN_MAP.put("编辑文件", "Edit File");
-        EN_MAP.put("编辑文件内容...", "Edit file content...");
         EN_MAP.put("重置内置技能", "Reset Built-in Skill");
         EN_MAP.put("已重置为官方默认版本", "Reset to default version");
         EN_MAP.put("重置失败", "Reset failed");
