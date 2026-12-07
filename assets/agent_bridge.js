@@ -756,7 +756,9 @@
                 if (priority > 0 && (!inVp || isElementExposed(el, localRect))) {
                     const role = roleAttr || tag;
                     const label = extractElementLabel(el, labelLookup, hiddenSet);
-                    if (label || (tag !== 'div' && tag !== 'span') || role !== tag) {
+                    const rawHref = tag === 'a' ? (el.getAttribute('href') || el.href || '').trim() : '';
+                    const hasUsefulHref = !!(rawHref && rawHref !== '#' && !rawHref.toLowerCase().startsWith('javascript:'));
+                    if (label || (tag === 'a' ? hasUsefulHref : (tag !== 'div' && tag !== 'span')) || role !== tag) {
                         if (style.cursor === 'pointer') {
                             nextPointerCaptured = true;
                         }
@@ -837,17 +839,20 @@
         if (n === 0) return [];
         const dropped = new Array(n);
 
-        // Pass A: Suppress redundant low-priority wrappers whose text & box sit inside a parent candidate
+        // Pass A: Suppress redundant low-priority child wrappers inside an ancestor candidate
         for (let i = 0; i < n; i++) {
             const c = candidates[i];
-            if (c.priority > 1 || c.parentCandIdx < 0 || !c.label) continue;
+            if (c.priority > 2 || c.parentCandIdx < 0 || !c.label) continue;
             let pIdx = c.parentCandIdx;
             while (pIdx >= 0 && dropped[pIdx]) {
                 pIdx = candidates[pIdx].parentCandIdx;
             }
             if (pIdx < 0) continue;
             const p = candidates[pIdx];
-            if (p.label && (p.label === c.label || p.label.includes(c.label))) {
+            if (!p.label) continue;
+            const labelDup = (c.priority <= 1 && (p.label === c.label || p.label.includes(c.label)))
+                || (c.priority <= p.priority && p.label.toLowerCase() === c.label.toLowerCase());
+            if (labelDup) {
                 const pb = p.box;
                 const cr = c.rect;
                 if (cr.left >= pb.x - 4 && cr.top >= pb.y - 4 &&
@@ -904,7 +909,8 @@
             }
         }
 
-        // Pass C: Drop table cell wrappers (td/th) that contain a surviving interactive descendant
+        // Pass C: Drop table cell wrappers (td/th) and redundant non-semantic wrappers (priority <= 2)
+        // that wrap a higher-priority identical-label control or >=2 strong interactive descendants (priority >= 3).
         const surviving = [];
         for (let i = 0; i < n; i++) {
             if (!dropped[i]) surviving.push(candidates[i]);
@@ -921,6 +927,23 @@
                     }
                 }
                 if (wrapsSurvivor) continue;
+            } else if (cur.priority <= 2) {
+                let strongChildCount = 0;
+                let sameLabelHigherChild = false;
+                const curLabelLower = (cur.label || '').toLowerCase();
+                for (let j = 0; j < surviving.length; j++) {
+                    if (i === j) continue;
+                    const other = surviving[j];
+                    if (other.priority <= cur.priority && other.priority < 3) continue;
+                    if (!cur.el.contains || !cur.el.contains(other.el)) continue;
+                    if (other.priority >= 3) strongChildCount++;
+                    if (curLabelLower && other.priority > cur.priority && (other.label || '').toLowerCase() === curLabelLower) {
+                        sameLabelHigherChild = true;
+                        break;
+                    }
+                    if (strongChildCount >= 2) break;
+                }
+                if (sameLabelHigherChild || strongChildCount >= 2) continue;
             }
             finalList.push(cur);
         }

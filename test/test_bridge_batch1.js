@@ -1427,4 +1427,123 @@ console.log('✓ Case 35: Text click resolves custom elements and picks tighter 
 }
 console.log('✓ Case 36: Page Text Excerpt inserts clean separators across custom elements');
 
-console.log('\n[TestBridgeBatch1] All 36 Batch-1/Batch-2/Bridge-V2 JS regression checks PASSED!\n');
+// Case 37: Non-semantic wrapper pruning eliminates duplicate shells while preserving leaf cards & single-button rows
+{
+    const btnSing = makeEl('button', {
+        id: 'btn_sing',
+        text: '唱歌跳舞',
+        rect: { left: 20, top: 20, width: 90, height: 32, right: 110, bottom: 52 }
+    });
+    const divWrapSing = makeEl('div', {
+        id: 'wrap_sing',
+        rect: { left: 10, top: 10, width: 110, height: 52, right: 120, bottom: 62 },
+        children: [btnSing]
+    });
+
+    const spanHot = makeEl('span', {
+        id: 'span_hot',
+        text: '热门',
+        rect: { left: 24, top: 80, width: 50, height: 24, right: 74, bottom: 104 }
+    });
+    const liHot = makeEl('li', {
+        id: 'li_hot',
+        rect: { left: 10, top: 76, width: 100, height: 32, right: 110, bottom: 108 },
+        children: [spanHot]
+    });
+
+    const linkA = makeEl('a', {
+        id: 'nav_a1',
+        text: '首页',
+        attrs: { href: '/home' },
+        rect: { left: 16, top: 126, width: 60, height: 28, right: 76, bottom: 154 }
+    });
+    const linkB = makeEl('a', {
+        id: 'nav_a2',
+        text: '番剧',
+        attrs: { href: '/anime' },
+        rect: { left: 84, top: 126, width: 60, height: 28, right: 144, bottom: 154 }
+    });
+    const navWrapDiv = makeEl('div', {
+        id: 'nav_wrap_div',
+        rect: { left: 10, top: 120, width: 220, height: 40, right: 230, bottom: 160 },
+        children: [linkA, linkB]
+    });
+
+    const leafCard = makeEl('uni-view', {
+        id: 'leaf_card',
+        text: '公明餐厅 0.5km',
+        rect: { left: 10, top: 180, width: 260, height: 48, right: 270, bottom: 228 }
+    });
+
+    const delBtn = makeEl('button', {
+        id: 'row_del_btn',
+        text: '删除',
+        rect: { left: 220, top: 246, width: 50, height: 28, right: 270, bottom: 274 }
+    });
+    const orderRow = makeEl('uni-view', {
+        id: 'order_row',
+        rect: { left: 10, top: 240, width: 270, height: 40, right: 280, bottom: 280 },
+        children: [
+            makeEl('uni-text', {
+                text: '订单 #101',
+                rect: { left: 16, top: 246, width: 100, height: 28, right: 116, bottom: 274 }
+            }),
+            delBtn
+        ]
+    });
+
+    const boundSet = new Set([divWrapSing, spanHot, liHot, navWrapDiv, leafCard, orderRow]);
+    const prevProbe = global.__acidHasClickListener;
+    global.__acidHasClickListener = (el) => boundSet.has(el);
+    bodyEl.children = [divWrapSing, liHot, navWrapDiv, leafCard, orderRow];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        const tagsAndLabels = obs.elements.map(e => e.tag + ':' + e.label);
+        assert.deepStrictEqual(
+            tagsAndLabels,
+            ['button:唱歌跳舞', 'li:热门', 'a:首页', 'a:番剧', 'uni-view:公明餐厅 0.5km', 'uni-view:订单 #101 删除', 'button:删除'],
+            'Duplicate priority-2 wrappers & multi-control nav div pruned while leaf card & 1-button row survive: ' + JSON.stringify(tagsAndLabels)
+        );
+    } finally {
+        bodyEl.children = [];
+        if (prevProbe === undefined) delete global.__acidHasClickListener;
+        else global.__acidHasClickListener = prevProbe;
+    }
+}
+console.log('✓ Case 37: Non-semantic wrapper pruning drops duplicate shells while preserving leaf views and 1-button rows');
+
+// Case 38: Empty <a> shells with no label and no meaningful href are filtered cleanly
+{
+    const blankNoAttr = makeEl('a', {
+        rect: { left: 10, top: 20, width: 40, height: 24, right: 50, bottom: 44 }
+    });
+    const blankHashHref = makeEl('a', {
+        attrs: { href: '#' },
+        rect: { left: 60, top: 20, width: 40, height: 24, right: 100, bottom: 44 }
+    });
+    const blankJsHref = makeEl('a', {
+        attrs: { href: 'javascript:;' },
+        rect: { left: 110, top: 20, width: 40, height: 24, right: 150, bottom: 44 }
+    });
+    const iconSearchLink = makeEl('a', {
+        attrs: { href: '/search' },
+        rect: { left: 160, top: 20, width: 40, height: 24, right: 200, bottom: 44 }
+    });
+    iconSearchLink.href = '/search';
+    const labeledNoHref = makeEl('a', {
+        text: '首页',
+        rect: { left: 210, top: 20, width: 60, height: 24, right: 270, bottom: 44 }
+    });
+    bodyEl.children = [blankNoAttr, blankHashHref, blankJsHref, iconSearchLink, labeledNoHref];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        assert.strictEqual(obs.elements.length, 2, 'Only icon link with meaningful href and labeled link remain');
+        assert.strictEqual(obs.elements[0].href, '/search');
+        assert.strictEqual(obs.elements[1].label, '首页');
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 38: Empty anchor shells without label or valid href are dropped');
+
+console.log('\n[TestBridgeBatch1] All 38 Batch-1/Batch-2/Bridge-V2 JS regression checks PASSED!\n');
