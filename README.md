@@ -71,7 +71,7 @@
 
 ## Agent 工具与动作
 
-应用内 Agent 使用 `AcidSandboxTools` 注册的全部 5 个工具；本地 MCP 网关复用同一套 `browser` 工具定义与执行路径（仅对外暴露 `browser`）：
+应用内 Agent 使用 `AcidSandboxTools` 注册的全部 5 个工具；本地 MCP 网关默认仅对外暴露 `browser` 工具（可在 MCP 设置中关闭「仅允许暴露 browser 工具」后开放全部 5 个工具）：
 
 | 工具名 | 说明 |
 | :--- | :--- |

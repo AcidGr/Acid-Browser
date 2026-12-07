@@ -71,6 +71,7 @@ public class McpSheet extends AcidBottomSheetView {
                 final int port = mServer != null ? mServer.getPort() : HttpControlServer.DEFAULT_PORT;
                 final boolean lanEnabled = mDataStore != null && mDataStore.isMcpLanEnabled();
                 final boolean authEnabled = mDataStore != null && mDataStore.isMcpAuthEnabled();
+                final boolean browserOnly = mDataStore == null || mDataStore.isMcpBrowserOnly();
                 final String token = mDataStore != null ? mDataStore.getOrCreateMcpToken() : "";
                 final String lanIp = HttpControlServer.getLocalIpAddress();
 
@@ -278,7 +279,61 @@ public class McpSheet extends AcidBottomSheetView {
                     )
                 ));
 
-                // 5. Instruction & Usage Guidance Card
+                // 5. Tool Exposure Policy Section
+                container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "工具权限"));
+
+                container.addView(AcidWidgets.groupCard(
+                    ctx, mIsDarkMode,
+                    AcidWidgets.switchRow(
+                        ctx, mIsDarkMode, AcidIcons.ICON_TERMINAL, accentColor,
+                        "仅允许暴露 browser 工具",
+                        null,
+                        browserOnly,
+                        new AcidWidgets.OnToggleListener() {
+                            @Override
+                            public void onToggle(boolean isChecked) {
+                                if (isChecked) {
+                                    if (mDataStore != null) {
+                                        mDataStore.setMcpBrowserOnly(true);
+                                    }
+                                    if (mServer != null) {
+                                        mServer.notifyToolsListChanged();
+                                    }
+                                    AcidFeedback.info(ctx, "已限制仅暴露 browser 工具");
+                                    refreshActivePage();
+                                    return;
+                                }
+                                AcidDialogs.confirmDanger(
+                                    ctx, mIsDarkMode,
+                                    "确认开放全部 MCP 工具？",
+                                    "关闭此选项前，请确保你清楚其含义：关闭后外部 MCP 客户端将可调用 read、write、edit、bash，具备读写沙盒配置/脚本与执行命令的能力。建议同时保持 Token 认证开启。",
+                                    "确认关闭",
+                                    new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (mDataStore != null) {
+                                                mDataStore.setMcpBrowserOnly(false);
+                                            }
+                                            if (mServer != null) {
+                                                mServer.notifyToolsListChanged();
+                                            }
+                                            AcidFeedback.warn(ctx, "已开放全部 MCP 工具");
+                                            refreshActivePage();
+                                        }
+                                    },
+                                    new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            refreshActivePage();
+                                        }
+                                    }
+                                );
+                            }
+                        }
+                    )
+                ));
+
+                // 6. Instruction & Usage Guidance Card
                 container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "使用说明"));
 
                 LinearLayout tipCard = AcidWidgets.contentCard(ctx, mIsDarkMode);

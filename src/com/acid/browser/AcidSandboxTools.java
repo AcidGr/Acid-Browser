@@ -313,15 +313,34 @@ public class AcidSandboxTools {
      * Returns true when the named tool is exposed on the external MCP gateway.
      */
     public static boolean isMcpExposedTool(String name) {
-        return "browser".equals(name);
+        return isMcpExposedTool(name, true);
+    }
+
+    /**
+     * Returns true when {@code name} is exposed on the external MCP gateway under the given mode.
+     * When {@code browserOnly} is true, only {@code browser} is exposed; otherwise all registered tools
+     * in {@link #TOOL_MAP} are exposed.
+     */
+    public static boolean isMcpExposedTool(String name, boolean browserOnly) {
+        if (name == null || name.isEmpty()) return false;
+        if (browserOnly) {
+            return "browser".equals(name);
+        }
+        return TOOL_MAP.containsKey(name);
+    }
+
+    /**
+     * Builds the default MCP tools array (only {@code browser} exposed).
+     */
+    public static JSONArray buildMcpToolsList() {
+        return buildMcpToolsList(true);
     }
 
     /**
      * Builds the standard MCP (Model Context Protocol) tools array from {@link #buildToolsSchema()}.
-     * Each tool has {name, description, inputSchema}; MCP exposes only the {@code browser} tool,
-     * derived directly from the unified tool registry.
+     * Each tool has {name, description, inputSchema}, filtered by {@link #isMcpExposedTool(String, boolean)}.
      */
-    public static JSONArray buildMcpToolsList() {
+    public static JSONArray buildMcpToolsList(boolean browserOnly) {
         JSONArray openaiTools = buildToolsSchema();
         JSONArray mcpTools = new JSONArray();
         for (int i = 0; i < openaiTools.length(); i++) {
@@ -330,7 +349,7 @@ public class AcidSandboxTools {
             JSONObject fn = t.optJSONObject("function");
             if (fn == null) continue;
             String name = fn.optString("name");
-            if (!isMcpExposedTool(name)) continue;
+            if (!isMcpExposedTool(name, browserOnly)) continue;
             try {
                 JSONObject mcpTool = new JSONObject();
                 mcpTool.put("name", name);

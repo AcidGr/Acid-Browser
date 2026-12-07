@@ -40,7 +40,7 @@
 
 ## Agent Tools & Actions
 
-The in-app Agent uses all 5 tools from `AcidSandboxTools`, while the MCP server exposes only the shared `browser` tool from the same registry:
+The in-app Agent uses all 5 tools from `AcidSandboxTools`. The MCP server defaults to exposing only `browser`, and can optionally expose all 5 tools from the same registry by disabling "Expose browser Tool Only" in MCP settings:
 
 | Tool | Description |
 | :--- | :--- |

@@ -657,17 +657,21 @@ public final class TestRunner {
             assertTrue(usWriteRes.outputText.contains("Installed userscript"),
                 "Unified write installs valid userscript: " + usWriteRes.outputText);
 
-            // G. MCP exposes only the unified browser tool (matching built-in browser schema 1:1), while bash works in-app
+            // G. MCP defaults to browser-only, and exposes all 5 tools 1:1 when browserOnly=false
             assertTrue(AcidSandboxTools.isMcpExposedTool("browser"), "MCP exposes browser");
-            assertTrue(!AcidSandboxTools.isMcpExposedTool("read"), "MCP hides read");
-            assertTrue(!AcidSandboxTools.isMcpExposedTool("write"), "MCP hides write");
-            assertTrue(!AcidSandboxTools.isMcpExposedTool("edit"), "MCP hides edit");
-            assertTrue(!AcidSandboxTools.isMcpExposedTool("bash"), "MCP hides bash");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("read"), "MCP hides read by default");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("write"), "MCP hides write by default");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("edit"), "MCP hides edit by default");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("bash"), "MCP hides bash by default");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("read", false), "MCP exposes read when browserOnly=false");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("write", false), "MCP exposes write when browserOnly=false");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("edit", false), "MCP exposes edit when browserOnly=false");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("bash", false), "MCP exposes bash when browserOnly=false");
 
             JSONArray openaiTools = AcidSandboxTools.buildToolsSchema();
             JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList();
             assertEquals(Integer.valueOf(1), Integer.valueOf(mcpTools.length()),
-                "MCP tools list exposes only browser");
+                "MCP tools list defaults to browser only");
             JSONObject mcpBrowser = mcpTools.getJSONObject(0);
             assertEquals("browser", mcpBrowser.getString("name"), "Single MCP tool is browser");
             JSONObject builtinBrowserFn = null;
@@ -683,6 +687,18 @@ public final class TestRunner {
                 "MCP browser description matches built-in browser 1:1");
             assertEquals(builtinBrowserFn.getJSONObject("parameters").toString(), mcpBrowser.getJSONObject("inputSchema").toString(),
                 "MCP browser inputSchema matches built-in browser 1:1");
+
+            JSONArray fullMcpTools = AcidSandboxTools.buildMcpToolsList(false);
+            assertEquals(Integer.valueOf(openaiTools.length()), Integer.valueOf(fullMcpTools.length()),
+                "MCP full toolset matches built-in tools count 1:1");
+            for (int i = 0; i < openaiTools.length(); i++) {
+                JSONObject fn = openaiTools.getJSONObject(i).getJSONObject("function");
+                JSONObject mcpTool = fullMcpTools.getJSONObject(i);
+                assertEquals(fn.getString("name"), mcpTool.getString("name"),
+                    "Full MCP tool name matches 1:1 at index " + i);
+                assertEquals(fn.getJSONObject("parameters").toString(), mcpTool.getJSONObject("inputSchema").toString(),
+                    "Full MCP tool schema matches 1:1 for " + fn.getString("name"));
+            }
 
             JSONObject bashArgs = new JSONObject();
             bashArgs.put("command", "id");
@@ -1910,7 +1926,7 @@ public final class TestRunner {
             new URL("https://app1.github.io/a"), new URL("https://app2.github.io/b")),
             "Public suffix github.io cross-tenant redirect strips credentials");
 
-        // 3. AcidSandboxTools unified workspace writes/edits & HttpControlServer GET /status dynamic tools list
+        // 3. AcidSandboxTools unified workspace writes/edits & HttpControlServer dynamic browser-only toggle
         File sbxDir = File.createTempFile("acid_p0p1_sbx_", "_dir");
         sbxDir.delete();
         sbxDir.mkdirs();
@@ -1918,7 +1934,18 @@ public final class TestRunner {
         ServerSocket statusProbe = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
         statusPort = statusProbe.getLocalPort();
         statusProbe.close();
+        BrowserDataStore mcpToggleStore = new BrowserDataStore(
+            new InMemoryPrefs(), new InMemoryPrefs(),
+            new File(sbxDir, "settings.json"),
+            new File(sbxDir, "bookmarks.json"),
+            new File(sbxDir, "history.json"));
+        mcpToggleStore.setMcpAuthEnabled(false);
+        assertTrue(AcidSettings.MCP_BROWSER_ONLY.defaultValue, "MCP_BROWSER_ONLY defaults to true");
+        assertTrue(!AcidSettings.MCP_BROWSER_ONLY.exportToJson, "MCP_BROWSER_ONLY is excluded from settings.json");
+        assertTrue(mcpToggleStore.isMcpBrowserOnly(), "BrowserDataStore.isMcpBrowserOnly defaults to true");
+
         HttpControlServer statusSrv = new HttpControlServer(null, new AcidSandboxTools(null, sbxDir), statusPort);
+        statusSrv.setDataStoreForTest(mcpToggleStore);
         try {
             AcidSandboxTools sbx = new AcidSandboxTools(null, sbxDir);
             String[] unifiedFiles = new String[] {
@@ -1948,57 +1975,23 @@ public final class TestRunner {
             });
             assertTrue(statusLatch.await(3, TimeUnit.SECONDS), "HttpControlServer started for GET /status check");
 
-            Socket statusSock = new Socket("127.0.0.1", statusPort);
-            String statusRaw;
-            try {
-                statusSock.setSoTimeout(3000);
-                OutputStream out = statusSock.getOutputStream();
-                out.write(("GET /status HTTP/1.1\r\nHost: 127.0.0.1:" + statusPort + "\r\nConnection: close\r\n\r\n")
-                    .getBytes(StandardCharsets.US_ASCII));
-                out.flush();
-                statusRaw = AcidIo.readStreamUtf8(statusSock.getInputStream());
-            } finally {
-                statusSock.close();
-            }
-            int bodySplit = statusRaw.indexOf("\r\n\r\n");
-            JSONObject statusJson = new JSONObject(bodySplit >= 0 ? statusRaw.substring(bodySplit + 4) : statusRaw);
-            JSONArray statusTools = statusJson.optJSONArray("tools");
+            JSONObject statusJsonDefault = httpGetJsonLocal(statusPort, "/status");
+            assertTrue(statusJsonDefault.optBoolean("browser_only", false), "GET /status reports browser_only=true by default");
+            JSONArray statusTools = statusJsonDefault.optJSONArray("tools");
             assertEquals(Integer.valueOf(1), Integer.valueOf(statusTools.length()),
                 "GET /status tools array dynamically matches MCP exposed count (browser only)");
             assertEquals("browser", statusTools.getString(0),
                 "GET /status exposes only browser tool");
 
-            // Non-exposed tools (read, bash) must be rejected over MCP tools/call
-            String[] unexposedMcpTools = new String[] { "read", "bash" };
-            for (String blockedTool : unexposedMcpTools) {
-                byte[] rpcBody = new JSONObject()
+            // Non-exposed tools (read, bash) must be rejected over MCP tools/call when browser_only=true
+            for (String blockedTool : new String[] { "read", "bash" }) {
+                JSONObject rpcJson = httpPostMcpRpc(statusPort, new JSONObject()
                     .put("jsonrpc", "2.0")
                     .put("id", 91)
                     .put("method", "tools/call")
                     .put("params", new JSONObject()
                         .put("name", blockedTool)
-                        .put("arguments", new JSONObject()))
-                    .toString()
-                    .getBytes(StandardCharsets.UTF_8);
-                Socket rpcSock = new Socket("127.0.0.1", statusPort);
-                String rpcRaw;
-                try {
-                    rpcSock.setSoTimeout(3000);
-                    OutputStream out = rpcSock.getOutputStream();
-                    String reqHead = "POST /mcp HTTP/1.1\r\n"
-                        + "Host: 127.0.0.1:" + statusPort + "\r\n"
-                        + "Content-Type: application/json\r\n"
-                        + "Content-Length: " + rpcBody.length + "\r\n"
-                        + "Connection: close\r\n\r\n";
-                    out.write(reqHead.getBytes(StandardCharsets.US_ASCII));
-                    out.write(rpcBody);
-                    out.flush();
-                    rpcRaw = AcidIo.readStreamUtf8(rpcSock.getInputStream());
-                } finally {
-                    rpcSock.close();
-                }
-                int rpcSplit = rpcRaw.indexOf("\r\n\r\n");
-                JSONObject rpcJson = new JSONObject(rpcSplit >= 0 ? rpcRaw.substring(rpcSplit + 4) : rpcRaw);
+                        .put("arguments", new JSONObject())));
                 JSONObject rpcRes = rpcJson.getJSONObject("result");
                 assertTrue(rpcRes.optBoolean("isError", false),
                     "MCP tools/call rejects unexposed tool " + blockedTool);
@@ -2006,6 +1999,47 @@ public final class TestRunner {
                 assertTrue(errText.contains("unexposed MCP tool") || errText.contains("only 'browser' is exposed"),
                     "MCP error mentions only browser is exposed: " + errText);
             }
+
+            // Disabling MCP_BROWSER_ONLY exposes all 5 tools live without restarting the server
+            mcpToggleStore.setMcpBrowserOnly(false);
+            JSONObject statusJsonFull = httpGetJsonLocal(statusPort, "/status");
+            assertTrue(!statusJsonFull.optBoolean("browser_only", true), "GET /status reports browser_only=false after toggle");
+            JSONArray fullStatusTools = statusJsonFull.optJSONArray("tools");
+            assertEquals(Integer.valueOf(5), Integer.valueOf(fullStatusTools.length()),
+                "GET /status exposes all 5 tools when browserOnly=false");
+
+            JSONObject toolsListRpc = httpPostMcpRpc(statusPort, new JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 92)
+                .put("method", "tools/list"));
+            JSONArray rpcTools = toolsListRpc.getJSONObject("result").getJSONArray("tools");
+            assertEquals(Integer.valueOf(5), Integer.valueOf(rpcTools.length()),
+                "tools/list exposes all 5 tools when browserOnly=false");
+
+            JSONObject readRpc = httpPostMcpRpc(statusPort, new JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 93)
+                .put("method", "tools/call")
+                .put("params", new JSONObject()
+                    .put("name", "read")
+                    .put("arguments", new JSONObject().put("file_path", "bookmarks.json"))));
+            JSONObject readRes = readRpc.getJSONObject("result");
+            assertTrue(!readRes.optBoolean("isError", true),
+                "MCP tools/call executes read when browserOnly=false");
+            assertTrue(readRes.getJSONArray("content").getJSONObject(0).getString("text").contains("updated_state"),
+                "MCP read returns updated workspace file content");
+
+            // Re-enabling MCP_BROWSER_ONLY immediately blocks read again
+            mcpToggleStore.setMcpBrowserOnly(true);
+            JSONObject readBlockedAgain = httpPostMcpRpc(statusPort, new JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 94)
+                .put("method", "tools/call")
+                .put("params", new JSONObject()
+                    .put("name", "read")
+                    .put("arguments", new JSONObject().put("file_path", "bookmarks.json"))));
+            assertTrue(readBlockedAgain.getJSONObject("result").optBoolean("isError", false),
+                "Re-enabling MCP_BROWSER_ONLY blocks read immediately");
         } finally {
             statusSrv.stop();
             SkillStorageVault.deleteRecursiveSafe(sbxDir);
@@ -8357,5 +8391,45 @@ public final class TestRunner {
         } finally {
             AcidSecretCipher.resetForTest();
         }
+    }
+
+    private static JSONObject httpGetJsonLocal(int port, String path) throws Exception {
+        Socket sock = new Socket("127.0.0.1", port);
+        String raw;
+        try {
+            sock.setSoTimeout(3000);
+            OutputStream out = sock.getOutputStream();
+            out.write(("GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n")
+                .getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            raw = AcidIo.readStreamUtf8(sock.getInputStream());
+        } finally {
+            sock.close();
+        }
+        int split = raw.indexOf("\r\n\r\n");
+        return new JSONObject(split >= 0 ? raw.substring(split + 4) : raw);
+    }
+
+    private static JSONObject httpPostMcpRpc(int port, JSONObject rpcReq) throws Exception {
+        byte[] body = rpcReq.toString().getBytes(StandardCharsets.UTF_8);
+        Socket sock = new Socket("127.0.0.1", port);
+        String raw;
+        try {
+            sock.setSoTimeout(3000);
+            OutputStream out = sock.getOutputStream();
+            String head = "POST /mcp HTTP/1.1\r\n"
+                + "Host: 127.0.0.1:" + port + "\r\n"
+                + "Content-Type: application/json\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+            out.write(head.getBytes(StandardCharsets.US_ASCII));
+            out.write(body);
+            out.flush();
+            raw = AcidIo.readStreamUtf8(sock.getInputStream());
+        } finally {
+            sock.close();
+        }
+        int split = raw.indexOf("\r\n\r\n");
+        return new JSONObject(split >= 0 ? raw.substring(split + 4) : raw);
     }
 }

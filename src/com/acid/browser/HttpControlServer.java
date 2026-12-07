@@ -46,8 +46,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  *     - GET  /                    -> Service discovery status summary
  *
  * Single Source of Truth (SSOT):
- *  MCP exposes only the {@code browser} tool, whose schema and execution are 100% delegated
- *  to AcidSandboxTools to stay aligned with the in-app Agent's {@code browser} tool.
+ *  Tool definitions and execution are 100% delegated to AcidSandboxTools. By default MCP exposes
+ *  only {@code browser}; when the user explicitly disables {@code MCP_BROWSER_ONLY}, the full
+ *  registered toolset (browser, read, write, edit, bash) is exposed from the same registry.
  */
 public class HttpControlServer {
     private static final String TAG = "AcidMcpServer";
@@ -62,8 +63,43 @@ public class HttpControlServer {
     private final BrowserController mController;
     private final AcidSandboxTools mSandboxTools;
     private final int mPort;
+    private volatile BrowserDataStore mDataStoreOverride = null;
     private ExecutorService mPool = null;
     private ScheduledExecutorService mHeartbeatExecutor = null;
+
+    void setDataStoreForTest(BrowserDataStore dataStore) {
+        mDataStoreOverride = dataStore;
+    }
+
+    private BrowserDataStore resolveDataStore() {
+        if (mDataStoreOverride != null) return mDataStoreOverride;
+        return mController != null ? mController.getDataStore() : null;
+    }
+
+    public boolean isBrowserOnlyEnabled() {
+        BrowserDataStore ds = resolveDataStore();
+        return ds == null || ds.isMcpBrowserOnly();
+    }
+
+    public void notifyToolsListChanged() {
+        if (!mRunning || mSseSessions.isEmpty()) return;
+        final ExecutorService pool = getOrCreatePool();
+        try {
+            pool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final String payload = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}";
+                    for (Map.Entry<String, SseSession> entry : mSseSessions.entrySet()) {
+                        SseSession session = entry.getValue();
+                        if (!session.sendEvent("message", payload)) {
+                            mSseSessions.remove(entry.getKey());
+                            try { session.socket.close(); } catch (Exception ignored) {}
+                        }
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {}
+    }
 
     private synchronized ExecutorService getOrCreatePool() {
         if (mPool == null || mPool.isShutdown() || mPool.isTerminated()) {
@@ -347,8 +383,8 @@ public class HttpControlServer {
             return;
         }
         mRunning = true;
-        final boolean lanEnabled = mController != null && mController.getDataStore() != null
-            && mController.getDataStore().isMcpLanEnabled();
+        BrowserDataStore startDs = resolveDataStore();
+        final boolean lanEnabled = startDs != null && startDs.isMcpLanEnabled();
         mLanBound = lanEnabled;
         final int gen = mServerGeneration.incrementAndGet();
         final java.util.concurrent.atomic.AtomicBoolean cbFired = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -541,8 +577,8 @@ public class HttpControlServer {
             }
 
             // 0. Authentication Verification
-            boolean authEnabled = mController != null && mController.getDataStore() != null
-                && mController.getDataStore().isMcpAuthEnabled();
+            BrowserDataStore ds = resolveDataStore();
+            boolean authEnabled = ds != null && ds.isMcpAuthEnabled();
             boolean lanBound = mLanBound;
             boolean isLoopbackPeer = isLoopbackSocket(socket);
 
@@ -566,7 +602,7 @@ public class HttpControlServer {
             }
 
             if (authEnabled) {
-                String expectedToken = mController.getDataStore().getOrCreateMcpToken();
+                String expectedToken = ds.getOrCreateMcpToken();
                 String clientToken = null;
                 String authHeader = headers.get("authorization");
                 if (authHeader != null && authHeader.toLowerCase(Locale.ROOT).startsWith("bearer ")) {
@@ -830,9 +866,12 @@ public class HttpControlServer {
         status.put("version", MCP_SERVER_VERSION);
         status.put("protocol", "Model Context Protocol (MCP)");
         status.put("mcp_spec_version", MCP_PROTOCOL_VERSION);
+        BrowserDataStore ds = resolveDataStore();
+        boolean browserOnly = ds == null || ds.isMcpBrowserOnly();
         status.put("active_sse_sessions", mSseSessions.size());
-        status.put("auth_required", mController != null && mController.getDataStore() != null && mController.getDataStore().isMcpAuthEnabled());
+        status.put("auth_required", ds != null && ds.isMcpAuthEnabled());
         status.put("lan_bound", mLanBound);
+        status.put("browser_only", browserOnly);
 
         String localEndpoint = "http://127.0.0.1:" + mPort + "/mcp";
         status.put("local_endpoint", localEndpoint);
@@ -850,7 +889,7 @@ public class HttpControlServer {
         status.put("endpoints", endpoints);
 
         JSONArray toolsList = new JSONArray();
-        JSONArray registeredTools = AcidSandboxTools.buildMcpToolsList();
+        JSONArray registeredTools = AcidSandboxTools.buildMcpToolsList(browserOnly);
         for (int i = 0; i < registeredTools.length(); i++) {
             JSONObject tool = registeredTools.optJSONObject(i);
             if (tool == null) continue;
@@ -1048,7 +1087,7 @@ public class HttpControlServer {
 
                 JSONObject capabilities = new JSONObject();
                 JSONObject toolsCap = new JSONObject();
-                toolsCap.put("listChanged", false);
+                toolsCap.put("listChanged", true);
                 capabilities.put("tools", toolsCap);
                 result.put("capabilities", capabilities);
 
@@ -1068,7 +1107,7 @@ public class HttpControlServer {
 
             if ("tools/list".equals(method)) {
                 JSONObject result = new JSONObject();
-                result.put("tools", AcidSandboxTools.buildMcpToolsList());
+                result.put("tools", AcidSandboxTools.buildMcpToolsList(isBrowserOnlyEnabled()));
                 resp.put("result", result);
                 return resp;
             }
@@ -1079,11 +1118,12 @@ public class HttpControlServer {
                 JSONObject toolArgs = params != null ? params.optJSONObject("arguments") : new JSONObject();
                 if (toolArgs == null) toolArgs = new JSONObject();
 
-                if (!AcidSandboxTools.isMcpExposedTool(toolName)) {
-                    AcidSandboxTools.ToolExecResult denied = new AcidSandboxTools.ToolExecResult(
-                        "Error: Unknown or unexposed MCP tool '" + toolName + "' (only 'browser' is exposed over MCP).",
-                        false
-                    );
+                boolean browserOnly = isBrowserOnlyEnabled();
+                if (!AcidSandboxTools.isMcpExposedTool(toolName, browserOnly)) {
+                    String msg = browserOnly
+                        ? "Error: Unknown or unexposed MCP tool '" + toolName + "' (only 'browser' is exposed over MCP)."
+                        : "Error: Unknown tool '" + toolName + "'";
+                    AcidSandboxTools.ToolExecResult denied = new AcidSandboxTools.ToolExecResult(msg, false);
                     resp.put("result", formatMcpToolExecResult(denied));
                     return resp;
                 }

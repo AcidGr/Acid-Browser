@@ -853,6 +853,9 @@ public class BrowserDataStore {
     public boolean isMcpLanEnabled() { return get(AcidSettings.MCP_LAN_ENABLED).booleanValue(); }
     public void setMcpLanEnabled(boolean enabled) { set(AcidSettings.MCP_LAN_ENABLED, Boolean.valueOf(enabled)); }
 
+    public boolean isMcpBrowserOnly() { return get(AcidSettings.MCP_BROWSER_ONLY).booleanValue(); }
+    public void setMcpBrowserOnly(boolean browserOnly) { set(AcidSettings.MCP_BROWSER_ONLY, Boolean.valueOf(browserOnly)); }
+
     public synchronized String getOrCreateMcpToken() {
         String token = get(AcidSettings.MCP_AUTH_TOKEN);
         if (token == null || token.trim().isEmpty()) {

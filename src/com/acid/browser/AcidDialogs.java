@@ -40,17 +40,39 @@ public final class AcidDialogs {
         String dangerActionText,
         final Runnable onConfirm
     ) {
+        return confirmDanger(ctx, dark, title, message, dangerActionText, onConfirm, null);
+    }
+
+    public static Dialog confirmDanger(
+        Context ctx,
+        boolean dark,
+        String title,
+        String message,
+        String dangerActionText,
+        final Runnable onConfirm,
+        final Runnable onCancel
+    ) {
+        final boolean[] confirmed = new boolean[]{false};
         return new AcidDialog(ctx, dark)
             .setTitle(title)
             .setMessage(message)
             .setDangerButton(dangerActionText, new AcidDialog.OnActionListener() {
                 @Override
                 public boolean onAction(Dialog dialog) {
+                    confirmed[0] = true;
                     if (onConfirm != null) onConfirm.run();
                     return true;
                 }
             })
             .setNegativeButton("取消", null)
+            .setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                @Override
+                public void onDismiss(android.content.DialogInterface dialog) {
+                    if (!confirmed[0] && onCancel != null) {
+                        onCancel.run();
+                    }
+                }
+            })
             .show();
     }
 

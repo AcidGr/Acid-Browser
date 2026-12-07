@@ -546,6 +546,10 @@ public final class AcidSettings {
         "mcp_lan_enabled", null, false, "MCP 允许局域网连接", false, false
     ));
 
+    public static final BoolKey MCP_BROWSER_ONLY = register(new BoolKey(
+        "mcp_browser_only", null, true, "仅允许暴露 browser 工具", false, false
+    ));
+
     // Internal persisted state (not exported to settings.json; encrypted at rest)
     public static final StringKey MCP_AUTH_TOKEN = register(new StringKey(
         "mcp_auth_token", null, "", "MCP 访问令牌", false, true, true

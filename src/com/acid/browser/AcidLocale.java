@@ -1553,6 +1553,14 @@ public final class AcidLocale {
         EN_MAP.put("复制 Token", "Copy Token");
         EN_MAP.put("请求头携带 Authorization: Bearer <Token> 或参数 ?token=<Token>。\n局域网通信未加密，请仅在可信 Wi-Fi 开启。",
             "Use Authorization: Bearer <Token> or ?token=<Token>.\nLAN traffic is unencrypted; use on trusted Wi-Fi only.");
+        EN_MAP.put("工具权限", "Tool Exposure");
+        EN_MAP.put("仅允许暴露 browser 工具", "Expose browser Tool Only");
+        EN_MAP.put("确认开放全部 MCP 工具？", "Expose All MCP Tools?");
+        EN_MAP.put("关闭此选项前，请确保你清楚其含义：关闭后外部 MCP 客户端将可调用 read、write、edit、bash，具备读写沙盒配置/脚本与执行命令的能力。建议同时保持 Token 认证开启。",
+            "Make sure you understand the impact before turning this off: external MCP clients will gain access to read, write, edit, and bash, allowing them to read/write sandbox configs or scripts and run shell commands. Keeping Token Auth enabled is strongly recommended.");
+        EN_MAP.put("确认关闭", "Disable");
+        EN_MAP.put("已限制仅暴露 browser 工具", "Restricted MCP to browser tool only");
+        EN_MAP.put("已开放全部 MCP 工具", "All MCP tools exposed");
         EN_MAP.put("订阅 URL", "Subscription URL");
         EN_MAP.put("脚本 URL 或源码", "Script URL or source");
         EN_MAP.put("暂无 Skill", "No skills");
