@@ -34,6 +34,7 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
         void onClearWorkspaceOnlyRequested();
         void onHomeUrlChanged(int type, String customUrl);
         void onWebDebuggingChanged(boolean enabled);
+        void onBashToolEnabledChanged(boolean enabled);
         void onDoNotTrackChanged(boolean enabled);
         void onBlockImagesChanged(boolean enabled);
         void onLanguageChanged(int langIndex);
@@ -278,6 +279,18 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
                         new OnClickListener() {
                             @Override public void onClick(View v) {
                                 if (mListener != null) mListener.onOpenMcp();
+                            }
+                        }
+                    ),
+                    AcidWidgets.switchRow(
+                        ctx, mIsDarkMode, AcidIcons.ICON_TERMINAL, AcidTheme.COLOR_AMBER,
+                        AcidSettings.BASH_TOOL_ENABLED.title, null,
+                        mDataStore.isBashToolEnabled(),
+                        new AcidWidgets.OnToggleListener() {
+                            @Override
+                            public void onToggle(boolean isChecked) {
+                                mDataStore.setBashToolEnabled(isChecked);
+                                if (mListener != null) mListener.onBashToolEnabledChanged(isChecked);
                             }
                         }
                     ),

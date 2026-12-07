@@ -1570,5 +1570,14 @@ public final class AcidLocale {
         EN_MAP.put("GitHub 目录、SKILL.md 或 .zip URL", "GitHub folder, SKILL.md, or .zip URL");
         EN_MAP.put("新建 Skill", "New Skill");
         EN_MAP.put("保存 Skill", "Save Skill");
+        EN_MAP.put("允许使用 bash 工具", "Allow bash Tool");
+        EN_MAP.put("已开启 bash 工具", "bash tool enabled");
+        EN_MAP.put("已关闭 bash 工具", "bash tool disabled");
+        EN_MAP.put("当前暴露：browser", "Currently exposed: browser");
+        EN_MAP.put("当前暴露：browser, read, write, edit, bash", "Currently exposed: browser, read, write, edit, bash");
+        EN_MAP.put("当前暴露：browser, read, write, edit（bash 已在设置中关闭）",
+            "Currently exposed: browser, read, write, edit (bash disabled in Settings)");
+        EN_MAP.put("关闭此选项前，请确保你清楚其含义：关闭后外部 MCP 客户端将可调用 read、write、edit，具备读写沙盒配置/脚本的能力（bash 已在浏览器设置中关闭）。建议同时保持 Token 认证开启。",
+            "Make sure you understand the impact before turning this off: external MCP clients will gain access to read, write, and edit, allowing them to read/write sandbox configs or scripts (bash is disabled in Browser Settings). Keeping Token Auth enabled is strongly recommended.");
     }
 }

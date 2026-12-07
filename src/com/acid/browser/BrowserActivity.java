@@ -850,6 +850,17 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                 }
 
                 @Override
+                public void onBashToolEnabledChanged(boolean enabled) {
+                    if (mHttpServer != null && mHttpServer.isRunning() && !mHttpServer.isBrowserOnlyEnabled()) {
+                        mHttpServer.notifyToolsListChanged();
+                    }
+                    AcidFeedback.info(
+                        BrowserActivity.this,
+                        enabled ? "已开启 bash 工具" : "已关闭 bash 工具"
+                    );
+                }
+
+                @Override
                 public void onDoNotTrackChanged(boolean enabled) {
                     AcidFeedback.info(
                         BrowserActivity.this,

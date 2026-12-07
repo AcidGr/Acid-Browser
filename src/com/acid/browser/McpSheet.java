@@ -72,6 +72,7 @@ public class McpSheet extends AcidBottomSheetView {
                 final boolean lanEnabled = mDataStore != null && mDataStore.isMcpLanEnabled();
                 final boolean authEnabled = mDataStore != null && mDataStore.isMcpAuthEnabled();
                 final boolean browserOnly = mDataStore == null || mDataStore.isMcpBrowserOnly();
+                final boolean bashEnabled = mDataStore == null || mDataStore.isBashToolEnabled();
                 final String token = mDataStore != null ? mDataStore.getOrCreateMcpToken() : "";
                 final String lanIp = HttpControlServer.getLocalIpAddress();
 
@@ -282,12 +283,21 @@ public class McpSheet extends AcidBottomSheetView {
                 // 5. Tool Exposure Policy Section
                 container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "工具权限"));
 
+                String exposureSubtitle = browserOnly
+                    ? "当前暴露：browser"
+                    : (bashEnabled
+                        ? "当前暴露：browser, read, write, edit, bash"
+                        : "当前暴露：browser, read, write, edit（bash 已在设置中关闭）");
+                final String dangerBody = bashEnabled
+                    ? "关闭此选项前，请确保你清楚其含义：关闭后外部 MCP 客户端将可调用 read、write、edit、bash，具备读写沙盒配置/脚本与执行命令的能力。建议同时保持 Token 认证开启。"
+                    : "关闭此选项前，请确保你清楚其含义：关闭后外部 MCP 客户端将可调用 read、write、edit，具备读写沙盒配置/脚本的能力（bash 已在浏览器设置中关闭）。建议同时保持 Token 认证开启。";
+
                 container.addView(AcidWidgets.groupCard(
                     ctx, mIsDarkMode,
                     AcidWidgets.switchRow(
                         ctx, mIsDarkMode, AcidIcons.ICON_TERMINAL, accentColor,
                         "仅允许暴露 browser 工具",
-                        null,
+                        exposureSubtitle,
                         browserOnly,
                         new AcidWidgets.OnToggleListener() {
                             @Override
@@ -306,7 +316,7 @@ public class McpSheet extends AcidBottomSheetView {
                                 AcidDialogs.confirmDanger(
                                     ctx, mIsDarkMode,
                                     "确认开放全部 MCP 工具？",
-                                    "关闭此选项前，请确保你清楚其含义：关闭后外部 MCP 客户端将可调用 read、write、edit、bash，具备读写沙盒配置/脚本与执行命令的能力。建议同时保持 Token 认证开启。",
+                                    dangerBody,
                                     "确认关闭",
                                     new Runnable() {
                                         @Override

@@ -36,6 +36,7 @@ public class AcidSandboxTools {
 
     private final BrowserController mController;
     private final File mWorkspaceDir;
+    private volatile BrowserDataStore mDataStoreOverride = null;
     private LocalImageEncoder mLocalImageEncoder = new LocalImageEncoder() {
         @Override
         public AgentAttachmentHelper.EncodedImage encode(File file) {
@@ -47,6 +48,20 @@ public class AcidSandboxTools {
         if (encoder != null) {
             mLocalImageEncoder = encoder;
         }
+    }
+
+    void setDataStoreForTest(BrowserDataStore dataStore) {
+        mDataStoreOverride = dataStore;
+    }
+
+    private BrowserDataStore resolveDataStore() {
+        if (mDataStoreOverride != null) return mDataStoreOverride;
+        return mController != null ? mController.getDataStore() : null;
+    }
+
+    public boolean isBashToolEnabled() {
+        BrowserDataStore ds = resolveDataStore();
+        return ds == null || ds.isBashToolEnabled();
     }
 
     public AcidSandboxTools(BrowserController controller) {
@@ -295,53 +310,49 @@ public class AcidSandboxTools {
     }
 
     /**
-     * Builds the OpenAI-compatible {@code tools} JSON array from all registered {@link AgentTool}s.
+     * Returns true when {@code name} is a registered tool allowed under the given {@code bashEnabled} policy.
      */
-    public static JSONArray buildToolsSchema() {
+    public static boolean isToolEnabled(String name, boolean bashEnabled) {
+        if (name == null || name.isEmpty() || !TOOL_MAP.containsKey(name)) return false;
+        return bashEnabled || !"bash".equals(name);
+    }
+
+    /**
+     * Builds the OpenAI-compatible {@code tools} JSON array for all enabled {@link AgentTool}s.
+     */
+    public static JSONArray buildToolsSchema(boolean bashEnabled) {
         JSONArray tools = new JSONArray();
         for (int i = 0; i < TOOL_LIST.size(); i++) {
+            AgentTool tool = TOOL_LIST.get(i);
+            if (!isToolEnabled(tool.name(), bashEnabled)) continue;
             try {
-                tools.put(TOOL_LIST.get(i).buildOpenAiSchema());
+                tools.put(tool.buildOpenAiSchema());
             } catch (Exception e) {
-                Log.e(TAG, "Failed to build tool schema for " + TOOL_LIST.get(i).name(), e);
+                Log.e(TAG, "Failed to build tool schema for " + tool.name(), e);
             }
         }
         return tools;
     }
 
     /**
-     * Returns true when the named tool is exposed on the external MCP gateway.
+     * Returns true when {@code name} is exposed on the external MCP gateway under the given policies.
+     * When {@code browserOnly} is true, only {@code browser} is exposed; otherwise all enabled tools
+     * in {@link #TOOL_MAP} are exposed (respecting {@code bashEnabled}).
      */
-    public static boolean isMcpExposedTool(String name) {
-        return isMcpExposedTool(name, true);
-    }
-
-    /**
-     * Returns true when {@code name} is exposed on the external MCP gateway under the given mode.
-     * When {@code browserOnly} is true, only {@code browser} is exposed; otherwise all registered tools
-     * in {@link #TOOL_MAP} are exposed.
-     */
-    public static boolean isMcpExposedTool(String name, boolean browserOnly) {
-        if (name == null || name.isEmpty()) return false;
+    public static boolean isMcpExposedTool(String name, boolean browserOnly, boolean bashEnabled) {
+        if (!isToolEnabled(name, bashEnabled)) return false;
         if (browserOnly) {
             return "browser".equals(name);
         }
-        return TOOL_MAP.containsKey(name);
+        return true;
     }
 
     /**
-     * Builds the default MCP tools array (only {@code browser} exposed).
+     * Builds the standard MCP (Model Context Protocol) tools array from {@link #buildToolsSchema(boolean)}.
+     * Each tool has {name, description, inputSchema}, filtered by {@link #isMcpExposedTool(String, boolean, boolean)}.
      */
-    public static JSONArray buildMcpToolsList() {
-        return buildMcpToolsList(true);
-    }
-
-    /**
-     * Builds the standard MCP (Model Context Protocol) tools array from {@link #buildToolsSchema()}.
-     * Each tool has {name, description, inputSchema}, filtered by {@link #isMcpExposedTool(String, boolean)}.
-     */
-    public static JSONArray buildMcpToolsList(boolean browserOnly) {
-        JSONArray openaiTools = buildToolsSchema();
+    public static JSONArray buildMcpToolsList(boolean browserOnly, boolean bashEnabled) {
+        JSONArray openaiTools = buildToolsSchema(bashEnabled);
         JSONArray mcpTools = new JSONArray();
         for (int i = 0; i < openaiTools.length(); i++) {
             JSONObject t = openaiTools.optJSONObject(i);
@@ -349,7 +360,7 @@ public class AcidSandboxTools {
             JSONObject fn = t.optJSONObject("function");
             if (fn == null) continue;
             String name = fn.optString("name");
-            if (!isMcpExposedTool(name, browserOnly)) continue;
+            if (!isMcpExposedTool(name, browserOnly, bashEnabled)) continue;
             try {
                 JSONObject mcpTool = new JSONObject();
                 mcpTool.put("name", name);
@@ -488,6 +499,9 @@ public class AcidSandboxTools {
         AgentTool tool = name != null ? TOOL_MAP.get(name) : null;
         if (tool == null) {
             return new ToolExecResult("Error: Unknown tool '" + name + "'", false);
+        }
+        if (!isToolEnabled(name, isBashToolEnabled())) {
+            return new ToolExecResult("Error: Tool '" + name + "' is disabled in browser settings.", false);
         }
         try {
             return tool.execute(this, args);
@@ -1333,10 +1347,12 @@ public class AcidSandboxTools {
             );
         }
         if (AgentAttachmentHelper.isBinaryFile(f)) {
+            String actionHint = isBashToolEnabled()
+                ? "). Inspect it with `bash` or upload it onto a webpage via `browser(action='upload')`."
+                : "). Upload it onto a webpage via `browser(action='upload')`.";
             return new ToolExecResult(
                 "Error: Binary file cannot be read as UTF-8 text (" + f.getName() + ", "
-                    + AgentAttachmentHelper.formatFileSize(f.length())
-                    + "). Inspect it with `bash` or upload it onto a webpage via `browser(action='upload')`.",
+                    + AgentAttachmentHelper.formatFileSize(f.length()) + actionHint,
                 false
             );
         }
@@ -1401,7 +1417,9 @@ public class AcidSandboxTools {
                         for (String comp : meta.companionFiles) {
                             sb.append("- skills/").append(meta.packageDirName).append("/").append(comp).append("\n");
                         }
-                        sb.append("(Use `read` to inspect companion reference docs or `bash` to run bundled scripts.)\n");
+                        sb.append(isBashToolEnabled()
+                            ? "(Use `read` to inspect companion reference docs or `bash` to run bundled scripts.)\n"
+                            : "(Use `read` to inspect companion reference docs.)\n");
                     }
                 }
             }
@@ -1611,17 +1629,19 @@ public class AcidSandboxTools {
             return "Error: File not found: " + f.getAbsolutePath();
         }
         if (AgentAttachmentHelper.isBinaryFile(f)) {
+            String actionHint = isBashToolEnabled()
+                ? "). Inspect it with `bash` or upload it onto a webpage via `browser(action='upload')`."
+                : "). Upload it onto a webpage via `browser(action='upload')`.";
             return "Error: Binary file cannot be read as UTF-8 text (" + f.getName() + ", "
-                + AgentAttachmentHelper.formatFileSize(f.length())
-                + "). Inspect it with `bash` or upload it onto a webpage via `browser(action='upload')`.";
+                + AgentAttachmentHelper.formatFileSize(f.length()) + actionHint;
         }
         if (oldStr.isEmpty()) {
             return "Error: old_string cannot be empty.";
         }
         final long MAX_EDIT_FILE_BYTES = 4L * 1024L * 1024L;
         if (f.length() > MAX_EDIT_FILE_BYTES) {
-            return "Error: File too large for in-memory edit (" + AgentAttachmentHelper.formatFileSize(f.length())
-                + " > 4 MB). Use `bash` for streaming edits.";
+            String sizeHint = isBashToolEnabled() ? " > 4 MB). Use `bash` for streaming edits." : " > 4 MB).";
+            return "Error: File too large for in-memory edit (" + AgentAttachmentHelper.formatFileSize(f.length()) + sizeHint;
         }
         try {
             String content = AcidIo.readFileUtf8(f);

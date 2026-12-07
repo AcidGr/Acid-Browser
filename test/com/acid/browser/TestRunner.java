@@ -657,19 +657,30 @@ public final class TestRunner {
             assertTrue(usWriteRes.outputText.contains("Installed userscript"),
                 "Unified write installs valid userscript: " + usWriteRes.outputText);
 
-            // G. MCP defaults to browser-only, and exposes all 5 tools 1:1 when browserOnly=false
-            assertTrue(AcidSandboxTools.isMcpExposedTool("browser"), "MCP exposes browser");
-            assertTrue(!AcidSandboxTools.isMcpExposedTool("read"), "MCP hides read by default");
-            assertTrue(!AcidSandboxTools.isMcpExposedTool("write"), "MCP hides write by default");
-            assertTrue(!AcidSandboxTools.isMcpExposedTool("edit"), "MCP hides edit by default");
-            assertTrue(!AcidSandboxTools.isMcpExposedTool("bash"), "MCP hides bash by default");
-            assertTrue(AcidSandboxTools.isMcpExposedTool("read", false), "MCP exposes read when browserOnly=false");
-            assertTrue(AcidSandboxTools.isMcpExposedTool("write", false), "MCP exposes write when browserOnly=false");
-            assertTrue(AcidSandboxTools.isMcpExposedTool("edit", false), "MCP exposes edit when browserOnly=false");
-            assertTrue(AcidSandboxTools.isMcpExposedTool("bash", false), "MCP exposes bash when browserOnly=false");
+            // G. MCP defaults to browser-only, and exposes all 5 tools 1:1 when browserOnly=false & bashEnabled=true
+            assertTrue(AcidSandboxTools.isMcpExposedTool("browser", true, true), "MCP exposes browser");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("read", true, true), "MCP hides read by default");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("write", true, true), "MCP hides write by default");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("edit", true, true), "MCP hides edit by default");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("bash", true, true), "MCP hides bash by default");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("read", false, true), "MCP exposes read when browserOnly=false");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("write", false, true), "MCP exposes write when browserOnly=false");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("edit", false, true), "MCP exposes edit when browserOnly=false");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("bash", false, true), "MCP exposes bash when browserOnly=false");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("browser", true, false), "MCP still exposes browser when bashEnabled=false");
+            assertTrue(AcidSandboxTools.isMcpExposedTool("read", false, false), "MCP exposes read when bashEnabled=false");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("bash", false, false), "MCP hides bash when bashEnabled=false");
 
-            JSONArray openaiTools = AcidSandboxTools.buildToolsSchema();
-            JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList();
+            JSONArray openaiTools = AcidSandboxTools.buildToolsSchema(true);
+            assertEquals(Integer.valueOf(5), Integer.valueOf(openaiTools.length()), "Schema includes 5 tools when bashEnabled=true");
+            JSONArray noBashTools = AcidSandboxTools.buildToolsSchema(false);
+            assertEquals(Integer.valueOf(4), Integer.valueOf(noBashTools.length()), "Schema includes 4 tools when bashEnabled=false");
+            for (int i = 0; i < noBashTools.length(); i++) {
+                String tName = noBashTools.getJSONObject(i).getJSONObject("function").getString("name");
+                assertTrue(!"bash".equals(tName), "Schema omits bash when bashEnabled=false");
+            }
+
+            JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList(true, true);
             assertEquals(Integer.valueOf(1), Integer.valueOf(mcpTools.length()),
                 "MCP tools list defaults to browser only");
             JSONObject mcpBrowser = mcpTools.getJSONObject(0);
@@ -688,7 +699,7 @@ public final class TestRunner {
             assertEquals(builtinBrowserFn.getJSONObject("parameters").toString(), mcpBrowser.getJSONObject("inputSchema").toString(),
                 "MCP browser inputSchema matches built-in browser 1:1");
 
-            JSONArray fullMcpTools = AcidSandboxTools.buildMcpToolsList(false);
+            JSONArray fullMcpTools = AcidSandboxTools.buildMcpToolsList(false, true);
             assertEquals(Integer.valueOf(openaiTools.length()), Integer.valueOf(fullMcpTools.length()),
                 "MCP full toolset matches built-in tools count 1:1");
             for (int i = 0; i < openaiTools.length(); i++) {
@@ -700,11 +711,46 @@ public final class TestRunner {
                     "Full MCP tool schema matches 1:1 for " + fn.getString("name"));
             }
 
+            JSONArray mcpNoBashTools = AcidSandboxTools.buildMcpToolsList(false, false);
+            assertEquals(Integer.valueOf(4), Integer.valueOf(mcpNoBashTools.length()),
+                "MCP omits bash when bashEnabled=false even if browserOnly=false");
+
             JSONObject bashArgs = new JSONObject();
             bashArgs.put("command", "id");
             AcidSandboxTools.ToolExecResult bashRes = tools.executeTool("bash", bashArgs);
             assertTrue(!bashRes.outputText.contains("restricted to in-app agent chat"),
                 "Unified bash has no source restriction: " + bashRes.outputText);
+
+            // H. BASH_TOOL_ENABLED local-only enforcement & central execution guard
+            BrowserDataStore bashStore = new BrowserDataStore(
+                new InMemoryPrefs(), new InMemoryPrefs(),
+                new File(wsDir, "settings.json"),
+                new File(wsDir, "bookmarks.json"),
+                new File(wsDir, "history.json"));
+            assertTrue(AcidSettings.BASH_TOOL_ENABLED.defaultValue, "BASH_TOOL_ENABLED defaults to true");
+            assertTrue(!AcidSettings.BASH_TOOL_ENABLED.exportToJson, "BASH_TOOL_ENABLED is excluded from settings.json");
+            assertTrue(AcidSettings.BASH_TOOL_ENABLED.jsonKey == null, "BASH_TOOL_ENABLED has null jsonKey");
+            assertTrue(bashStore.isBashToolEnabled(), "BrowserDataStore.isBashToolEnabled defaults to true");
+
+            tools.setDataStoreForTest(bashStore);
+            bashStore.setBashToolEnabled(false);
+            AcidSandboxTools.ToolExecResult disabledBashRes = tools.executeTool("bash", bashArgs);
+            assertTrue(disabledBashRes.outputText.contains("disabled in browser settings"),
+                "executeTool blocks bash when BASH_TOOL_ENABLED=false: " + disabledBashRes.outputText);
+
+            // Attempted reload from settings.json must NOT re-enable BASH_TOOL_ENABLED
+            AcidIo.writeFileUtf8(new File(wsDir, "settings.json"),
+                "{\"bash_tool_enabled\": true, \"web_debugging\": true}");
+            bashStore.reloadFromJsonFile(true);
+            assertTrue(!bashStore.isBashToolEnabled(),
+                "settings.json hot-reload cannot flip BASH_TOOL_ENABLED back to true");
+            assertTrue(!bashStore.isWebDebuggingEnabled(),
+                "settings.json hot-reload cannot flip WEB_DEBUGGING");
+
+            bashStore.setBashToolEnabled(true);
+            AcidSandboxTools.ToolExecResult reenabledBashRes = tools.executeTool("bash", bashArgs);
+            assertTrue(!reenabledBashRes.outputText.contains("disabled in browser settings"),
+                "executeTool permits bash again after BASH_TOOL_ENABLED=true: " + reenabledBashRes.outputText);
         } finally {
             SkillStorageVault.deleteRecursiveSafe(wsDir);
         }
@@ -2029,6 +2075,42 @@ public final class TestRunner {
             assertTrue(readRes.getJSONArray("content").getJSONObject(0).getString("text").contains("updated_state"),
                 "MCP read returns updated workspace file content");
 
+            // Disabling BASH_TOOL_ENABLED removes bash from MCP tools/list & rejects bash tools/call while keeping read
+            mcpToggleStore.setBashToolEnabled(false);
+            JSONObject statusNoBash = httpGetJsonLocal(statusPort, "/status");
+            assertEquals(Integer.valueOf(4), Integer.valueOf(statusNoBash.optJSONArray("tools").length()),
+                "GET /status exposes 4 tools when browserOnly=false and bashEnabled=false");
+            JSONObject toolsListNoBash = httpPostMcpRpc(statusPort, new JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 95)
+                .put("method", "tools/list"));
+            JSONArray rpcNoBash = toolsListNoBash.getJSONObject("result").getJSONArray("tools");
+            assertEquals(Integer.valueOf(4), Integer.valueOf(rpcNoBash.length()),
+                "tools/list exposes 4 tools when bashEnabled=false");
+            JSONObject bashBlockedRpc = httpPostMcpRpc(statusPort, new JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 96)
+                .put("method", "tools/call")
+                .put("params", new JSONObject()
+                    .put("name", "bash")
+                    .put("arguments", new JSONObject().put("command", "id"))));
+            JSONObject bashBlockedRes = bashBlockedRpc.getJSONObject("result");
+            assertTrue(bashBlockedRes.optBoolean("isError", false),
+                "MCP tools/call rejects bash when BASH_TOOL_ENABLED=false");
+            assertTrue(bashBlockedRes.getJSONArray("content").getJSONObject(0).getString("text")
+                    .contains("disabled in browser settings"),
+                "MCP bash rejection cites browser settings");
+            JSONObject readStillAllowedRpc = httpPostMcpRpc(statusPort, new JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 97)
+                .put("method", "tools/call")
+                .put("params", new JSONObject()
+                    .put("name", "read")
+                    .put("arguments", new JSONObject().put("file_path", "bookmarks.json"))));
+            assertTrue(!readStillAllowedRpc.getJSONObject("result").optBoolean("isError", true),
+                "MCP read still works when BASH_TOOL_ENABLED=false");
+            mcpToggleStore.setBashToolEnabled(true);
+
             // Re-enabling MCP_BROWSER_ONLY immediately blocks read again
             mcpToggleStore.setMcpBrowserOnly(true);
             JSONObject readBlockedAgain = httpPostMcpRpc(statusPort, new JSONObject()
@@ -2498,7 +2580,7 @@ public final class TestRunner {
         }
 
         // 4. AcidSandboxTools schema & Error prefix / MCP takeover / tab_id guards
-        JSONArray toolsSchema = AcidSandboxTools.buildToolsSchema();
+        JSONArray toolsSchema = AcidSandboxTools.buildToolsSchema(true);
         JSONObject browserProps = null;
         for (int i = 0; i < toolsSchema.length(); i++) {
             JSONObject toolObj = toolsSchema.optJSONObject(i);
@@ -3480,7 +3562,7 @@ public final class TestRunner {
             assertTrue(!res4.triggered && "CANCELLED".equals(res4.errorCode), "Cancel aborts armed upload immediately");
 
             // 6. MCP tool schema & AcidSandboxTools validation (MCP + AGENT_UI)
-            JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList();
+            JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList(true, true);
             JSONObject browserSchema = null;
             for (int i = 0; i < mcpTools.length(); i++) {
                 JSONObject item = mcpTools.optJSONObject(i);
@@ -3627,7 +3709,7 @@ public final class TestRunner {
             "Token estimator avoids raw Base64 char inflation (got " + estTokens + ")");
 
         // 7. MCP schema & MCP image content output
-        JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList();
+        JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList(true, true);
         JSONObject browserProps = null;
         for (int i = 0; i < mcpTools.length(); i++) {
             JSONObject item = mcpTools.optJSONObject(i);

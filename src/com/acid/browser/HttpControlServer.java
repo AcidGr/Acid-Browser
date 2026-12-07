@@ -81,6 +81,11 @@ public class HttpControlServer {
         return ds == null || ds.isMcpBrowserOnly();
     }
 
+    public boolean isBashToolEnabled() {
+        BrowserDataStore ds = resolveDataStore();
+        return ds == null || ds.isBashToolEnabled();
+    }
+
     public void notifyToolsListChanged() {
         if (!mRunning || mSseSessions.isEmpty()) return;
         final ExecutorService pool = getOrCreatePool();
@@ -889,7 +894,7 @@ public class HttpControlServer {
         status.put("endpoints", endpoints);
 
         JSONArray toolsList = new JSONArray();
-        JSONArray registeredTools = AcidSandboxTools.buildMcpToolsList(browserOnly);
+        JSONArray registeredTools = AcidSandboxTools.buildMcpToolsList(browserOnly, isBashToolEnabled());
         for (int i = 0; i < registeredTools.length(); i++) {
             JSONObject tool = registeredTools.optJSONObject(i);
             if (tool == null) continue;
@@ -1107,7 +1112,7 @@ public class HttpControlServer {
 
             if ("tools/list".equals(method)) {
                 JSONObject result = new JSONObject();
-                result.put("tools", AcidSandboxTools.buildMcpToolsList(isBrowserOnlyEnabled()));
+                result.put("tools", AcidSandboxTools.buildMcpToolsList(isBrowserOnlyEnabled(), isBashToolEnabled()));
                 resp.put("result", result);
                 return resp;
             }
@@ -1119,10 +1124,16 @@ public class HttpControlServer {
                 if (toolArgs == null) toolArgs = new JSONObject();
 
                 boolean browserOnly = isBrowserOnlyEnabled();
-                if (!AcidSandboxTools.isMcpExposedTool(toolName, browserOnly)) {
-                    String msg = browserOnly
-                        ? "Error: Unknown or unexposed MCP tool '" + toolName + "' (only 'browser' is exposed over MCP)."
-                        : "Error: Unknown tool '" + toolName + "'";
+                boolean bashEnabled = isBashToolEnabled();
+                if (!AcidSandboxTools.isMcpExposedTool(toolName, browserOnly, bashEnabled)) {
+                    String msg;
+                    if (!bashEnabled && "bash".equals(toolName)) {
+                        msg = "Error: Tool 'bash' is disabled in browser settings.";
+                    } else if (browserOnly) {
+                        msg = "Error: Unknown or unexposed MCP tool '" + toolName + "' (only 'browser' is exposed over MCP).";
+                    } else {
+                        msg = "Error: Unknown tool '" + toolName + "'";
+                    }
                     AcidSandboxTools.ToolExecResult denied = new AcidSandboxTools.ToolExecResult(msg, false);
                     resp.put("result", formatMcpToolExecResult(denied));
                     return resp;

@@ -429,6 +429,11 @@ public final class AcidSettings {
         "web_debugging", null, false, "网页远程调试", false, false
     ));
 
+    // Security-sensitive flag: persisted locally in SharedPreferences only (not exported to settings.json)
+    public static final BoolKey BASH_TOOL_ENABLED = register(new BoolKey(
+        "bash_tool_enabled", null, true, "允许使用 bash 工具", false, false
+    ));
+
     public static final BoolKey CLEAR_ON_EXIT = register(new BoolKey(
         "clear_on_exit", "clear_on_exit", false, "退出时自动清理", true, false
     ));

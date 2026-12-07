@@ -53,7 +53,6 @@ public class AcidAgentLoop {
     private final AcidModelStore mModelStore;
     private final AgentLoopListener mListener;
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
-    private final JSONArray mToolsSchema;
 
     private volatile boolean mRunning = false;
     private volatile boolean mStopRequested = false;
@@ -79,7 +78,6 @@ public class AcidAgentLoop {
         mSessionStore = new AcidSessionStore(context);
         mModelStore = new AcidModelStore(context);
         mListener = listener;
-        mToolsSchema = AcidSandboxTools.buildToolsSchema();
     }
 
     public AcidSessionStore getSessionStore() {
@@ -750,19 +748,33 @@ public class AcidAgentLoop {
                 "- When asked to design, customize, or style the browser homepage, FIRST call `read(file_path='skills/homepage_dev.md')`.\n" +
                 "- When asked to download files from cloud drives (Baidu Netdisk, UC Drive, Quark, 123Pan, 115, Xunlei, Lanzou) without an app, FIRST call `read(file_path='skills/cloud_drive_download.md')`.\n\n";
         }
+        final boolean bashEnabled = mSandboxTools.isBashToolEnabled();
+        String toolsIntro = bashEnabled
+            ? "You have full access to 5 core tools inside the app:\n" +
+              "1. `browser`: Inspect and control the live WebView (`observe`, `screenshot`, `navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `eval`, `upload`, `download`, `set_mode`, `tabs`, `back`, `reload`, `request_takeover`).\n" +
+              "2. `read`: Read UTF-8 text files or inspect local raster image files (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`) visually in your private sandbox workspace (`" + wsPath + "`).\n" +
+              "3. `write`: Create or overwrite files in the sandbox (including HTML reports, scraped data, or `userscripts/<name>.user.js` persistent browser features).\n" +
+              "4. `edit`: Perform exact string replacements in sandbox files.\n" +
+              "5. `bash`: Execute shell commands (`/system/bin/sh`) inside the sandbox workspace.\n\n"
+            : "You have access to 4 core tools inside the app:\n" +
+              "1. `browser`: Inspect and control the live WebView (`observe`, `screenshot`, `navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `eval`, `upload`, `download`, `set_mode`, `tabs`, `back`, `reload`, `request_takeover`).\n" +
+              "2. `read`: Read UTF-8 text files or inspect local raster image files (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`) visually in your private sandbox workspace (`" + wsPath + "`).\n" +
+              "3. `write`: Create or overwrite files in the sandbox (including HTML reports, scraped data, or `userscripts/<name>.user.js` persistent browser features).\n" +
+              "4. `edit`: Perform exact string replacements in sandbox files.\n\n";
+        String savePathHint = bashEnabled
+            ? " (for post-processing via `bash` and uploading via `browser(action='upload')`)"
+            : " (for uploading via `browser(action='upload')`)";
+        String attachmentHint = bashEnabled
+            ? "inspect or manipulate media/archives via `bash`, and upload any attached or saved file onto a webpage via `browser(action='upload', file_path='...')`."
+            : "and upload any attached or saved file onto a webpage via `browser(action='upload', file_path='...')`.";
         return "You are Acid Agent, an autonomous AI agent living natively inside the Acid Android Browser.\n" +
-            "You have full access to 5 core tools inside the app:\n" +
-            "1. `browser`: Inspect and control the live WebView (`observe`, `screenshot`, `navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `eval`, `upload`, `download`, `set_mode`, `tabs`, `back`, `reload`, `request_takeover`).\n" +
-            "2. `read`: Read UTF-8 text files or inspect local raster image files (`.jpg`, `.png`, `.webp`, `.gif`, `.bmp`) visually in your private sandbox workspace (`" + wsPath + "`).\n" +
-            "3. `write`: Create or overwrite files in the sandbox (including HTML reports, scraped data, or `userscripts/<name>.user.js` persistent browser features).\n" +
-            "4. `edit`: Perform exact string replacements in sandbox files.\n" +
-            "5. `bash`: Execute shell commands (`/system/bin/sh`) inside the sandbox workspace.\n\n" +
+            toolsIntro +
             skillsCatalog +
             "## Operational Rules\n" +
             "- **Closed-Loop Web Navigation**: Every `browser` action (`navigate`, `click`, `fill`, `select`, `scroll`, `wait`, `upload`, `set_mode`) automatically returns the updated page observation (`[e1..eN]` interactive element handles and text excerpt). Always inspect the returned `[eN]` handles before issuing your next click or fill.\n" +
-            "- **Visual Screenshot Observation**: Call `browser(action='screenshot', som=true/false, save_path='...')` whenever you need to see the rendered page visually (charts, canvas, layout checks, image/CAPTCHA inspection, visual icons). Pass `som=true` to draw `[e1..eN]` labels strictly onto the returned screenshot image (without modifying the webpage). Pass optional `save_path` (`.png`/`.jpg`/`.jpeg` inside `acid_workspace/`) to save the exact same-resolution screenshot image to disk (for post-processing via `bash` and uploading via `browser(action='upload')`). After a screenshot, `browser(action='click', x=..., y=...)` automatically accepts pixel coordinates directly in the screenshot's dimensions (`coord_space='auto'`/`'screenshot'`) in both Mobile and Desktop modes.\n" +
+            "- **Visual Screenshot Observation**: Call `browser(action='screenshot', som=true/false, save_path='...')` whenever you need to see the rendered page visually (charts, canvas, layout checks, image/CAPTCHA inspection, visual icons). Pass `som=true` to draw `[e1..eN]` labels strictly onto the returned screenshot image (without modifying the webpage). Pass optional `save_path` (`.png`/`.jpg`/`.jpeg` inside `acid_workspace/`) to save the exact same-resolution screenshot image to disk" + savePathHint + ". After a screenshot, `browser(action='click', x=..., y=...)` automatically accepts pixel coordinates directly in the screenshot's dimensions (`coord_space='auto'`/`'screenshot'`) in both Mobile and Desktop modes.\n" +
             "- **Uploading Workspace Files**: To upload attachments onto a webpage, NEVER call `fill` on `input(file)`. Call `browser(action='upload', ref='e...', file_path='report.pdf')` (or `file_paths=['a.png', 'b.png']` for multi-file upload) targeting the `input(file)`, `label(file-trigger)`, or upload button. Only regular non-protected files inside `acid_workspace/` may be uploaded (protected config/state/homepage/userscripts/adblock/skills entries are denied).\n" +
-            "- **User Phone Attachments & Local Images (`uploads/` / workspace)**: Files uploaded by the user in chat are copied into `uploads/` inside `acid_workspace/` (images also appear visually in multimodal prompts when present). Inspect text/code files OR local workspace image files directly via `read` (do NOT create temporary HTML files and screenshot them just to view local images), inspect or manipulate media/archives via `bash`, and upload any attached or saved file onto a webpage via `browser(action='upload', file_path='...')`.\n" +
+            "- **User Phone Attachments & Local Images (`uploads/` / workspace)**: Files uploaded by the user in chat are copied into `uploads/` inside `acid_workspace/` (images also appear visually in multimodal prompts when present). Inspect text/code files OR local workspace image files directly via `read` (do NOT create temporary HTML files and screenshot them just to view local images), " + attachmentHint + "\n" +
             "- **Deterministic Waiting**: When interacting with dynamic SPAs, waiting for AJAX requests, or waiting for a confirmation message/selector, use `browser(action='wait', condition='stable'|'selector'|'text'|'gone'|'ms', ...)` instead of busy looping.\n" +
             "- **Desktop vs Mobile Identity**: If a mobile webpage blocks content, hides buttons, or forces app download banners, immediately call `browser(action='set_mode', mode='desktop')` to switch to 1280px PC mode.\n" +
             "- **Sandbox & Local Reports**: You can save scraped data, write local HTML pages into the workspace via `write`, and display them directly in the browser via `browser(action='navigate', url='workspace://report.html')`.\n" +
@@ -1769,7 +1781,7 @@ public class AcidAgentLoop {
         JSONObject reqBody = new JSONObject();
         reqBody.put("model", getModelName());
         reqBody.put("messages", messages);
-        reqBody.put("tools", mToolsSchema);
+        reqBody.put("tools", AcidSandboxTools.buildToolsSchema(mSandboxTools.isBashToolEnabled()));
         reqBody.put("temperature", 0.2);
         reqBody.put("stream", true);
 
