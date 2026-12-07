@@ -516,7 +516,7 @@ public final class TestRunner {
         int estimated = AcidAgentLoop.estimateTokens(session);
         assertTrue(estimated > 10, "Token estimation heuristic returns positive count: " + estimated);
 
-        // 4. Observation Compaction & Pruning Ironclad Rules
+        // 4. Full Uncompressed Request History (no DOM / giant non-DOM pruning)
         List<JSONObject> history = new ArrayList<JSONObject>();
 
         JSONObject uMsg = new JSONObject();
@@ -524,7 +524,6 @@ public final class TestRunner {
         uMsg.put("content", "Search and email");
         history.add(uMsg);
 
-        // Step 2: Observe slice 0
         StringBuilder obs0Content = new StringBuilder("=== [BROWSER ACTION: OBSERVE] ===\nPage: Mail\nURL: https://mail.test\nInteractive Elements (180 | showing 1-180 of 441):\n");
         for (int i = 1; i <= 20; i++) {
             obs0Content.append("  [e").append(i).append("] a \"Inbox item ").append(i).append("\"\n");
@@ -536,57 +535,33 @@ public final class TestRunner {
         obs0.put("content", obs0Content.toString());
         history.add(obs0);
 
-        // Step 3 & 4: Two EVAL tool calls (non-DOM tools)
+        StringBuilder giantPayload = new StringBuilder();
+        for (int i = 0; i < 900; i++) giantPayload.append("0123456789");
         JSONObject eval1 = new JSONObject();
         eval1.put("role", "tool");
         eval1.put("name", "browser");
-        eval1.put("content", "=== [BROWSER ACTION: EVAL] ===\n\"evaluated\"");
+        eval1.put("content", "=== [BROWSER ACTION: EVAL] ===\n" + giantPayload.toString());
         history.add(eval1);
 
-        JSONObject eval2 = new JSONObject();
-        eval2.put("role", "tool");
-        eval2.put("name", "browser");
-        eval2.put("content", "=== [BROWSER ACTION: EVAL] ===\n\"evaluated2\"");
-        history.add(eval2);
+        for (int d = 1; d <= 3; d++) {
+            JSONObject obsD = new JSONObject();
+            obsD.put("role", "tool");
+            obsD.put("name", "browser");
+            obsD.put("content", "=== [BROWSER ACTION: OBSERVE] ===\nPage: Page" + d + "\nURL: https://mail.test/" + d
+                + "\nInteractive Elements (1):\n  [e" + (d * 100) + "] a \"Item " + d + "\"\nPage Text Excerpt:\nText " + d);
+            history.add(obsD);
+        }
 
-        // Pruning test: obs0 MUST NOT be pruned despite subsequent eval calls!
-        List<JSONObject> pruned1 = AcidAgentLoop.pruneHistoryForRequest(history);
-        assertTrue(pruned1.get(1).optString("content").contains("  [e1] a \"Inbox item 1\""), "DOM observation must NOT be pruned by subsequent eval calls!");
-        assertTrue(!pruned1.get(1).optString("content").contains("superseded"), "Must not mark latest DOM as superseded");
-
-        // Now test pagination: add obs1 (slice 181-360) and obs2 (slice 361-441)
-        JSONObject obs1 = new JSONObject();
-        obs1.put("role", "tool");
-        obs1.put("name", "browser");
-        obs1.put("content", "=== [BROWSER ACTION: OBSERVE] ===\nPage: Mail\nURL: https://mail.test\nInteractive Elements (180 | showing 181-360 of 441):\n  [e181] a \"Email 181\"\nPage Text Excerpt:\nMore text");
-        history.add(obs1);
-
-        JSONObject obs2 = new JSONObject();
-        obs2.put("role", "tool");
-        obs2.put("name", "browser");
-        obs2.put("content", "=== [BROWSER ACTION: OBSERVE] ===\nPage: Mail\nURL: https://mail.test\nInteractive Elements (81 | showing 361-441 of 441):\n  [e361] a \"Email 361\"\nPage Text Excerpt:\nEnd of page");
-        history.add(obs2);
-
-        // With 3 DOM observations (obs0, obs1, obs2), all 3 must co-exist completely unpruned!
-        List<JSONObject> pruned2 = AcidAgentLoop.pruneHistoryForRequest(history);
-        assertTrue(pruned2.get(1).optString("content").contains("  [e1] a \"Inbox item 1\""), "Slice 0 elements must be preserved in 3-slice window");
-        assertTrue(pruned2.get(4).optString("content").contains("  [e181] a \"Email 181\""), "Slice 1 elements must be preserved in 3-slice window");
-        assertTrue(pruned2.get(5).optString("content").contains("  [e361] a \"Email 361\""), "Slice 2 elements must be preserved in 3-slice window");
-
-        // Add 4th DOM observation (new page action / navigation)
-        JSONObject obs3 = new JSONObject();
-        obs3.put("role", "tool");
-        obs3.put("name", "browser");
-        obs3.put("content", "=== [BROWSER ACTION: NAVIGATE] ===\nPage: Compose\nURL: https://mail.test/compose\nInteractive Elements (10 | showing 1-10 of 10):\n  [e1] input \"To\"\nPage Text Excerpt:\nCompose window");
-        history.add(obs3);
-
-        List<JSONObject> pruned3 = AcidAgentLoop.pruneHistoryForRequest(history);
-        // Now obs0 (4th from end) is compacted, but obs1, obs2, obs3 remain intact!
-        String compactedObs0 = pruned3.get(1).optString("content");
-        assertTrue(compactedObs0.contains("Interactive Elements: [180 elements superseded by later step; see latest observation below]"), "Oldest slice compacted with accurate superseded notice");
-        assertTrue(!compactedObs0.contains("  [e1] a \"Inbox item 1\""), "Compacted slice removes stale element handles");
-        // And latest obs3 is 100% intact!
-        assertTrue(pruned3.get(6).optString("content").contains("  [e1] input \"To\""), "Latest DOM observation must NEVER be compacted");
+        JSONArray reqMsgs = AcidAgentLoop.buildRequestMessages("sys", history);
+        assertEquals(Integer.valueOf(history.size() + 1), Integer.valueOf(reqMsgs.length()),
+            "buildRequestMessages prepends system prompt and keeps every history message");
+        assertEquals("sys", reqMsgs.getJSONObject(0).optString("content"), "System prompt placed at index 0");
+        assertTrue(reqMsgs.getJSONObject(2).optString("content").contains("  [e1] a \"Inbox item 1\""),
+            "Earlier DOM observation preserves all element handles without compaction");
+        assertEquals(eval1.optString("content"), reqMsgs.getJSONObject(3).optString("content"),
+            ">8192 non-DOM tool output is preserved verbatim without middle pruning");
+        assertTrue(reqMsgs.getJSONObject(6).optString("content").contains("  [e300] a \"Item 3\""),
+            "Latest DOM observation preserved intact");
     }
 
     // =========================================================================
@@ -1545,23 +1520,6 @@ public final class TestRunner {
         String pslCss = AdBlockManager.buildIsolatedElementHidingCss(abRs, "shop.co.uk");
         assertTrue(!pslCss.contains(".psl-leak"), "Element hiding must stop climbing before public suffix co.uk");
 
-        // 7. AcidAgentLoop.pruneHistoryForRequest compacts stale user [Current Browser State] DOM blocks
-        List<JSONObject> hist = new ArrayList<JSONObject>();
-        for (int i = 0; i < 5; i++) {
-            String uContent = (i == 0 ? "Find cheapest flight\n\n" : "Step " + i + "\n\n")
-                + "[Current Browser State]\nURL: https://travel.test/" + i
-                + "\nInteractive Elements (2):\n  [e" + (i * 2 + 1) + "] button \"Btn" + i + "\"\n"
-                + "  [e" + (i * 2 + 2) + "] link \"Lnk" + i + "\"";
-            hist.add(new JSONObject().put("role", "user").put("content", uContent));
-            hist.add(new JSONObject().put("role", "assistant").put("content", "Step " + i + " ack"));
-        }
-        List<JSONObject> pruned = AcidAgentLoop.pruneHistoryForRequest(hist);
-        String oldestUser = pruned.get(0).getString("content");
-        String newestUser = pruned.get(8).getString("content");
-        assertTrue(oldestUser.startsWith("Find cheapest flight"), "Original user prompt text preserved after DOM pruning");
-        assertTrue(!oldestUser.contains("button \"Btn0\""), "Stale user [Current Browser State] DOM elements pruned");
-        assertTrue(newestUser.contains("button \"Btn4\""), "Latest user DOM observation preserved intact");
-
         // 8. AcidSandboxTools javascript:/data: XSS block & MCP protected write/edit/download guard
         File wsSbxTmp = File.createTempFile("acid_sbx_b1_", "_d");
         wsSbxTmp.delete();
@@ -2173,19 +2131,6 @@ public final class TestRunner {
         assertTrue(AcidAgentLoop.isLoopbackBaseUrl("http://localhost:8000/v1"), "localhost is loopback URL");
         assertTrue(!AcidAgentLoop.isLoopbackBaseUrl("https://evil.com/?localhost"), "query string localhost is not loopback");
         assertTrue(!AcidAgentLoop.isLoopbackBaseUrl("https://localhost.evil.com/v1"), "localhost.evil.com is not loopback");
-
-        StringBuilder bigPayload = new StringBuilder();
-        for (int i = 0; i < 900; i++) bigPayload.append("0123456789");
-        String giantStr = bigPayload.toString(); // 9000 chars (> 8192)
-        List<JSONObject> hist = new ArrayList<JSONObject>();
-        hist.add(new JSONObject().put("role", "tool").put("tool_call_id", "c0").put("content", "OUT0:" + giantStr));
-        hist.add(new JSONObject().put("role", "tool").put("tool_call_id", "c1").put("content", "OUT1:" + giantStr));
-        hist.add(new JSONObject().put("role", "tool").put("tool_call_id", "c2").put("content", "OUT2:" + giantStr));
-        List<JSONObject> prunedHist = AcidAgentLoop.pruneHistoryForRequest(hist);
-        assertTrue(prunedHist.get(0).optString("content").contains("[... historical output middle pruned"),
-            "older >8192 non-DOM tool output is compacted");
-        assertTrue(prunedHist.get(1).optString("content").length() > 8500, "second-latest giant tool output preserved");
-        assertTrue(prunedHist.get(2).optString("content").length() > 8500, "latest giant tool output preserved");
 
         // 12. BrowserController.prepareHistoryCommit deduplicates and blocks title downgrades
         BrowserController.TabSession tab = new BrowserController.TabSession(1, null);
@@ -3606,15 +3551,6 @@ public final class TestRunner {
         assertTrue(estTokens > 500 && estTokens < 5000,
             "Token estimator avoids raw Base64 char inflation (got " + estTokens + ")");
 
-        // Prune directly on two raw multimodal messages as well (retained when within high-watermark)
-        List<JSONObject> rawHist = new ArrayList<JSONObject>();
-        rawHist.add(AcidAgentLoop.buildMultimodalImageMessage(java.util.Collections.singletonList(img1)));
-        rawHist.add(new JSONObject().put("role", "assistant").put("content", "step1"));
-        rawHist.add(AcidAgentLoop.buildMultimodalImageMessage(java.util.Collections.singletonList(img2)));
-        List<JSONObject> prunedHist = AcidAgentLoop.pruneHistoryForRequest(rawHist);
-        assertTrue(AcidAgentLoop.isMultimodalImageMessage(prunedHist.get(0)), "pruneHistoryForRequest retains earlier image within budget");
-        assertTrue(AcidAgentLoop.isMultimodalImageMessage(prunedHist.get(2)), "pruneHistoryForRequest keeps latest image");
-
         // 7. MCP schema & MCP image content output
         JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList();
         JSONObject browserProps = null;
@@ -3883,19 +3819,6 @@ public final class TestRunner {
                 "Browser screenshot compaction must NOT wipe user-uploaded image attachment");
             assertTrue(AcidAgentLoop.isMultimodalImageMessage(s.apiMessages.get(1)),
                 "Latest browser screenshot also retained");
-
-            // Under high-watermark budget (30 images / 16 MiB), 3 user image turns all stay intact without premature eviction
-            List<JSONObject> hist = new ArrayList<JSONObject>();
-            hist.add(AcidAgentLoop.buildUserApiMessage("First pic", "", wsRoot, Collections.singletonList(mix.get(3))));
-            hist.add(new JSONObject().put("role", "assistant").put("content", "ok1"));
-            hist.add(AcidAgentLoop.buildUserApiMessage("Second pic", "", wsRoot, Collections.singletonList(mix.get(3))));
-            hist.add(new JSONObject().put("role", "assistant").put("content", "ok2"));
-            hist.add(AcidAgentLoop.buildUserApiMessage("Third pic", "", wsRoot, Collections.singletonList(mix.get(3))));
-            List<JSONObject> pruned = AcidAgentLoop.pruneHistoryForRequest(hist);
-            assertTrue(AcidAgentLoop.isMultimodalImageMessage(pruned.get(0))
-                    && AcidAgentLoop.isMultimodalImageMessage(pruned.get(2))
-                    && AcidAgentLoop.isMultimodalImageMessage(pruned.get(4)),
-                "All 3 user image messages stay intact under high-watermark budget");
 
             // 5. UiMessageItem JSON round-trip preserves attachment metadata without leaking base64
             AcidSessionStore.UiMessageItem uiItem = new AcidSessionStore.UiMessageItem();
@@ -8137,103 +8060,10 @@ public final class TestRunner {
                 assertTrue(AcidAgentLoop.isMultimodalImageMessage(multiImgSession.apiMessages.get(idx)),
                     "Session retains multimodal image #" + idx + " without ping-pong eviction");
             }
-            List<JSONObject> prunedMulti = AcidAgentLoop.pruneHistoryForRequest(multiImgSession.apiMessages);
-            for (int idx = 0; idx < 6; idx++) {
-                assertTrue(AcidAgentLoop.isMultimodalImageMessage(prunedMulti.get(idx)),
-                    "pruneHistoryForRequest retains multimodal image #" + idx + " under budget");
-            }
 
-            // 2c. High-watermark count limit (30) + quantum offload (10) with neutral factual placeholders & prefix stability
-            List<JSONObject> overflowHist = new ArrayList<JSONObject>();
-            for (int idx = 0; idx < 31; idx++) {
-                if (idx % 3 == 0) {
-                    JSONObject tm = new JSONObject()
-                        .put("base64", "B64_" + idx)
-                        .put("mimeType", "image/jpeg")
-                        .put("width", 640)
-                        .put("height", 480)
-                        .put("source", "local_file")
-                        .put("label", "images/sample_" + idx + ".jpg");
-                    overflowHist.add(AcidAgentLoop.buildMultimodalImageMessage(Collections.singletonList(tm)));
-                } else if (idx % 3 == 1) {
-                    JSONObject sm = new JSONObject()
-                        .put("base64", "SB64_" + idx)
-                        .put("mimeType", "image/jpeg")
-                        .put("width", 768)
-                        .put("height", 1536)
-                        .put("source", "screenshot");
-                    overflowHist.add(AcidAgentLoop.buildMultimodalImageMessage(Collections.singletonList(sm)));
-                } else {
-                    JSONArray userParts = new JSONArray();
-                    userParts.put(new JSONObject().put("type", "text").put("text", "User prompt #" + idx));
-                    userParts.put(new JSONObject().put("type", "image_url")
-                        .put("image_url", new JSONObject().put("url", "data:image/jpeg;base64,UB64_" + idx)));
-                    overflowHist.add(new JSONObject().put("role", "user").put("content", userParts));
-                }
-            }
-            List<JSONObject> offloaded31 = AcidAgentLoop.pruneHistoryForRequest(overflowHist);
-            int retainedAfter31 = 0;
-            for (int idx = 0; idx < 31; idx++) {
-                boolean hasImg = AcidAgentLoop.isMultimodalImageMessage(offloaded31.get(idx));
-                if (idx < 10) {
-                    assertTrue(!hasImg, "Oldest quantum index #" + idx + " offloaded");
-                    String ph = offloaded31.get(idx).optString("content", "");
-                    assertTrue(!ph.toLowerCase().contains("do not re-read"),
-                        "Offload placeholder contains zero leading/instructional text");
-                    if (idx == 0) {
-                        assertTrue(ph.contains("images/sample_0.jpg (640x480 px)"),
-                            "[Tool Image] placeholder retains filename and dimensions: " + ph);
-                    } else if (idx == 1) {
-                        assertTrue(ph.contains("Earlier browser screenshot omitted"),
-                            "Screenshot placeholder uses neutral screenshot notice: " + ph);
-                    } else if (idx == 2) {
-                        assertTrue(ph.contains("User prompt #2") && ph.contains("uploads/"),
-                            "User image placeholder preserves prompt text and uploads note: " + ph);
-                    }
-                } else {
-                    assertTrue(hasImg, "Image #" + idx + " stays intact after quantum offload");
-                    retainedAfter31++;
-                }
-            }
-            assertEquals(Integer.valueOf(21), Integer.valueOf(retainedAfter31),
-                "Exactly 21 newest images remain after offloading 10-image quantum at 31 images");
-
-            // Adding a 32nd image keeps exact same first 10 indices offloaded (prefix stability for KV cache)
-            JSONObject img32 = new JSONObject()
-                .put("base64", "SB64_31").put("mimeType", "image/jpeg").put("width", 768).put("height", 1536).put("source", "screenshot");
-            overflowHist.add(AcidAgentLoop.buildMultimodalImageMessage(Collections.singletonList(img32)));
-            java.util.Set<Integer> offloadSet32 = AcidAgentLoop.computeImageOffloadIndices(
-                overflowHist,
-                AcidAgentLoop.MAX_RETAINED_IMAGES,
-                AcidAgentLoop.MAX_RETAINED_IMAGE_BASE64_BYTES,
-                AcidAgentLoop.IMAGE_OFFLOAD_COUNT_QUANTUM,
-                AcidAgentLoop.IMAGE_OFFLOAD_BYTES_QUANTUM
-            );
-            assertEquals(Integer.valueOf(10), Integer.valueOf(offloadSet32.size()),
-                "32nd image reuses exact same 10-image offload prefix without churning cache");
-            for (int idx = 0; idx < 10; idx++) {
-                assertTrue(offloadSet32.contains(idx), "Offload set includes index " + idx);
-            }
-
-            // 2d. Byte high-watermark + quantum offload test (maxBytes=1000, bytesQuantum=500, 4x400B -> remove 3 freeing 1200B, spare latest)
-            List<JSONObject> byteHist = new ArrayList<JSONObject>();
-            StringBuilder payload400 = new StringBuilder();
-            for (int p = 0; p < 377; p++) payload400.append('X'); // "data:image/jpeg;base64," (23) + 377 = 400 chars
-            for (int b = 0; b < 4; b++) {
-                JSONArray bp = new JSONArray();
-                bp.put(new JSONObject().put("type", "text").put("text", "img " + b));
-                bp.put(new JSONObject().put("type", "image_url")
-                    .put("image_url", new JSONObject().put("url", "data:image/jpeg;base64," + payload400.toString())));
-                byteHist.add(new JSONObject().put("role", "user").put("content", bp));
-            }
-            java.util.Set<Integer> byteOffload = AcidAgentLoop.computeImageOffloadIndices(byteHist, 30, 1000L, 10, 500L);
-            assertEquals(Integer.valueOf(3), Integer.valueOf(byteOffload.size()),
-                "Byte quantum offloads oldest 3 messages (1200B >= 1000B target) while sparing latest");
-            assertTrue(!byteOffload.contains(3), "Latest image is always spared on byte overflow");
-
-            // 2e. appendTurnScreenshotMessages persists quantum offload in-place when crossing 30 images
-            AcidSessionStore.AgentSession overflowSession = new AcidSessionStore.AgentSession();
-            overflowSession.id = "s_overflow_disk";
+            // 2c. appendTurnScreenshotMessages retains all multimodal images without offload even past 30 images
+            AcidSessionStore.AgentSession unprunedImageSession = new AcidSessionStore.AgentSession();
+            unprunedImageSession.id = "s_unpruned_images";
             for (int idx = 0; idx < 31; idx++) {
                 JSONObject sm = new JSONObject()
                     .put("base64", "DISKB64_" + idx)
@@ -8242,18 +8072,18 @@ public final class TestRunner {
                     .put("height", 1536)
                     .put("source", idx % 2 == 0 ? "local_file" : "screenshot")
                     .put("label", "images/d_" + idx + ".jpg");
-                AcidAgentLoop.appendTurnScreenshotMessages(overflowSession, Collections.singletonList(sm), null);
+                AcidAgentLoop.appendTurnScreenshotMessages(unprunedImageSession, Collections.singletonList(sm), null);
             }
             int activeInSession = 0;
-            for (int idx = 0; idx < overflowSession.apiMessages.size(); idx++) {
-                if (AcidAgentLoop.isMultimodalImageMessage(overflowSession.apiMessages.get(idx))) {
+            for (int idx = 0; idx < unprunedImageSession.apiMessages.size(); idx++) {
+                if (AcidAgentLoop.isMultimodalImageMessage(unprunedImageSession.apiMessages.get(idx))) {
                     activeInSession++;
                 }
             }
-            assertEquals(Integer.valueOf(21), Integer.valueOf(activeInSession),
-                "appendTurnScreenshotMessages offloads oldest 10 in-place on reaching 31 images");
+            assertEquals(Integer.valueOf(31), Integer.valueOf(activeInSession),
+                "appendTurnScreenshotMessages retains all 31 multimodal images without offloading");
 
-            // 2f. Mixed same-turn [local_file + screenshot] uses viewport screenshot dimensions for click(x, y) header
+            // 2d. Mixed same-turn [local_file + screenshot] uses viewport screenshot dimensions for click(x, y) header
             JSONObject mixedLocal = new JSONObject()
                 .put("base64", "LOCALB64")
                 .put("mimeType", "image/jpeg")
@@ -8272,43 +8102,12 @@ public final class TestRunner {
             assertTrue(mixedText.contains("Image resolution is 918x1536 px") && mixedText.contains("images/ref.jpg"),
                 "Mixed local+screenshot turn uses viewport dimensions and lists local image label: " + mixedText);
 
-            // 3. Single >8KB non-DOM output decays after >12 messages elapse
-            List<JSONObject> decayHist = new ArrayList<JSONObject>();
-            decayHist.add(new JSONObject().put("role", "user").put("content", "start"));
-            StringBuilder giantEval = new StringBuilder("=== [BROWSER ACTION: EVAL] ===\n");
-            for (int k = 0; k < 2000; k++) giantEval.append("0123456789");
-            decayHist.add(new JSONObject().put("role", "tool").put("name", "browser").put("content", giantEval.toString()));
-            for (int t = 0; t < 14; t++) {
-                decayHist.add(new JSONObject().put("role", "assistant").put("content", "step " + t));
-            }
-            List<JSONObject> decayed = AcidAgentLoop.pruneHistoryForRequest(decayHist);
-            String decayedEval = decayed.get(1).optString("content", "");
-            assertTrue(decayedEval.contains("historical output middle pruned") && decayedEval.length() < 6000,
-                "Single >8KB non-DOM output decays once >12 messages elapse");
-
-            // 4. compactLongUrl & compactOldObservation fold giant OAuth URLs
+            // 3. compactLongUrl folds giant OAuth URLs
             StringBuilder longUrlSb = new StringBuilder("https://accounts.google.com/signin/oauth/warning?authuser=0&part=");
             for (int k = 0; k < 900; k++) longUrlSb.append('A');
             String compactedUrl = AcidAgentLoop.compactLongUrl(longUrlSb.toString(), 180);
             assertTrue(compactedUrl.length() <= 190 && compactedUrl.contains("...[+"),
                 "compactLongUrl folds oversized query URLs cleanly: len=" + compactedUrl.length());
-
-            String oldSnap = "=== [BROWSER ACTION: WAIT] ===\nURL: " + longUrlSb.toString()
-                + "\nInteractive Elements (2):\n  [e1] button \"Continue\"\n  *[e2] button \"New\"\nPage Text Excerpt:\nHello";
-            String compactedSnap = AcidAgentLoop.compactOldObservation(oldSnap);
-            assertTrue(compactedSnap.contains("URL: https://accounts.google.com/signin/oauth/warning?authuser=0")
-                && compactedSnap.contains("...[+")
-                && !compactedSnap.contains("*[e2]")
-                && compactedSnap.length() < 500,
-                "compactOldObservation folds URL line and strips *[eN] lines in stale snapshots");
-
-            StringBuilder multiLineEx = new StringBuilder("=== [BROWSER ACTION: OBSERVE] ===\nURL: https://example.test/\nInteractive Elements (1):\n  [e1] button \"OK\"\nPage Text Excerpt:\n");
-            for (int k = 0; k < 30; k++) {
-                multiLineEx.append("  Row ").append(k).append(" sample store entry 06:00~23:00\n");
-            }
-            String compactedMultiEx = AcidAgentLoop.compactOldObservation(multiLineEx.toString());
-            assertTrue(compactedMultiEx.contains("... [excerpt truncated]") && compactedMultiEx.length() <= 600,
-                "compactOldObservation caps cumulative multi-line Page Text Excerpt: len=" + compactedMultiEx.length());
 
             assertEquals("click · \"确认提交\"", AcidAgentLoop.summarizeToolArgs("browser", new JSONObject("{\"action\":\"click\",\"text\":\"确认提交\"}")),
                 "summarizeToolArgs renders click by text without empty brackets");

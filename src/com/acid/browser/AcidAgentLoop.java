@@ -18,18 +18,15 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 
 /**
  * Autonomous In-App Agent Loop Engine for Acid Browser (Multi-Session Edition).
  * - Persists every session's UI bubbles (User, Thinking, Tool Call with full args & result, Assistant Markdown)
- *   and pruned OpenAI API message history via AcidSessionStore.
+ *   and full OpenAI API message history via AcidSessionStore.
  * - Connects directly to any OpenAI-compatible Chat Completions endpoint.
  * - Supports DeepSeek R1 / Reasoner `reasoning_content` and inline `<think>` blocks.
  */
@@ -49,10 +46,6 @@ public class AcidAgentLoop {
     }
 
     public static final int DEFAULT_MAX_LOOP_STEPS = 200;
-    public static final int MAX_RETAINED_IMAGES = 30;
-    public static final long MAX_RETAINED_IMAGE_BASE64_BYTES = 16L * 1024L * 1024L;
-    public static final int IMAGE_OFFLOAD_COUNT_QUANTUM = 10;
-    public static final long IMAGE_OFFLOAD_BYTES_QUANTUM = 8L * 1024L * 1024L;
 
     private final BrowserController mController;
     private final AcidSandboxTools mSandboxTools;
@@ -867,7 +860,7 @@ public class AcidAgentLoop {
                 }
                 notifyState(true, false, step, runGen);
 
-                JSONArray payloadMessages = buildPrunedMessagesForRequest(session);
+                JSONArray payloadMessages = buildMessagesForRequest(session);
                 JSONObject responseMsg = callChatCompletionsStream(session, payloadMessages, step, runGen);
 
                 if (isRunCancelled(runGen) || responseMsg == null) break;
@@ -1293,11 +1286,7 @@ public class AcidAgentLoop {
 
         Object lock = sessionStore != null ? sessionStore : session;
         synchronized (lock) {
-            // Retain all multimodal images during normal sessions so KV-cache prefixes stay intact
-            // and multiple workspace/viewport images can be compared directly; only offload oldest
-            // batches in chunks if extreme limits (30 images / 16 MiB Base64) are exceeded.
             session.apiMessages.add(imgMsg);
-            offloadExcessImagesInPlace(session.apiMessages);
             if (sessionStore != null) {
                 sessionStore.saveSession(session);
             }
@@ -1391,144 +1380,6 @@ public class AcidAgentLoop {
         return extractMessageText(msg).startsWith("[Tool Image]");
     }
 
-    private static final class RetainedImageEntry {
-        final int index;
-        final int imageCount;
-        final long bytes;
-
-        RetainedImageEntry(int index, int imageCount, long bytes) {
-            this.index = index;
-            this.imageCount = imageCount;
-            this.bytes = bytes;
-        }
-    }
-
-    private static int countImageParts(JSONObject msg) {
-        if (msg == null) return 0;
-        Object raw = msg.opt("content");
-        if (!(raw instanceof JSONArray)) return 0;
-        JSONArray arr = (JSONArray) raw;
-        int count = 0;
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject part = arr.optJSONObject(i);
-            if (part != null && "image_url".equals(part.optString("type"))) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static long measureImageBase64Bytes(JSONObject msg) {
-        if (msg == null) return 0L;
-        Object raw = msg.opt("content");
-        if (!(raw instanceof JSONArray)) return 0L;
-        JSONArray arr = (JSONArray) raw;
-        long total = 0L;
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject part = arr.optJSONObject(i);
-            if (part != null && "image_url".equals(part.optString("type"))) {
-                JSONObject imgObj = part.optJSONObject("image_url");
-                if (imgObj != null) {
-                    total += imgObj.optString("url", "").length();
-                }
-            }
-        }
-        return total;
-    }
-
-    public static String buildOffloadedImagePlaceholder(JSONObject msg) {
-        if (isToolImageMessage(msg)) {
-            String text = extractMessageText(msg);
-            int nl = text.indexOf('\n');
-            if (nl >= 0) {
-                String labelLines = text.substring(nl + 1).trim();
-                if (!labelLines.isEmpty()) {
-                    return "[Earlier workspace image omitted to fit request image limits:\n" + labelLines + "]";
-                }
-            }
-            return "[Earlier workspace image omitted to fit request image limits]";
-        }
-        if (isBrowserScreenshotMessage(msg)) {
-            return "[Earlier browser screenshot omitted to fit request image limits]";
-        }
-        String userText = extractMessageText(msg);
-        String note = "[Earlier attached user image omitted to fit request image limits; original file remains in workspace uploads/]";
-        return userText.isEmpty() ? note : (userText + "\n\n" + note);
-    }
-
-    public static Set<Integer> computeImageOffloadIndices(
-        List<JSONObject> messages,
-        int maxImages,
-        long maxBytes,
-        int countQuantum,
-        long bytesQuantum
-    ) {
-        if (messages == null || messages.isEmpty()) {
-            return Collections.emptySet();
-        }
-        List<RetainedImageEntry> entries = new ArrayList<RetainedImageEntry>();
-        int totalImages = 0;
-        long totalBytes = 0L;
-        for (int i = 0; i < messages.size(); i++) {
-            JSONObject m = messages.get(i);
-            if (!isMultimodalImageMessage(m)) continue;
-            int count = countImageParts(m);
-            long bytes = measureImageBase64Bytes(m);
-            entries.add(new RetainedImageEntry(i, count, bytes));
-            totalImages += count;
-            totalBytes += bytes;
-        }
-        if (entries.size() <= 1 || (totalImages <= maxImages && totalBytes <= maxBytes)) {
-            return Collections.emptySet();
-        }
-
-        int safeCountQuantum = Math.max(1, countQuantum);
-        long safeBytesQuantum = Math.max(1L, bytesQuantum);
-        int excessImages = Math.max(0, totalImages - maxImages);
-        long excessBytes = Math.max(0L, totalBytes - maxBytes);
-        int targetRemoveImages = excessImages == 0 ? 0
-            : ((excessImages + safeCountQuantum - 1) / safeCountQuantum) * safeCountQuantum;
-        long targetRemoveBytes = excessBytes == 0L ? 0L
-            : ((excessBytes + safeBytesQuantum - 1L) / safeBytesQuantum) * safeBytesQuantum;
-
-        Set<Integer> offloadSet = new HashSet<Integer>();
-        int removedImages = 0;
-        long removedBytes = 0L;
-        // Always spare the latest multimodal image message (entries.size() - 1).
-        for (int k = 0; k < entries.size() - 1; k++) {
-            if (removedImages >= targetRemoveImages && removedBytes >= targetRemoveBytes) {
-                break;
-            }
-            RetainedImageEntry entry = entries.get(k);
-            offloadSet.add(entry.index);
-            removedImages += entry.imageCount;
-            removedBytes += entry.bytes;
-        }
-        return offloadSet;
-    }
-
-    public static int offloadExcessImagesInPlace(List<JSONObject> messages) {
-        Set<Integer> offloadSet = computeImageOffloadIndices(
-            messages,
-            MAX_RETAINED_IMAGES,
-            MAX_RETAINED_IMAGE_BASE64_BYTES,
-            IMAGE_OFFLOAD_COUNT_QUANTUM,
-            IMAGE_OFFLOAD_BYTES_QUANTUM
-        );
-        if (offloadSet.isEmpty()) return 0;
-        int offloaded = 0;
-        for (Integer idx : offloadSet) {
-            if (idx == null || idx < 0 || idx >= messages.size()) continue;
-            JSONObject msg = messages.get(idx);
-            if (msg == null) continue;
-            try {
-                msg.put("content", buildOffloadedImagePlaceholder(msg));
-                offloaded++;
-            } catch (Exception ignored) {}
-        }
-        return offloaded;
-    }
-
     public static boolean isMultimodalImageMessage(JSONObject msg) {
         if (msg == null) return false;
         Object raw = msg.opt("content");
@@ -1564,132 +1415,27 @@ public class AcidAgentLoop {
         return "";
     }
 
-    private static JSONObject copyMessageWithContent(JSONObject orig, Object newContent) throws Exception {
-        JSONObject copy = new JSONObject();
-        java.util.Iterator<?> keys = orig.keys();
-        while (keys.hasNext()) {
-            String k = (String) keys.next();
-            if ("content".equals(k)) continue;
-            copy.put(k, orig.opt(k));
-        }
-        copy.put("content", newContent);
-        return copy;
-    }
-
-    public static List<JSONObject> pruneHistoryForRequest(List<JSONObject> apiMessages) {
-        if (apiMessages == null || apiMessages.isEmpty()) {
-            return new ArrayList<JSONObject>();
-        }
-
-        // 1. Identify DOM observations (with Interactive Elements), oversized (>8192 chars) non-DOM tool outputs,
-        //    and overflow image messages when high-watermark budgets are exceeded.
-        List<Integer> domObsIndices = new ArrayList<Integer>();
-        List<Integer> nonDomGiantIndices = new ArrayList<Integer>();
-        for (int i = 0; i < apiMessages.size(); i++) {
-            JSONObject m = apiMessages.get(i);
-            if (m == null) continue;
-            if (isMultimodalImageMessage(m)) {
-                continue;
-            }
-            String role = m.optString("role");
-            String content = extractMessageText(m);
-            if ("tool".equals(role)) {
-                if (content.contains("Interactive Elements (")) {
-                    domObsIndices.add(i);
-                } else if (content.length() > 8192) {
-                    nonDomGiantIndices.add(i);
-                }
-            } else if ("user".equals(role) && content.contains("[Current Browser State]") && content.contains("Interactive Elements (")) {
-                domObsIndices.add(i);
-            }
-        }
-
-        // 2. Ironclad Rules:
-        // - The latest DOM observation (last in domObsIndices) MUST NEVER be pruned under any circumstances!
-        // - Keep at least the last 3 DOM observations intact so pagination slices (offset=0, offset=180, offset=360) co-exist.
-        // - Keep at least the last 2 oversized non-DOM tool outputs intact; compact older >8192 non-DOM outputs via DSH head/tail trimming.
-        // - Retain all multimodal images under normal budgets (30 images / 16 MiB Base64); when exceeded, offload the oldest chunk
-        //   via quantum offload while sparing the latest image message.
-        int domKeepThreshold = domObsIndices.size() > 3
-            ? domObsIndices.get(domObsIndices.size() - 3)
-            : -1;
-        int nonDomKeepThreshold = nonDomGiantIndices.size() > 2
-            ? nonDomGiantIndices.get(nonDomGiantIndices.size() - 2)
-            : -1;
-        Set<Integer> imageOffloadSet = computeImageOffloadIndices(
-            apiMessages,
-            MAX_RETAINED_IMAGES,
-            MAX_RETAINED_IMAGE_BASE64_BYTES,
-            IMAGE_OFFLOAD_COUNT_QUANTUM,
-            IMAGE_OFFLOAD_BYTES_QUANTUM
-        );
-
-        Set<Integer> domIndicesSet = new HashSet<Integer>(domObsIndices);
-        Set<Integer> nonDomGiantSet = new HashSet<Integer>(nonDomGiantIndices);
-        int latestDomIndex = !domObsIndices.isEmpty() ? domObsIndices.get(domObsIndices.size() - 1) : -1;
-
-        List<JSONObject> result = new ArrayList<JSONObject>(apiMessages.size());
-        for (int i = 0; i < apiMessages.size(); i++) {
-            JSONObject orig = apiMessages.get(i);
-            if (orig == null) continue;
-            if (imageOffloadSet.contains(i)) {
-                try {
-                    result.add(copyMessageWithContent(orig, buildOffloadedImagePlaceholder(orig)));
-                } catch (Exception e) {
-                    result.add(orig);
-                }
-                continue;
-            }
-            if (isMultimodalImageMessage(orig)) {
-                result.add(orig);
-                continue;
-            }
-            boolean shouldCompactDom = domKeepThreshold >= 0 && i < domKeepThreshold && domIndicesSet.contains(i) && i != latestDomIndex;
-            int distanceFromTail = apiMessages.size() - 1 - i;
-            boolean shouldCompactGiantNonDom = nonDomGiantSet.contains(i)
-                && i != apiMessages.size() - 1
-                && ((nonDomKeepThreshold >= 0 && i < nonDomKeepThreshold) || distanceFromTail > 12);
-            if (shouldCompactDom || shouldCompactGiantNonDom) {
-                try {
-                    String full = extractMessageText(orig);
-                    Object nextContent = orig.opt("content");
-                    if ("user".equals(orig.optString("role"))) {
-                        int marker = full.indexOf("[Current Browser State]");
-                        if (marker >= 0) {
-                            String prefix = full.substring(0, marker);
-                            String compactedSnapshot = compactOldObservation(full.substring(marker));
-                            nextContent = prefix + compactedSnapshot;
-                        }
-                    } else {
-                        nextContent = compactOldObservation(full);
-                    }
-                    result.add(copyMessageWithContent(orig, nextContent));
-                } catch (Exception e) {
-                    result.add(orig);
-                }
-            } else {
-                result.add(orig);
-            }
-        }
-        return result;
-    }
-
-    private JSONArray buildPrunedMessagesForRequest(AcidSessionStore.AgentSession session) throws Exception {
-        sanitizeAndAlignApiMessages(session, mSessionStore);
-
+    public static JSONArray buildRequestMessages(String systemPrompt, List<JSONObject> apiMessages) throws Exception {
         JSONArray arr = new JSONArray();
         JSONObject sys = new JSONObject();
         sys.put("role", "system");
-        sys.put("content", buildSystemPrompt());
+        sys.put("content", systemPrompt != null ? systemPrompt : "");
         arr.put(sys);
-
-        synchronized (mSessionStore) {
-            List<JSONObject> prunedList = pruneHistoryForRequest(session.apiMessages);
-            for (JSONObject m : prunedList) {
-                arr.put(m);
+        if (apiMessages != null) {
+            for (JSONObject m : apiMessages) {
+                if (m != null) {
+                    arr.put(m);
+                }
             }
         }
         return arr;
+    }
+
+    private JSONArray buildMessagesForRequest(AcidSessionStore.AgentSession session) throws Exception {
+        sanitizeAndAlignApiMessages(session, mSessionStore);
+        synchronized (mSessionStore) {
+            return buildRequestMessages(buildSystemPrompt(), session.apiMessages);
+        }
     }
 
     public static String compactLongUrl(String url, int maxLen) {
@@ -1707,111 +1453,6 @@ public class AcidAgentLoop {
         int omitted = url.length() - cut;
         if (omitted <= 16) return url;
         return url.substring(0, cut) + "...[+" + omitted + " chars]";
-    }
-
-    public static String compactOldObservation(String full) {
-        if (full == null || full.length() < 100) return full;
-
-        // 1. If it is an eval result, tabs list, or general text/error, DO NOT treat it as a DOM snapshot
-        if (!full.contains("Interactive Elements (")) {
-            // If it is extraordinarily huge (>8192 chars), apply DSH-style head/tail retention
-            if (full.length() > 8192) {
-                return full.substring(0, 4096) +
-                    "\n\n[... historical output middle pruned (" + (full.length() - 5120) + " chars) ...]\n\n" +
-                    full.substring(full.length() - 1024);
-            }
-            return full;
-        }
-
-        // 2. It is a DOM snapshot. Preserve headers, receipt, page title/URL/mode metadata,
-        // but replace the obsolete interactive element handle table [e1..eN] with a clear notice.
-        final int MAX_OLD_EXCERPT_CHARS = 400;
-        String[] lines = full.split("\n");
-        StringBuilder sb = new StringBuilder();
-        boolean insideElements = false;
-        int elementCount = 0;
-        boolean inExcerpt = false;
-        int excerptChars = 0;
-        boolean excerptTruncated = false;
-
-        for (String line : lines) {
-            if (line.startsWith("URL: ")) {
-                sb.append("URL: ").append(compactLongUrl(line.substring(5), 180)).append("\n");
-                continue;
-            }
-            if (line.startsWith("Receipt: ") && line.length() > 400) {
-                try {
-                    JSONObject rec = new JSONObject(line.substring("Receipt: ".length()));
-                    if (rec.has("url")) {
-                        rec.put("url", compactLongUrl(rec.optString("url", ""), 140));
-                    }
-                    String recStr = rec.toString();
-                    if (recStr.length() > 400) {
-                        recStr = recStr.substring(0, 360) + "...[truncated]";
-                    }
-                    sb.append("Receipt: ").append(recStr).append("\n");
-                } catch (Exception ignored) {
-                    sb.append(line.substring(0, 360)).append("...[truncated]\n");
-                }
-                continue;
-            }
-            if (line.startsWith("Interactive Elements (")) {
-                insideElements = true;
-                try {
-                    int p1 = line.indexOf('(');
-                    int p2 = line.indexOf(')');
-                    if (p1 >= 0 && p2 > p1) {
-                        String rawInner = line.substring(p1 + 1, p2).trim();
-                        int pipeIdx = rawInner.indexOf('|');
-                        if (pipeIdx >= 0) {
-                            rawInner = rawInner.substring(0, pipeIdx).trim();
-                        }
-                        elementCount = Integer.parseInt(rawInner);
-                    }
-                } catch (Exception e) {
-                    Log.w(TAG, "Could not parse expired element count from history line", e);
-                }
-                sb.append("Interactive Elements: [").append(elementCount > 0 ? elementCount : "historical")
-                  .append(" elements superseded by later step; see latest observation below]\n");
-                continue;
-            }
-            if (insideElements) {
-                if (line.startsWith("  [e") || line.startsWith("  *[e") || line.startsWith("  [#")) {
-                    continue; // Skip individual stale element lines
-                } else {
-                    insideElements = false;
-                }
-            }
-
-            if (line.startsWith("Page Text Excerpt")) {
-                sb.append(line).append("\n");
-                inExcerpt = true;
-                continue;
-            }
-
-            // Cap cumulative body text excerpt across multi-line blocks in stale snapshots
-            if (inExcerpt && !insideElements) {
-                if (excerptTruncated) {
-                    continue;
-                }
-                int remaining = MAX_OLD_EXCERPT_CHARS - excerptChars;
-                if (line.length() <= remaining) {
-                    sb.append(line).append("\n");
-                    excerptChars += line.length() + 1;
-                } else {
-                    if (remaining > 40) {
-                        sb.append(line.substring(0, remaining - 40)).append("... [excerpt truncated]\n");
-                    } else {
-                        sb.append("  ... [excerpt truncated]\n");
-                    }
-                    excerptTruncated = true;
-                }
-                continue;
-            }
-
-            sb.append(line).append("\n");
-        }
-        return sb.toString().trim();
     }
 
     public static class StreamingToolCall {
