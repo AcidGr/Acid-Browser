@@ -40,7 +40,7 @@
 
 ## Agent Tools & Actions
 
-Both the in-app Agent and the MCP server share the same 5-tool registry (`AcidSandboxTools`):
+The in-app Agent uses all 5 tools from `AcidSandboxTools`, while the MCP server exposes only the shared `browser` tool from the same registry:
 
 | Tool | Description |
 | :--- | :--- |
@@ -48,7 +48,7 @@ Both the in-app Agent and the MCP server share the same 5-tool registry (`AcidSa
 | `read` | Read line-numbered UTF-8 text files (`offset`/`limit`) or visually inspect local raster images (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`) inside `acid_workspace/` |
 | `write` | Create or overwrite workspace files (live-validates/installs `userscripts/*.user.js`; hot-reloads `settings.json` / `bookmarks.json`) |
 | `edit` | Exact literal string replacement in existing workspace text files (`replace_all` supported) |
-| `bash` | Execute Android `/system/bin/sh -c` commands inside `acid_workspace/` (toybox utilities, `curl`, `grep`, `sed`, `awk`, `file`; in-app Agent only, disabled over MCP) |
+| `bash` | Execute Android `/system/bin/sh -c` commands inside `acid_workspace/` (toybox utilities, `curl`, `grep`, `sed`, `awk`, `file`) |
 
 ### `browser` Actions
 
@@ -69,7 +69,7 @@ Both the in-app Agent and the MCP server share the same 5-tool registry (`AcidSa
 | `tabs` | List, open, switch, or close tabs | `tab_action` (`list`/`new`/`switch`/`close`), `tab_id`, `url` |
 | `back` | Navigate back in current tab history | — |
 | `reload` | Reload current page | — |
-| `request_takeover` | Pause loop for manual human intervention (in-app Agent only, disabled over MCP) | `reason` |
+| `request_takeover` | Pause loop for manual human intervention | `reason` |
 
 ---
 

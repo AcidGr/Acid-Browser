@@ -44,6 +44,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
     private BrowserDataStore mDataStore;
     private BrowserController mController;
+    private AcidSandboxTools mSandboxTools;
     private HttpControlServer mHttpServer;
     private AcidAgentLoop mAgentLoop;
     private final OverlayStackManager mOverlayStack = new OverlayStackManager();
@@ -266,8 +267,9 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             }, 101);
         }
 
+        mSandboxTools = new AcidSandboxTools(mController);
         initViewportOverlays();
-        mHttpServer = new HttpControlServer(mController, HttpControlServer.DEFAULT_PORT);
+        mHttpServer = new HttpControlServer(mController, mSandboxTools, HttpControlServer.DEFAULT_PORT);
         initModalSheets();
 
         mWindowPixelCopyCapturer = new WindowPixelCopyCapturer(
@@ -347,7 +349,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         mOverlayStack.registerViewport(mTabsOverview);
 
         // 2. Agent Loop & Floating Drawer (Tier 0)
-        mAgentLoop = new AcidAgentLoop(this, mController, new AcidAgentLoop.AgentLoopListener() {
+        mAgentLoop = new AcidAgentLoop(this, mController, mSandboxTools, new AcidAgentLoop.AgentLoopListener() {
             private boolean mWasRunning = false;
 
             @Override

@@ -65,8 +65,17 @@ public class AcidAgentLoop {
     private final java.util.concurrent.atomic.AtomicInteger mRunGeneration = new java.util.concurrent.atomic.AtomicInteger(0);
 
     public AcidAgentLoop(Context context, BrowserController controller, AgentLoopListener listener) {
+        this(context, controller, new AcidSandboxTools(controller), listener);
+    }
+
+    public AcidAgentLoop(
+        Context context,
+        BrowserController controller,
+        AcidSandboxTools sandboxTools,
+        AgentLoopListener listener
+    ) {
         mController = controller;
-        mSandboxTools = new AcidSandboxTools(controller);
+        mSandboxTools = sandboxTools != null ? sandboxTools : new AcidSandboxTools(controller);
         mSessionStore = new AcidSessionStore(context);
         mModelStore = new AcidModelStore(context);
         mListener = listener;

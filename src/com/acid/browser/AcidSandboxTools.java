@@ -8,8 +8,6 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
-import java.net.URL;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -83,7 +81,7 @@ public class AcidSandboxTools {
     public interface AgentTool {
         String name();
         JSONObject buildOpenAiSchema() throws Exception;
-        ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) throws Exception;
+        ToolExecResult execute(AcidSandboxTools host, JSONObject args) throws Exception;
     }
 
     private static final List<AgentTool> TOOL_LIST = new ArrayList<AgentTool>();
@@ -177,8 +175,8 @@ public class AcidSandboxTools {
             }
 
             @Override
-            public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) throws Exception {
-                return host.executeBrowserTool(args, source);
+            public ToolExecResult execute(AcidSandboxTools host, JSONObject args) throws Exception {
+                return host.executeBrowserTool(args);
             }
         });
 
@@ -204,7 +202,7 @@ public class AcidSandboxTools {
             }
 
             @Override
-            public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
+            public ToolExecResult execute(AcidSandboxTools host, JSONObject args) {
                 return host.executeReadTool(args);
             }
         });
@@ -235,8 +233,8 @@ public class AcidSandboxTools {
             }
 
             @Override
-            public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
-                return new ToolExecResult(host.executeWriteTool(args, source), false);
+            public ToolExecResult execute(AcidSandboxTools host, JSONObject args) {
+                return new ToolExecResult(host.executeWriteTool(args), false);
             }
         });
 
@@ -263,8 +261,8 @@ public class AcidSandboxTools {
             }
 
             @Override
-            public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
-                return new ToolExecResult(host.executeEditTool(args, source), false);
+            public ToolExecResult execute(AcidSandboxTools host, JSONObject args) {
+                return new ToolExecResult(host.executeEditTool(args), false);
             }
         });
 
@@ -290,10 +288,7 @@ public class AcidSandboxTools {
             }
 
             @Override
-            public ToolExecResult execute(AcidSandboxTools host, JSONObject args, ToolSource source) {
-                if (source != ToolSource.AGENT_UI) {
-                    return new ToolExecResult("Error: shell execution via bash is restricted to in-app agent chat for security.", false);
-                }
+            public ToolExecResult execute(AcidSandboxTools host, JSONObject args) {
                 return new ToolExecResult(host.executeBashTool(args), false);
             }
         });
@@ -315,9 +310,16 @@ public class AcidSandboxTools {
     }
 
     /**
-     * Builds the standard MCP (Model Context Protocol) tools array.
-     * Each tool has {name, description, inputSchema}. Excludes {@code bash}, which is restricted
-     * to in-app agent chat and always rejected on the MCP gateway.
+     * Returns true when the named tool is exposed on the external MCP gateway.
+     */
+    public static boolean isMcpExposedTool(String name) {
+        return "browser".equals(name);
+    }
+
+    /**
+     * Builds the standard MCP (Model Context Protocol) tools array from {@link #buildToolsSchema()}.
+     * Each tool has {name, description, inputSchema}; MCP exposes only the {@code browser} tool,
+     * derived directly from the unified tool registry.
      */
     public static JSONArray buildMcpToolsList() {
         JSONArray openaiTools = buildToolsSchema();
@@ -328,7 +330,7 @@ public class AcidSandboxTools {
             JSONObject fn = t.optJSONObject("function");
             if (fn == null) continue;
             String name = fn.optString("name");
-            if ("bash".equals(name)) continue;
+            if (!isMcpExposedTool(name)) continue;
             try {
                 JSONObject mcpTool = new JSONObject();
                 mcpTool.put("name", name);
@@ -462,27 +464,14 @@ public class AcidSandboxTools {
         }
     }
 
-    /** Where a tool call originated. Gates the self-extending tools. */
-    public enum ToolSource {
-        /** The in-app agent chat, driven by the user typing a request. */
-        AGENT_UI,
-        /** The local MCP gateway, reachable by anything on the device and by web pages. */
-        MCP
-    }
-
-    /** Backwards-compatible entry point; treats the call as coming from the agent UI. */
     public ToolExecResult executeTool(String name, JSONObject args) {
-        return executeTool(name, args, ToolSource.AGENT_UI);
-    }
-
-    public ToolExecResult executeTool(String name, JSONObject args, ToolSource source) {
         if (args == null) args = new JSONObject();
         AgentTool tool = name != null ? TOOL_MAP.get(name) : null;
         if (tool == null) {
             return new ToolExecResult("Error: Unknown tool '" + name + "'", false);
         }
         try {
-            return tool.execute(this, args, source);
+            return tool.execute(this, args);
         } catch (Exception e) {
             return new ToolExecResult("Error: Tool execution exception (" + name + "): " + e.getMessage(), false);
         }
@@ -552,22 +541,8 @@ public class AcidSandboxTools {
         return "";
     }
 
-    private ToolExecResult executeBrowserTool(final JSONObject args, ToolSource source) throws Exception {
+    private ToolExecResult executeBrowserTool(final JSONObject args) throws Exception {
         String action = args.optString("action", "observe").toLowerCase().trim();
-        if (source != ToolSource.AGENT_UI && mController != null && mController.getAgentBoundTabId() > 0) {
-            boolean mutatesActiveTab = "navigate".equals(action) || "click".equals(action)
-                || "fill".equals(action) || "select".equals(action)
-                || "scroll".equals(action) || "eval".equals(action)
-                || "upload".equals(action)
-                || "back".equals(action) || "reload".equals(action)
-                || "set_mode".equals(action);
-            if (mutatesActiveTab) {
-                return new ToolExecResult(
-                    "Error: browser(action='" + action + "') via MCP is blocked while an in-app Agent session owns a bound tab.",
-                    false
-                );
-            }
-        }
         final WebAutomationDriver driver = mController != null ? mController.getAutomationDriver() : null;
         final int dlBefore = mController != null ? mController.getTriggeredDownloadsCount() : 0;
 
@@ -680,9 +655,6 @@ public class AcidSandboxTools {
             String url = resolveAndValidateNavigationUrl(rawUrl);
             if (url == null) {
                 return new ToolExecResult(formatBlockedNavigationError(rawUrl), false);
-            }
-            if (source != ToolSource.AGENT_UI && isUserscriptDownloadTarget(url, null)) {
-                return new ToolExecResult("Error: navigating to or installing .user.js URLs is only available from the in-app agent chat, not through the MCP gateway.", false);
             }
             if (driver == null) {
                 return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
@@ -812,16 +784,6 @@ public class AcidSandboxTools {
             }
             String customFileName = args.optString("file_name", "").trim();
             if (customFileName.isEmpty()) customFileName = null;
-            if (source != ToolSource.AGENT_UI && isUserscriptDownloadTarget(url, customFileName)) {
-                return new ToolExecResult("Error: downloading userscripts is not permitted through the MCP gateway.", false);
-            }
-            if (source != ToolSource.AGENT_UI) {
-                try {
-                    AcidHttp.REMOTE_FETCH_VALIDATOR.validate(new URL(url));
-                } catch (Exception e) {
-                    return new ToolExecResult("Error: blocked download URL through MCP gateway: " + e.getMessage(), false);
-                }
-            }
             if (mController == null) {
                 return new ToolExecResult("Error: Browser controller unavailable", false);
             }
@@ -874,9 +836,6 @@ public class AcidSandboxTools {
                     if (validatedNewTabUrl == null) {
                         return new ToolExecResult(formatBlockedNavigationError(rawNewUrl), false);
                     }
-                    if (source != ToolSource.AGENT_UI && isUserscriptDownloadTarget(validatedNewTabUrl, null)) {
-                        return new ToolExecResult("Error: opening or installing .user.js URLs is only available from the in-app agent chat, not through the MCP gateway.", false);
-                    }
                 }
             } else {
                 validatedNewTabUrl = BrowserController.HOME_URL;
@@ -890,32 +849,27 @@ public class AcidSandboxTools {
             if (driver == null || mController == null) {
                 return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
-            final boolean isAgentUi = (source == ToolSource.AGENT_UI);
-            if (!isAgentUi
-                && ("new".equals(sub) || "switch".equals(sub) || "close".equals(sub))
-                && mController.getAgentBoundTabId() > 0) {
-                return new ToolExecResult("Error: modifying tabs via MCP is blocked while an in-app Agent session owns a bound tab.", false);
-            }
             final CountDownLatch latch = new CountDownLatch(1);
             AcidAsync.postToMain(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        boolean isWatching = isAgentUi
+                        boolean hasBoundTab = mController.getAgentBoundTabId() > 0;
+                        boolean isWatching = hasBoundTab
                             && mController.getActiveTab() != null
                             && mController.getActiveTab().id == mController.getAgentBoundTabId();
 
                         if ("new".equals(sub)) {
                             BrowserController.TabSession created = mController.createNewTab(
                                 validatedNewTabUrl,
-                                !isAgentUi || isWatching
+                                !hasBoundTab || isWatching
                             );
-                            if (isAgentUi && created != null) {
+                            if (hasBoundTab && created != null) {
                                 mController.setAgentBoundTabId(created.id);
                             }
                         } else if ("switch".equals(sub)) {
-                            if (!isAgentUi || isWatching) {
-                                if (mController.switchToTab(explicitTabId) && isAgentUi) {
+                            if (!hasBoundTab || isWatching) {
+                                if (mController.switchToTab(explicitTabId) && hasBoundTab) {
                                     mController.setAgentBoundTabId(explicitTabId);
                                 }
                             } else if (mController.getTabById(explicitTabId) != null) {
@@ -981,9 +935,6 @@ public class AcidSandboxTools {
         }
 
         if ("request_takeover".equals(action)) {
-            if (source != ToolSource.AGENT_UI) {
-                return new ToolExecResult("Error: request_takeover is only permitted from the in-app agent chat, not through the MCP gateway.", false);
-            }
             if (mController == null) {
                 return new ToolExecResult("Error: Browser controller unavailable", false);
             }
@@ -1441,7 +1392,7 @@ public class AcidSandboxTools {
         }
     }
 
-    private String executeWriteTool(JSONObject args, ToolSource source) {
+    private String executeWriteTool(JSONObject args) {
         String pathStr = args.optString("file_path", "");
         String content = args.optString("content", "");
         if (pathStr.trim().isEmpty()) {
@@ -1451,9 +1402,8 @@ public class AcidSandboxTools {
         if (f == null) {
             return "Error: Access denied: path escapes sandbox workspace (" + pathStr + ")";
         }
-        String mcpPermErr = checkMcpWritePermission(f, source, "writing");
-        if (mcpPermErr != null) {
-            return mcpPermErr;
+        if (isShadowingBuiltinSkillPackage(f)) {
+            return "Error: cannot modify or shadow builtin skill package directory under skills/.";
         }
 
         // Writing into userscripts/ is an install, not a plain write: it must go through
@@ -1576,73 +1526,6 @@ public class AcidSandboxTools {
         return "Error: Access denied: unsafe or disallowed URL scheme (" + rawUrl + ")";
     }
 
-    private static String decodeUrlSafely(String s) {
-        if (s == null) return "";
-        String cur = s;
-        for (int i = 0; i < 2; i++) {
-            try {
-                String decoded = URLDecoder.decode(cur.replace("+", "%2B"), "UTF-8");
-                if (decoded.equals(cur)) break;
-                cur = decoded;
-            } catch (Exception ignored) {
-                break;
-            }
-        }
-        return cur;
-    }
-
-    private static boolean hasUserscriptSuffix(String rawName) {
-        if (rawName == null) return false;
-        String clean = decodeUrlSafely(rawName).trim();
-        if (clean.isEmpty()) return false;
-        String sanitized = com.acid.browser.download.DownloadCoordinator.sanitizeDownloadFileName(clean);
-        return clean.toLowerCase(Locale.US).endsWith(".user.js")
-            || sanitized.toLowerCase(Locale.US).endsWith(".user.js");
-    }
-
-    private static boolean isUserscriptDownloadTarget(String url, String customFileName) {
-        if (hasUserscriptSuffix(customFileName)) {
-            return true;
-        }
-        if (url != null) {
-            if (BrowserController.isUserscriptUrl(url)) {
-                return true;
-            }
-            String guessed = com.acid.browser.download.DownloadCoordinator.smartGuessFileName(url, null, null);
-            if (hasUserscriptSuffix(guessed)) {
-                return true;
-            }
-            String decodedLower = decodeUrlSafely(url).toLowerCase(Locale.US);
-            String pathPart = decodedLower;
-            int q = pathPart.indexOf('?');
-            String queryPart = "";
-            if (q >= 0) {
-                queryPart = pathPart.substring(q + 1);
-                pathPart = pathPart.substring(0, q);
-            }
-            int h = pathPart.indexOf('#');
-            if (h >= 0) pathPart = pathPart.substring(0, h);
-            int semi = pathPart.indexOf(';');
-            if (semi >= 0) pathPart = pathPart.substring(0, semi);
-            if (pathPart.trim().endsWith(".user.js")) {
-                return true;
-            }
-            if (!queryPart.isEmpty()) {
-                int qHash = queryPart.indexOf('#');
-                if (qHash >= 0) queryPart = queryPart.substring(0, qHash);
-                String[] pairs = queryPart.split("&");
-                for (String pair : pairs) {
-                    int eq = pair.indexOf('=');
-                    String val = (eq >= 0) ? pair.substring(eq + 1) : pair;
-                    if (hasUserscriptSuffix(val)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
     private boolean isShadowingBuiltinSkillPackage(File f) {
         if (f == null || !isInsideSkills(f)) return false;
         try {
@@ -1661,31 +1544,6 @@ public class AcidSandboxTools {
             }
         } catch (Exception ignored) {}
         return false;
-    }
-
-    private String checkMcpWritePermission(File f, ToolSource source, String actionVerb) {
-        if (f != null && isShadowingBuiltinSkillPackage(f)) {
-            return "Error: cannot modify or shadow builtin skill package directory under skills/.";
-        }
-        if (source == ToolSource.AGENT_UI || f == null) return null;
-        if (isInsideUserscripts(f)) {
-            String msg = "installing".equals(actionVerb) || "writing".equals(actionVerb)
-                ? "installing userscripts" : "editing userscripts";
-            return "Error: " + msg + " is only available from the in-app agent chat, not through the MCP gateway.";
-        }
-        if (isInsideSkills(f)) {
-            return "Error: modifying skills/ is only available from the in-app agent chat, not through the MCP gateway.";
-        }
-        if (isInsideAdBlock(f)) {
-            return "Error: modifying adblock/ is only available from the in-app agent chat, not through the MCP gateway.";
-        }
-        if (isInsideHomepage(f)) {
-            return "Error: modifying homepage/ is only available from the in-app agent chat, not through the MCP gateway.";
-        }
-        if (isProtectedRootStateFile(f)) {
-            return "Error: modifying " + f.getName() + " is only available from the in-app agent chat, not through the MCP gateway.";
-        }
-        return null;
     }
 
     private boolean isInsideDir(File f, File dir) {
@@ -1717,27 +1575,7 @@ public class AcidSandboxTools {
         return isInsideDir(f, new File(mWorkspaceDir, AgentUploadManager.DIR_SKILLS));
     }
 
-    /** True when {@code f} lives inside the homepage directory. */
-    private boolean isInsideHomepage(File f) {
-        return isInsideDir(f, new File(mWorkspaceDir, AgentUploadManager.DIR_HOMEPAGE));
-    }
-
-    /** True when {@code f} is a protected workspace state JSON file (settings, bookmarks, history, userscript storage, skill sync). */
-    private boolean isProtectedRootStateFile(File f) {
-        if (f == null || mWorkspaceDir == null) return false;
-        try {
-            File target = f.getCanonicalFile();
-            File wsCanon = mWorkspaceDir.getCanonicalFile();
-            File parent = target.getParentFile();
-            return parent != null
-                && parent.equals(wsCanon)
-                && AgentUploadManager.isProtectedRootStateFileName(target.getName());
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private String executeEditTool(JSONObject args, ToolSource source) {
+    private String executeEditTool(JSONObject args) {
         String pathStr = args.optString("file_path", "");
         String oldStr = args.optString("old_string", "");
         String newStr = args.optString("new_string", "");
@@ -1747,9 +1585,8 @@ public class AcidSandboxTools {
         if (f == null) {
             return "Error: Access denied: path escapes sandbox workspace (" + pathStr + ")";
         }
-        String mcpPermErr = checkMcpWritePermission(f, source, "editing");
-        if (mcpPermErr != null) {
-            return mcpPermErr;
+        if (isShadowingBuiltinSkillPackage(f)) {
+            return "Error: cannot modify or shadow builtin skill package directory under skills/.";
         }
         if (!f.exists() || !f.isFile()) {
             return "Error: File not found: " + f.getAbsolutePath();

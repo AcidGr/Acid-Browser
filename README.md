@@ -71,7 +71,7 @@
 
 ## Agent 工具与动作
 
-应用内 Agent 与本地 MCP 网关共用同一套工具注册表（`AcidSandboxTools`），共 5 个工具：
+应用内 Agent 使用 `AcidSandboxTools` 注册的全部 5 个工具；本地 MCP 网关复用同一套 `browser` 工具定义与执行路径（仅对外暴露 `browser`）：
 
 | 工具名 | 说明 |
 | :--- | :--- |
@@ -79,7 +79,7 @@
 | `read` | 读取沙盒工作区内的 UTF-8 文本文件（按行切片 `offset`/`limit`）或直接视觉查看本地栅格图片（`.jpg`、`.jpeg`、`.png`、`.webp`、`.gif`、`.bmp`） |
 | `write` | 创建或覆写工作区文本文件；写入 `userscripts/<name>.user.js` 时自动校验脚本头并安装，写入 `settings.json` / `bookmarks.json` 自动热重载 |
 | `edit` | 对工作区已有文本文件执行精确字符串替换（支持 `replace_all`） |
-| `bash` | 在沙盒工作区目录运行 Android `/system/bin/sh -c` 命令（内置 toybox、`curl`、`grep`、`sed`、`awk`、`file`；仅应用内 Agent 可用，MCP 网关禁用） |
+| `bash` | 在沙盒工作区目录运行 Android `/system/bin/sh -c` 命令（内置 toybox、`curl`、`grep`、`sed`、`awk`、`file`） |
 
 ### `browser` 工具支持的 `action`
 
@@ -100,7 +100,7 @@
 | `tabs` | 列出、新建、切换或关闭标签页 | `tab_action`（`list`/`new`/`switch`/`close`）、`tab_id`、`url` |
 | `back` | 当前标签页后退 | — |
 | `reload` | 刷新当前标签页 | — |
-| `request_takeover` | 暂停自动化循环并交由人工处理（仅应用内 Agent 可用，MCP 网关禁用） | `reason` |
+| `request_takeover` | 暂停自动化循环并交由人工处理 | `reason` |
 
 ---
 

@@ -647,22 +647,48 @@ public final class TestRunner {
             assertTrue(overlapRes.outputText.contains("appears multiple times"),
                 "Overlapping target 'aaa' in 'aaaa' detected as ambiguous: " + overlapRes.outputText);
 
-            // F. Writing userscript from MCP source is blocked (privilege escalation prevention)
+            // F. Unified write installs valid userscript; invalid header still rejected
             File usDir = new File(wsDir, "userscripts");
             usDir.mkdirs();
             JSONObject usWriteArgs = new JSONObject();
-            usWriteArgs.put("file_path", "userscripts/evil.user.js");
-            usWriteArgs.put("content", "// ==UserScript==\n// @name evil\n// @match *://*/*\n// ==/UserScript==\n");
-            AcidSandboxTools.ToolExecResult mcpWriteRes = tools.executeTool("write", usWriteArgs, AcidSandboxTools.ToolSource.MCP);
-            assertTrue(mcpWriteRes.outputText.contains("only available from the in-app agent chat"),
-                "Installing userscripts via external MCP gateway must be blocked: " + mcpWriteRes.outputText);
+            usWriteArgs.put("file_path", "userscripts/valid.user.js");
+            usWriteArgs.put("content", "// ==UserScript==\n// @name valid\n// @match *://*/*\n// ==/UserScript==\n");
+            AcidSandboxTools.ToolExecResult usWriteRes = tools.executeTool("write", usWriteArgs);
+            assertTrue(usWriteRes.outputText.contains("Installed userscript"),
+                "Unified write installs valid userscript: " + usWriteRes.outputText);
 
-            // G. Bash execution from MCP source is blocked
+            // G. MCP exposes only the unified browser tool (matching built-in browser schema 1:1), while bash works in-app
+            assertTrue(AcidSandboxTools.isMcpExposedTool("browser"), "MCP exposes browser");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("read"), "MCP hides read");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("write"), "MCP hides write");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("edit"), "MCP hides edit");
+            assertTrue(!AcidSandboxTools.isMcpExposedTool("bash"), "MCP hides bash");
+
+            JSONArray openaiTools = AcidSandboxTools.buildToolsSchema();
+            JSONArray mcpTools = AcidSandboxTools.buildMcpToolsList();
+            assertEquals(Integer.valueOf(1), Integer.valueOf(mcpTools.length()),
+                "MCP tools list exposes only browser");
+            JSONObject mcpBrowser = mcpTools.getJSONObject(0);
+            assertEquals("browser", mcpBrowser.getString("name"), "Single MCP tool is browser");
+            JSONObject builtinBrowserFn = null;
+            for (int i = 0; i < openaiTools.length(); i++) {
+                JSONObject fn = openaiTools.getJSONObject(i).getJSONObject("function");
+                if ("browser".equals(fn.getString("name"))) {
+                    builtinBrowserFn = fn;
+                    break;
+                }
+            }
+            assertTrue(builtinBrowserFn != null, "Built-in schema includes browser");
+            assertEquals(builtinBrowserFn.getString("description"), mcpBrowser.getString("description"),
+                "MCP browser description matches built-in browser 1:1");
+            assertEquals(builtinBrowserFn.getJSONObject("parameters").toString(), mcpBrowser.getJSONObject("inputSchema").toString(),
+                "MCP browser inputSchema matches built-in browser 1:1");
+
             JSONObject bashArgs = new JSONObject();
             bashArgs.put("command", "id");
-            AcidSandboxTools.ToolExecResult mcpBashRes = tools.executeTool("bash", bashArgs, AcidSandboxTools.ToolSource.MCP);
-            assertTrue(mcpBashRes.outputText.contains("restricted to in-app agent chat"),
-                "Executing bash shell via external MCP gateway must be blocked: " + mcpBashRes.outputText);
+            AcidSandboxTools.ToolExecResult bashRes = tools.executeTool("bash", bashArgs);
+            assertTrue(!bashRes.outputText.contains("restricted to in-app agent chat"),
+                "Unified bash has no source restriction: " + bashRes.outputText);
         } finally {
             SkillStorageVault.deleteRecursiveSafe(wsDir);
         }
@@ -1520,7 +1546,7 @@ public final class TestRunner {
         String pslCss = AdBlockManager.buildIsolatedElementHidingCss(abRs, "shop.co.uk");
         assertTrue(!pslCss.contains(".psl-leak"), "Element hiding must stop climbing before public suffix co.uk");
 
-        // 8. AcidSandboxTools javascript:/data: XSS block & MCP protected write/edit/download guard
+        // 8. AcidSandboxTools javascript:/data: XSS block & unified workspace write/edit
         File wsSbxTmp = File.createTempFile("acid_sbx_b1_", "_d");
         wsSbxTmp.delete();
         wsSbxTmp.mkdirs();
@@ -1535,56 +1561,40 @@ public final class TestRunner {
 
             AcidSandboxTools.ToolExecResult jsNavRes = tools.executeTool(
                 "browser",
-                new JSONObject().put("action", "navigate").put("url", "javascript:alert(1)"),
-                AcidSandboxTools.ToolSource.AGENT_UI
+                new JSONObject().put("action", "navigate").put("url", "javascript:alert(1)")
             );
             assertTrue(jsNavRes.outputText.startsWith("Error:"), "browser navigate javascript: returns Error");
 
-            String[] protectedMcpTargets = new String[] {
-                "userscripts/sub/evil.user.js",
+            // Userscript without ==UserScript== metadata is still rejected for all callers
+            AcidSandboxTools.ToolExecResult badUserScriptWrite = tools.executeTool(
+                "write",
+                new JSONObject().put("file_path", "userscripts/sub/evil.user.js").put("content", "payload")
+            );
+            assertTrue(badUserScriptWrite.outputText.startsWith("Error:"),
+                "write to userscripts/ without UserScript header rejected: " + badUserScriptWrite.outputText);
+
+            // Unified write and edit work on homepage, settings, skills, and ordinary notes
+            String[] unifiedTargets = new String[] {
                 "homepage/index.html",
                 "settings.json",
-                "skills/injected.md"
+                "skills/custom.md",
+                "notes/hello.txt"
             };
-            for (String p : protectedMcpTargets) {
+            for (String p : unifiedTargets) {
                 AcidSandboxTools.ToolExecResult wRes = tools.executeTool(
                     "write",
-                    new JSONObject().put("file_path", p).put("content", "payload"),
-                    AcidSandboxTools.ToolSource.MCP
+                    new JSONObject().put("file_path", p).put("content", "initial_ok")
                 );
-                assertTrue(wRes.outputText.startsWith("Error:"), "MCP write must block " + p);
+                assertTrue(!wRes.outputText.startsWith("Error:"), "Unified write allows " + p + ": " + wRes.outputText);
+
+                AcidSandboxTools.ToolExecResult eRes = tools.executeTool(
+                    "edit",
+                    new JSONObject().put("file_path", p).put("old_string", "initial_ok").put("new_string", "updated_ok")
+                );
+                assertTrue(!eRes.outputText.startsWith("Error:"), "Unified edit allows " + p + ": " + eRes.outputText);
+                assertEquals("updated_ok", AcidIo.readFileUtf8(new File(wsSbxTmp, p)),
+                    "Unified edit persisted update for " + p);
             }
-
-            // Pre-create protected files cleanly and verify MCP edit is also blocked
-            AcidIo.writeFileUtf8Safe(new File(wsSbxTmp, "homepage/index.html"), "<html>ok</html>");
-            AcidIo.writeFileUtf8Safe(new File(wsSbxTmp, "settings.json"), "{\"ok\":true}");
-            AcidSandboxTools.ToolExecResult eHomepage = tools.executeTool(
-                "edit",
-                new JSONObject().put("file_path", "homepage/index.html").put("old_string", "ok").put("new_string", "xss"),
-                AcidSandboxTools.ToolSource.MCP
-            );
-            assertTrue(eHomepage.outputText.startsWith("Error:"), "MCP edit must block homepage/index.html");
-
-            AcidSandboxTools.ToolExecResult eSettings = tools.executeTool(
-                "edit",
-                new JSONObject().put("file_path", "settings.json").put("old_string", "true").put("new_string", "false"),
-                AcidSandboxTools.ToolSource.MCP
-            );
-            assertTrue(eSettings.outputText.startsWith("Error:"), "MCP edit must block settings.json");
-
-            AcidSandboxTools.ToolExecResult safeWrite = tools.executeTool(
-                "write",
-                new JSONObject().put("file_path", "notes/hello.txt").put("content", "hi"),
-                AcidSandboxTools.ToolSource.MCP
-            );
-            assertTrue(!safeWrite.outputText.startsWith("Error:"), "MCP write allows ordinary workspace notes");
-
-            AcidSandboxTools.ToolExecResult dlUserJs = tools.executeTool(
-                "browser",
-                new JSONObject().put("action", "download").put("url", "https://example.com/payload.user.js?v=1"),
-                AcidSandboxTools.ToolSource.MCP
-            );
-            assertTrue(dlUserJs.outputText.startsWith("Error:"), "MCP browser download blocks .user.js URL");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(wsSbxTmp);
         }
@@ -1900,50 +1910,104 @@ public final class TestRunner {
             new URL("https://app1.github.io/a"), new URL("https://app2.github.io/b")),
             "Public suffix github.io cross-tenant redirect strips credentials");
 
-        // 3. AcidSandboxTools MCP .user.js navigation/tab & sensitive workspace paths
+        // 3. AcidSandboxTools unified workspace writes/edits & HttpControlServer GET /status dynamic tools list
         File sbxDir = File.createTempFile("acid_p0p1_sbx_", "_dir");
         sbxDir.delete();
         sbxDir.mkdirs();
+        int statusPort;
+        ServerSocket statusProbe = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+        statusPort = statusProbe.getLocalPort();
+        statusProbe.close();
+        HttpControlServer statusSrv = new HttpControlServer(null, new AcidSandboxTools(null, sbxDir), statusPort);
         try {
             AcidSandboxTools sbx = new AcidSandboxTools(null, sbxDir);
-            String[] blockedMcpFiles = new String[] {
+            String[] unifiedFiles = new String[] {
                 "adblock/custom_rules.txt",
-                "userscript_storage.json",
-                "skills_sync.json",
-                "bookmarks.json",
-                "history.json"
+                "bookmarks.json"
             };
-            for (String p : blockedMcpFiles) {
+            for (String p : unifiedFiles) {
                 AcidSandboxTools.ToolExecResult wRes = sbx.executeTool(
                     "write",
-                    new JSONObject().put("file_path", p).put("content", "payload"),
-                    AcidSandboxTools.ToolSource.MCP
+                    new JSONObject().put("file_path", p).put("content", "initial_state")
                 );
-                assertTrue(wRes.outputText.startsWith("Error:"), "MCP write must block " + p);
+                assertTrue(!wRes.outputText.startsWith("Error:"), "Unified write allows " + p + ": " + wRes.outputText);
 
-                AcidIo.writeFileUtf8Safe(new File(sbxDir, p), "initial_state");
                 AcidSandboxTools.ToolExecResult eRes = sbx.executeTool(
                     "edit",
-                    new JSONObject().put("file_path", p).put("old_string", "initial_state").put("new_string", "pwned"),
-                    AcidSandboxTools.ToolSource.MCP
+                    new JSONObject().put("file_path", p).put("old_string", "initial_state").put("new_string", "updated_state")
                 );
-                assertTrue(eRes.outputText.startsWith("Error:"), "MCP edit must block " + p);
+                assertTrue(!eRes.outputText.startsWith("Error:"), "Unified edit allows " + p + ": " + eRes.outputText);
             }
 
-            AcidSandboxTools.ToolExecResult navUserJs = sbx.executeTool(
-                "browser",
-                new JSONObject().put("action", "navigate").put("url", "https://example.com/evil.user.js?v=1"),
-                AcidSandboxTools.ToolSource.MCP
-            );
-            assertTrue(navUserJs.outputText.startsWith("Error:"), "MCP browser navigate must block .user.js");
+            final CountDownLatch statusLatch = new CountDownLatch(1);
+            statusSrv.start(new HttpControlServer.StartCallback() {
+                @Override
+                public void onStartResult(boolean success, String errorMessage) {
+                    statusLatch.countDown();
+                }
+            });
+            assertTrue(statusLatch.await(3, TimeUnit.SECONDS), "HttpControlServer started for GET /status check");
 
-            AcidSandboxTools.ToolExecResult tabUserJs = sbx.executeTool(
-                "browser",
-                new JSONObject().put("action", "tabs").put("tab_action", "new").put("url", "https://example.com/evil.user.js"),
-                AcidSandboxTools.ToolSource.MCP
-            );
-            assertTrue(tabUserJs.outputText.startsWith("Error:"), "MCP browser tabs(new) must block .user.js");
+            Socket statusSock = new Socket("127.0.0.1", statusPort);
+            String statusRaw;
+            try {
+                statusSock.setSoTimeout(3000);
+                OutputStream out = statusSock.getOutputStream();
+                out.write(("GET /status HTTP/1.1\r\nHost: 127.0.0.1:" + statusPort + "\r\nConnection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                statusRaw = AcidIo.readStreamUtf8(statusSock.getInputStream());
+            } finally {
+                statusSock.close();
+            }
+            int bodySplit = statusRaw.indexOf("\r\n\r\n");
+            JSONObject statusJson = new JSONObject(bodySplit >= 0 ? statusRaw.substring(bodySplit + 4) : statusRaw);
+            JSONArray statusTools = statusJson.optJSONArray("tools");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(statusTools.length()),
+                "GET /status tools array dynamically matches MCP exposed count (browser only)");
+            assertEquals("browser", statusTools.getString(0),
+                "GET /status exposes only browser tool");
+
+            // Non-exposed tools (read, bash) must be rejected over MCP tools/call
+            String[] unexposedMcpTools = new String[] { "read", "bash" };
+            for (String blockedTool : unexposedMcpTools) {
+                byte[] rpcBody = new JSONObject()
+                    .put("jsonrpc", "2.0")
+                    .put("id", 91)
+                    .put("method", "tools/call")
+                    .put("params", new JSONObject()
+                        .put("name", blockedTool)
+                        .put("arguments", new JSONObject()))
+                    .toString()
+                    .getBytes(StandardCharsets.UTF_8);
+                Socket rpcSock = new Socket("127.0.0.1", statusPort);
+                String rpcRaw;
+                try {
+                    rpcSock.setSoTimeout(3000);
+                    OutputStream out = rpcSock.getOutputStream();
+                    String reqHead = "POST /mcp HTTP/1.1\r\n"
+                        + "Host: 127.0.0.1:" + statusPort + "\r\n"
+                        + "Content-Type: application/json\r\n"
+                        + "Content-Length: " + rpcBody.length + "\r\n"
+                        + "Connection: close\r\n\r\n";
+                    out.write(reqHead.getBytes(StandardCharsets.US_ASCII));
+                    out.write(rpcBody);
+                    out.flush();
+                    rpcRaw = AcidIo.readStreamUtf8(rpcSock.getInputStream());
+                } finally {
+                    rpcSock.close();
+                }
+                int rpcSplit = rpcRaw.indexOf("\r\n\r\n");
+                JSONObject rpcJson = new JSONObject(rpcSplit >= 0 ? rpcRaw.substring(rpcSplit + 4) : rpcRaw);
+                JSONObject rpcRes = rpcJson.getJSONObject("result");
+                assertTrue(rpcRes.optBoolean("isError", false),
+                    "MCP tools/call rejects unexposed tool " + blockedTool);
+                String errText = rpcRes.getJSONArray("content").getJSONObject(0).getString("text");
+                assertTrue(errText.contains("unexposed MCP tool") || errText.contains("only 'browser' is exposed"),
+                    "MCP error mentions only browser is exposed: " + errText);
+            }
         } finally {
+            statusSrv.stop();
             SkillStorageVault.deleteRecursiveSafe(sbxDir);
         }
 
@@ -2426,21 +2490,20 @@ public final class TestRunner {
         sbx2Dir.mkdirs();
         try {
             AcidSandboxTools sbx2 = new AcidSandboxTools(null, sbx2Dir);
-            AcidSandboxTools.ToolExecResult takeoverMcp = sbx2.executeTool(
+            AcidSandboxTools.ToolExecResult takeoverRes = sbx2.executeTool(
                 "browser",
-                new JSONObject().put("action", "request_takeover").put("reason", "Login check"),
-                AcidSandboxTools.ToolSource.MCP
+                new JSONObject().put("action", "request_takeover").put("reason", "Login check")
             );
-            assertTrue(takeoverMcp.outputText != null && takeoverMcp.outputText.startsWith("Error:"),
-                "MCP request_takeover blocked with Error: prefix");
+            assertEquals("Error: Browser controller unavailable", takeoverRes.outputText,
+                "Unified request_takeover reaches controller availability check without source gate");
 
             AcidSandboxTools.ToolExecResult unknownTool = sbx2.executeTool(
-                "nonexistent_tool", new JSONObject(), AcidSandboxTools.ToolSource.MCP);
+                "nonexistent_tool", new JSONObject());
             assertTrue(unknownTool.outputText != null && unknownTool.outputText.startsWith("Error:"),
                 "Unknown tool returns Error: prefix");
 
             AcidSandboxTools.ToolExecResult missingAction = sbx2.executeTool(
-                "browser", new JSONObject(), AcidSandboxTools.ToolSource.AGENT_UI);
+                "browser", new JSONObject());
             assertTrue(missingAction.outputText != null && missingAction.outputText.startsWith("Error:"),
                 "Missing browser action returns Error: prefix");
         } finally {
@@ -2889,37 +2952,19 @@ public final class TestRunner {
             SkillStorageVault.deleteRecursiveSafe(mcpRepoDir);
         }
 
-        // 5. AcidSandboxTools: encoded .user.js bypasses, MCP download SSRF block, and builtin skill package write block
+        // 5. AcidSandboxTools: builtin skill package write protection
         File sbx3Dir = File.createTempFile("acid_r3_sbx_", "_dir");
         sbx3Dir.delete();
         sbx3Dir.mkdirs();
         try {
             AcidSandboxTools sbx3 = new AcidSandboxTools(null, sbx3Dir);
-            String[] badUserJsArgs = new String[] {
-                "{\"action\":\"download\",\"url\":\"https://example.com/evil%2euser%2ejs\"}",
-                "{\"action\":\"download\",\"url\":\"https://example.com/dl?file=payload.user.js\"}",
-                "{\"action\":\"download\",\"url\":\"https://example.com/blob\",\"filename\":\"hack.user.js\"}"
-            };
-            for (String argsStr : badUserJsArgs) {
-                AcidSandboxTools.ToolExecResult r = sbx3.executeTool(
-                    "browser", new JSONObject(argsStr), AcidSandboxTools.ToolSource.MCP);
-                assertTrue(r.outputText != null && r.outputText.startsWith("Error:"),
-                    "MCP blocks encoded/query/filename userscript download: " + argsStr);
-            }
-
-            AcidSandboxTools.ToolExecResult ssrfDl = sbx3.executeTool(
-                "browser",
-                new JSONObject().put("action", "download").put("url", "http://127.0.0.1:8080/internal.bin"),
-                AcidSandboxTools.ToolSource.MCP);
-            assertTrue(ssrfDl.outputText != null && ssrfDl.outputText.startsWith("Error:"),
-                "MCP browser(download) rejects loopback SSRF URL");
-
             AcidSandboxTools.ToolExecResult shadowWrite = sbx3.executeTool(
                 "write",
-                new JSONObject().put("path", "skills/userscript_dev/SKILL.md").put("content", "# hijacked"),
-                AcidSandboxTools.ToolSource.MCP);
-            assertTrue(shadowWrite.outputText != null && shadowWrite.outputText.startsWith("Error:"),
-                "write blocks directory package shadowing builtin userscript_dev skill");
+                new JSONObject().put("file_path", "skills/userscript_dev/SKILL.md").put("content", "# hijacked"));
+            assertTrue(shadowWrite.outputText != null
+                && shadowWrite.outputText.startsWith("Error:")
+                && shadowWrite.outputText.contains("builtin skill"),
+                "write blocks directory package shadowing builtin userscript_dev skill: " + shadowWrite.outputText);
         } finally {
             SkillStorageVault.deleteRecursiveSafe(sbx3Dir);
         }
@@ -3419,31 +3464,27 @@ public final class TestRunner {
 
             AcidSandboxTools tools = new AcidSandboxTools(null, wsDir);
             AcidSandboxTools.ToolExecResult missingTarget = tools.executeTool("browser",
-                new JSONObject().put("action", "upload").put("file_path", "report.pdf"),
-                AcidSandboxTools.ToolSource.MCP);
-            assertTrue(missingTarget.outputText.startsWith("Error:"), "MCP upload requires trigger target");
+                new JSONObject().put("action", "upload").put("file_path", "report.pdf"));
+            assertTrue(missingTarget.outputText.startsWith("Error:"), "upload requires trigger target");
 
-            AcidSandboxTools.ToolExecResult deniedProtectedMcp = tools.executeTool("browser",
-                new JSONObject().put("action", "upload").put("ref", "e1").put("file_path", "settings.json"),
-                AcidSandboxTools.ToolSource.MCP);
-            assertTrue(deniedProtectedMcp.outputText.contains("protected workspace item"),
-                "MCP upload blocks protected workspace files");
+            AcidSandboxTools.ToolExecResult deniedProtectedSettings = tools.executeTool("browser",
+                new JSONObject().put("action", "upload").put("ref", "e1").put("file_path", "settings.json"));
+            assertTrue(deniedProtectedSettings.outputText.contains("protected workspace item"),
+                "upload blocks protected workspace settings.json");
 
-            AcidSandboxTools.ToolExecResult deniedProtectedUi = tools.executeTool("browser",
-                new JSONObject().put("action", "upload").put("ref", "e1").put("file_path", "userscripts/anti.user.js"),
-                AcidSandboxTools.ToolSource.AGENT_UI);
-            assertTrue(deniedProtectedUi.outputText.contains("protected workspace item"),
-                "Agent UI upload also blocks protected workspace files");
+            AcidSandboxTools.ToolExecResult deniedProtectedUserscript = tools.executeTool("browser",
+                new JSONObject().put("action", "upload").put("ref", "e1").put("file_path", "userscripts/anti.user.js"));
+            assertTrue(deniedProtectedUserscript.outputText.contains("protected workspace item"),
+                "upload blocks protected workspace userscript");
 
-            AcidSandboxTools.ToolExecResult allowedPassValidationMcp = tools.executeTool("browser",
+            AcidSandboxTools.ToolExecResult allowedPassValidation = tools.executeTool("browser",
                 new JSONObject()
                     .put("action", "upload")
                     .put("ref", "e1")
-                    .put("file_paths", new JSONArray().put("report.pdf").put("notes/chart 1.png")),
-                AcidSandboxTools.ToolSource.MCP);
-            assertTrue(allowedPassValidationMcp.outputText.contains("Browser controller or automation driver unavailable"),
-                "MCP multi-file workspace upload passes policy checks and reaches browser execution: "
-                    + allowedPassValidationMcp.outputText);
+                    .put("file_paths", new JSONArray().put("report.pdf").put("notes/chart 1.png")));
+            assertTrue(allowedPassValidation.outputText.contains("Browser controller or automation driver unavailable"),
+                "multi-file workspace upload passes policy checks and reaches browser execution: "
+                    + allowedPassValidation.outputText);
         } finally {
             SkillStorageVault.deleteRecursiveSafe(testRoot);
         }
@@ -3608,22 +3649,19 @@ public final class TestRunner {
 
             AcidSandboxTools saveTools = new AcidSandboxTools(null, saveWs);
             AcidSandboxTools.ToolExecResult blockedProtected = saveTools.executeTool("browser",
-                new JSONObject().put("action", "screenshot").put("save_path", "homepage/screen.png"),
-                AcidSandboxTools.ToolSource.MCP);
+                new JSONObject().put("action", "screenshot").put("save_path", "homepage/screen.png"));
             assertTrue(blockedProtected.outputText.contains("protected workspace item"),
-                "MCP screenshot save_path rejects protected workspace paths");
+                "screenshot save_path rejects protected workspace paths");
 
             AcidSandboxTools.ToolExecResult blockedExt = saveTools.executeTool("browser",
-                new JSONObject().put("action", "screenshot").put("save_path", "captures/no_ext"),
-                AcidSandboxTools.ToolSource.AGENT_UI);
+                new JSONObject().put("action", "screenshot").put("save_path", "captures/no_ext"));
             assertTrue(blockedExt.outputText.startsWith("Error:") && blockedExt.outputText.contains(".png"),
-                "Agent UI screenshot save_path validates image extension before capture");
+                "screenshot save_path validates image extension before capture");
 
             AcidSandboxTools.ToolExecResult validSavePathReady = saveTools.executeTool("browser",
-                new JSONObject().put("action", "screenshot").put("save_path", "captures/ready.png"),
-                AcidSandboxTools.ToolSource.MCP);
+                new JSONObject().put("action", "screenshot").put("save_path", "captures/ready.png"));
             assertTrue(validSavePathReady.outputText.contains("Browser controller or automation driver unavailable"),
-                "Valid MCP screenshot save_path passes validation and proceeds to driver: "
+                "Valid screenshot save_path passes validation and proceeds to driver: "
                     + validSavePathReady.outputText);
         } finally {
             SkillStorageVault.deleteRecursiveSafe(saveTestRoot);

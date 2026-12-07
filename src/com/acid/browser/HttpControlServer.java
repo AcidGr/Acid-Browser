@@ -46,8 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *     - GET  /                    -> Service discovery status summary
  *
  * Single Source of Truth (SSOT):
- *  Tool definitions and execution are 100% delegated to AcidSandboxTools (browser, read, write, edit, bash),
- *  ensuring zero discrepancy between in-app Agent and external MCP agents (Cursor, Claude Desktop, DSH).
+ *  MCP exposes only the {@code browser} tool, whose schema and execution are 100% delegated
+ *  to AcidSandboxTools to stay aligned with the in-app Agent's {@code browser} tool.
  */
 public class HttpControlServer {
     private static final String TAG = "AcidMcpServer";
@@ -850,10 +850,15 @@ public class HttpControlServer {
         status.put("endpoints", endpoints);
 
         JSONArray toolsList = new JSONArray();
-        toolsList.put("browser (Web Automation: observe, screenshot, navigate, click, fill, select, scroll, wait, eval, upload, download, tabs)");
-        toolsList.put("read (Read sandbox file)");
-        toolsList.put("write (Write sandbox file)");
-        toolsList.put("edit (Replace string in sandbox file)");
+        JSONArray registeredTools = AcidSandboxTools.buildMcpToolsList();
+        for (int i = 0; i < registeredTools.length(); i++) {
+            JSONObject tool = registeredTools.optJSONObject(i);
+            if (tool == null) continue;
+            String name = tool.optString("name", "");
+            if (!name.isEmpty()) {
+                toolsList.put(name);
+            }
+        }
         status.put("tools", toolsList);
 
         sendJsonResponse(os, 200, status);
@@ -1074,11 +1079,16 @@ public class HttpControlServer {
                 JSONObject toolArgs = params != null ? params.optJSONObject("arguments") : new JSONObject();
                 if (toolArgs == null) toolArgs = new JSONObject();
 
-                // Marked as MCP so self-extension tools can refuse the call: this gateway
-                // is reachable from any page on the device and must not be able to install
-                // persistent scripts.
-                AcidSandboxTools.ToolExecResult execRes =
-                    mSandboxTools.executeTool(toolName, toolArgs, AcidSandboxTools.ToolSource.MCP);
+                if (!AcidSandboxTools.isMcpExposedTool(toolName)) {
+                    AcidSandboxTools.ToolExecResult denied = new AcidSandboxTools.ToolExecResult(
+                        "Error: Unknown or unexposed MCP tool '" + toolName + "' (only 'browser' is exposed over MCP).",
+                        false
+                    );
+                    resp.put("result", formatMcpToolExecResult(denied));
+                    return resp;
+                }
+
+                AcidSandboxTools.ToolExecResult execRes = mSandboxTools.executeTool(toolName, toolArgs);
 
                 resp.put("result", formatMcpToolExecResult(execRes));
                 return resp;
