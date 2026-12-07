@@ -176,6 +176,9 @@
     const INLINE_SEP_TAGS = new Set([
         'td', 'th', 'button', 'label'
     ]);
+    const LISTENER_SHELL_TAGS = new Set([
+        'html', 'body', 'main', 'header', 'footer', 'nav', 'aside', 'section', 'form', 'table', 'tbody', 'thead', 'tfoot'
+    ]);
     const CONTEXT_CONTAINER_TAGS = new Set(['tr', 'li', 'article', 'form']);
     const CONTEXT_CONTAINER_ROLES = new Set(['row', 'listitem', 'article', 'region', 'group']);
     const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u00AD]/g;
@@ -284,6 +287,22 @@
         const tabIdx = el.getAttribute('tabindex');
         if (tabIdx !== null && tabIdx !== '-1' && tag !== 'body' && tag !== 'main' && !isPassiveTableCell) {
             return 2;
+        }
+
+        const hasBoundClick = typeof window !== 'undefined'
+            && typeof window.__acidHasClickListener === 'function'
+            && window.__acidHasClickListener(el);
+        if (hasBoundClick && !isPassiveTableCell && !LISTENER_SHELL_TAGS.has(tag)) {
+            if (rect && rect.height > 0 && rect.height <= 280 && rect.width > 0) {
+                const vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 360;
+                const vh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 640;
+                if ((rect.width * rect.height) <= Math.max(vw * vh, 1) * 0.55) {
+                    const textLen = extractVisibleText(el, 360, hiddenSet, false).length;
+                    if (textLen > 0 && textLen <= 350) {
+                        return 2;
+                    }
+                }
+            }
         }
 
         if (style && style.cursor === 'pointer' && !pointerCapturedByAncestor && !isPassiveTableCell) {
@@ -398,7 +417,7 @@
             if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) continue;
 
             const isLineBreak = LINE_BREAK_TAGS.has(tag);
-            const isInlineSep = !isLineBreak && INLINE_SEP_TAGS.has(tag);
+            const isInlineSep = !isLineBreak && (INLINE_SEP_TAGS.has(tag) || tag.indexOf('-') > 0);
             if (isLineBreak || isInlineSep) {
                 const sep = (preserveLines && isLineBreak) ? '\n' : ' ';
                 requestBreak(state, sep);
@@ -1520,17 +1539,22 @@
         const text = String(query).trim();
         if (!text) return null;
 
+        const isStyleHidden = (el) => {
+            const elWin = (el.ownerDocument && el.ownerDocument.defaultView && typeof el.ownerDocument.defaultView.getComputedStyle === 'function')
+                ? el.ownerDocument.defaultView : window;
+            const style = elWin.getComputedStyle(el);
+            return !style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) <= 0.02;
+        };
+
         const interactives = querySelectorAllDeep(
             'button, a, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [onclick], [tabindex]'
         );
         let partialMatch = null;
         for (let i = 0; i < interactives.length; i++) {
             const el = interactives[i];
-            if (!el.isConnected) continue;
-            const elWin = (el.ownerDocument && el.ownerDocument.defaultView && typeof el.ownerDocument.defaultView.getComputedStyle === 'function')
-                ? el.ownerDocument.defaultView : window;
-            const style = elWin.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+            if (!el.isConnected || isStyleHidden(el)) continue;
+            const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+            if (rect && (rect.width < 2 || rect.height < 2)) continue;
             const label = extractElementLabel(el).trim();
             if (label === text) {
                 return el;
@@ -1541,23 +1565,83 @@
         }
         if (partialMatch) return partialMatch;
 
-        const textNodes = querySelectorAllDeep('div, span, p, li, h1, h2, h3, h4, h5, h6, label');
-        for (let i = 0; i < textNodes.length; i++) {
-            const el = textNodes[i];
-            if (!el.isConnected) continue;
-            const elWin = (el.ownerDocument && el.ownerDocument.defaultView && typeof el.ownerDocument.defaultView.getComputedStyle === 'function')
-                ? el.ownerDocument.defaultView : window;
-            const style = elWin.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-            const label = extractVisibleText(el, text.length + 60, null);
-            if (label === text) {
-                return el;
-            }
-            if (!exact && label && label.includes(text) && !partialMatch && label.length < text.length + 30) {
-                partialMatch = el;
+        // Pass 2: Iterative scan across all non-ignored visible elements (including HTML custom elements)
+        const hasListenerFn = typeof window !== 'undefined' && typeof window.__acidHasClickListener === 'function'
+            ? window.__acidHasClickListener
+            : null;
+        const roots = collectAllSearchRoots();
+        const visited = typeof Set === 'function' ? new Set() : null;
+        let scanned = 0;
+        const MAX_TEXT_SCAN = 12000;
+        let bestExact = null;
+        let bestExactArea = Infinity;
+        let bestExactHasListener = false;
+        let bestPartial = null;
+        let bestPartialLen = Infinity;
+        let bestPartialArea = Infinity;
+
+        for (let r = 0; r < roots.length && scanned < MAX_TEXT_SCAN; r++) {
+            const root = roots[r];
+            if (!root) continue;
+            const startNode = root.body || root.documentElement || root;
+            const stack = [startNode];
+            while (stack.length > 0 && scanned < MAX_TEXT_SCAN) {
+                const el = stack.pop();
+                if (!el) continue;
+                if (visited) {
+                    if (visited.has(el)) continue;
+                    visited.add(el);
+                }
+                scanned++;
+                if (el.nodeType !== 1) {
+                    const rch = el.children;
+                    if (rch && rch.length > 0) {
+                        for (let i = rch.length - 1; i >= 0; i--) {
+                            stack.push(rch[i]);
+                        }
+                    }
+                    continue;
+                }
+                if (el.isConnected === false || el.id === SOM_OVERLAY_ID) continue;
+                const tag = (el.tagName || '').toLowerCase();
+                if (!tag || IGNORED_TAGS.has(tag) || isStyleHidden(el)) continue;
+
+                const ch = el.children;
+                if (ch && ch.length > 0) {
+                    for (let i = ch.length - 1; i >= 0; i--) {
+                        stack.push(ch[i]);
+                    }
+                }
+                if (tag === 'html' || tag === 'body') continue;
+
+                const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+                if (rect && (rect.width < 2 || rect.height < 2)) continue;
+
+                const label = extractVisibleText(el, text.length + 60, null, false);
+                if (!label) continue;
+                const area = (rect && rect.width > 0 && rect.height > 0) ? (rect.width * rect.height) : Infinity;
+
+                if (label === text) {
+                    const hasLst = !!(hasListenerFn && hasListenerFn(el));
+                    if (!bestExact ||
+                        area < bestExactArea - 1 ||
+                        (Math.abs(area - bestExactArea) <= 1 && (hasLst && !bestExactHasListener || hasLst === bestExactHasListener))) {
+                        bestExact = el;
+                        bestExactArea = area;
+                        bestExactHasListener = hasLst;
+                    }
+                } else if (!exact && label.includes(text) && label.length < text.length + 30) {
+                    if (!bestPartial ||
+                        label.length < bestPartialLen ||
+                        (label.length === bestPartialLen && area <= bestPartialArea)) {
+                        bestPartial = el;
+                        bestPartialLen = label.length;
+                        bestPartialArea = area;
+                    }
+                }
             }
         }
-        return partialMatch;
+        return bestExact || bestPartial;
     }
 
     function resolveTargetElement(opts) {

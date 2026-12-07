@@ -1336,4 +1336,95 @@ console.log('✓ Case 32: Self-repeating duplicate context suppressed and mid-ro
 }
 console.log('✓ Case 33: Unicode bidi control characters stripped from labels and snapshots');
 
-console.log('\n[TestBridgeBatch1] All 33 Batch-1/Batch-2/Bridge-V2 JS regression checks PASSED!\n');
+// Case 34: W3C DOM click-listener probe promotes non-semantic mobile H5 views while excluding masks/shells
+{
+    const boundCard = makeEl('uni-view', {
+        id: 'store_card_1',
+        text: '公明餐厅 0.5km',
+        rect: { left: 10, top: 40, width: 320, height: 64, right: 330, bottom: 104 }
+    });
+    const oversizedMask = makeEl('uni-view', {
+        id: 'full_mask',
+        text: '确认提交',
+        rect: { left: 0, top: 0, width: 360, height: 600, right: 360, bottom: 600 }
+    });
+    const sectionShell = makeEl('section', {
+        id: 'list_shell',
+        text: '订单列表',
+        rect: { left: 10, top: 120, width: 320, height: 120, right: 330, bottom: 240 }
+    });
+    const boundIds = new Set([boundCard, oversizedMask, sectionShell]);
+    const prevProbe = global.__acidHasClickListener;
+    global.__acidHasClickListener = (el) => boundIds.has(el);
+    bodyEl.children = [boundCard, oversizedMask, sectionShell];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        assert.strictEqual(obs.elements.length, 1, 'Only compact non-shell bound element should be collected');
+        assert.strictEqual(obs.elements[0].tag, 'uni-view');
+        assert.strictEqual(obs.elements[0].label, '公明餐厅 0.5km');
+    } finally {
+        bodyEl.children = [];
+        if (prevProbe === undefined) delete global.__acidHasClickListener;
+        else global.__acidHasClickListener = prevProbe;
+    }
+}
+console.log('✓ Case 34: Click-listener probe surfaces bound custom elements while rejecting masks and section shells');
+
+// Case 35: findElementByText resolves custom elements, skips hidden subtrees, and prefers tighter inner match
+{
+    const hiddenModal = makeEl('uni-view', {
+        id: 'hidden_opacity_modal',
+        style: { opacity: '0' },
+        rect: { left: 10, top: 40, width: 120, height: 36, right: 130, bottom: 76 },
+        children: [makeEl('uni-view', {
+            id: 'hidden_confirm_child',
+            text: '确认提交',
+            rect: { left: 20, top: 44, width: 90, height: 28, right: 110, bottom: 72 }
+        })]
+    });
+    const innerConfirm = makeEl('uni-view', {
+        id: 'inner_confirm',
+        text: '确认提交',
+        rect: { left: 180, top: 520, width: 140, height: 44, right: 320, bottom: 564 }
+    });
+    const outerWrap = makeEl('uni-view', {
+        id: 'outer_confirm_wrap',
+        rect: { left: 20, top: 400, width: 320, height: 180, right: 340, bottom: 580 },
+        children: [innerConfirm]
+    });
+    bodyEl.children = [hiddenModal, outerWrap];
+    try {
+        const res = bridge.prepareClick({ text: '确认提交' });
+        assert.strictEqual(res.ok, true, 'prepareClick by text succeeds on <uni-view> custom element');
+        assert.strictEqual(res.tag, 'uni-view');
+        assert.strictEqual(res.label, '确认提交');
+        assert.ok(Math.abs(res.cssX - 250) <= 1 && Math.abs(res.cssY - 542) <= 1,
+            'Clicks inner tighter match center (250,542) instead of outer wrapper: ' + res.cssX + ',' + res.cssY);
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 35: Text click resolves custom elements and picks tighter inner match');
+
+// Case 36: Page Text Excerpt separates adjacent custom elements cleanly
+{
+    const row = makeEl('uni-view', {
+        children: [
+            makeEl('uni-view', { text: '返回修改' }),
+            makeEl('uni-view', { text: '确认提交' }),
+            makeEl('uni-text', { text: '取餐码' }),
+            makeEl('uni-text', { text: 'A0034' })
+        ]
+    });
+    bodyEl.children = [row];
+    try {
+        const obs = bridge.observe({ includeSom: false });
+        assert.ok(obs.compactText.includes('返回修改 确认提交 取餐码 A0034'),
+            'Adjacent custom elements separated by spaces in Page Text Excerpt: ' + obs.compactText);
+    } finally {
+        bodyEl.children = [];
+    }
+}
+console.log('✓ Case 36: Page Text Excerpt inserts clean separators across custom elements');
+
+console.log('\n[TestBridgeBatch1] All 36 Batch-1/Batch-2/Bridge-V2 JS regression checks PASSED!\n');

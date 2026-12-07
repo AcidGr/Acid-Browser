@@ -8302,10 +8302,32 @@ public final class TestRunner {
                 && compactedSnap.length() < 500,
                 "compactOldObservation folds URL line and strips *[eN] lines in stale snapshots");
 
-            // 5. WebAutomationDriver EVAL_SERIALIZER_JS folds inline data:*;base64, strings (including parameterized MIME types)
+            StringBuilder multiLineEx = new StringBuilder("=== [BROWSER ACTION: OBSERVE] ===\nURL: https://example.test/\nInteractive Elements (1):\n  [e1] button \"OK\"\nPage Text Excerpt:\n");
+            for (int k = 0; k < 30; k++) {
+                multiLineEx.append("  Row ").append(k).append(" sample store entry 06:00~23:00\n");
+            }
+            String compactedMultiEx = AcidAgentLoop.compactOldObservation(multiLineEx.toString());
+            assertTrue(compactedMultiEx.contains("... [excerpt truncated]") && compactedMultiEx.length() <= 600,
+                "compactOldObservation caps cumulative multi-line Page Text Excerpt: len=" + compactedMultiEx.length());
+
+            assertEquals("click · \"确认提交\"", AcidAgentLoop.summarizeToolArgs("browser", new JSONObject("{\"action\":\"click\",\"text\":\"确认提交\"}")),
+                "summarizeToolArgs renders click by text without empty brackets");
+            assertEquals("click · .btn", AcidAgentLoop.summarizeToolArgs("browser", new JSONObject("{\"action\":\"click\",\"selector\":\".btn\"}")),
+                "summarizeToolArgs renders click by selector");
+            assertEquals("click · [402,739]", AcidAgentLoop.summarizeToolArgs("browser", new JSONObject("{\"action\":\"click\",\"x\":402,\"y\":739}")),
+                "summarizeToolArgs renders click by x,y coordinates");
+            assertTrue(!"click · [,]".equals(AcidAgentLoop.summarizeToolArgs("browser", new JSONObject("{\"action\":\"click\",\"text\":\"确认提交\"}"))),
+                "summarizeToolArgs never falls back to click · [,]");
+
+            // 5. WebAutomationDriver EVAL_SERIALIZER_JS & INTERACTION_PROBE_JS contracts
             String serJs = WebAutomationDriver.getEvalSerializerJsForTest();
             assertTrue(serJs.contains("MAXS=24000") && serJs.contains("/^data:[^,]{1,64};base64,/i") && serJs.contains("[base64 omitted:"),
                 "EVAL_SERIALIZER_JS enforces 24KB cap and omits inline data:base64 payloads");
+            String probeJs = WebAutomationDriver.getInteractionProbeJsForTest();
+            assertTrue(probeJs.contains("__acidHasClickListener")
+                && probeJs.contains("'click'") && probeJs.contains("'touchend'") && probeJs.contains("'pointerup'")
+                && probeJs.contains("opts.capture"),
+                "INTERACTION_PROBE_JS exposes __acidHasClickListener, tracks tap events, and skips capture listeners");
 
             // 6. AcidIo.cleanupStaleTempFiles removes old .tmp_/.bak_ leftovers while sparing fresh ones
             File tmpDir = new File(wsRoot, "tmp_cleanup");

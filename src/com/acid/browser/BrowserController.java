@@ -1331,6 +1331,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     );
                 }
                 mAutomationDriver.onTabNavigated(tab.id);
+                mAutomationDriver.installInteractionProbe(view, url);
                 String prevUrl = tab.url;
                 tab.url = url;
                 if (url != null && !url.equals(prevUrl)) {

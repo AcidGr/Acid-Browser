@@ -1725,11 +1725,14 @@ public class AcidAgentLoop {
 
         // 2. It is a DOM snapshot. Preserve headers, receipt, page title/URL/mode metadata,
         // but replace the obsolete interactive element handle table [e1..eN] with a clear notice.
+        final int MAX_OLD_EXCERPT_CHARS = 400;
         String[] lines = full.split("\n");
         StringBuilder sb = new StringBuilder();
         boolean insideElements = false;
         int elementCount = 0;
-        int keptLines = 0;
+        boolean inExcerpt = false;
+        int excerptChars = 0;
+        boolean excerptTruncated = false;
 
         for (String line : lines) {
             if (line.startsWith("URL: ")) {
@@ -1782,16 +1785,26 @@ public class AcidAgentLoop {
 
             if (line.startsWith("Page Text Excerpt")) {
                 sb.append(line).append("\n");
-                keptLines++;
+                inExcerpt = true;
                 continue;
             }
 
-            // For the body text excerpt under Page Text Excerpt in old snapshots, cap it to 400 chars
-            if (keptLines > 0 && !insideElements) {
-                if (line.length() > 400) {
-                    sb.append(line.substring(0, 360)).append("... [excerpt truncated]\n");
-                } else {
+            // Cap cumulative body text excerpt across multi-line blocks in stale snapshots
+            if (inExcerpt && !insideElements) {
+                if (excerptTruncated) {
+                    continue;
+                }
+                int remaining = MAX_OLD_EXCERPT_CHARS - excerptChars;
+                if (line.length() <= remaining) {
                     sb.append(line).append("\n");
+                    excerptChars += line.length() + 1;
+                } else {
+                    if (remaining > 40) {
+                        sb.append(line.substring(0, remaining - 40)).append("... [excerpt truncated]\n");
+                    } else {
+                        sb.append("  ... [excerpt truncated]\n");
+                    }
+                    excerptTruncated = true;
                 }
                 continue;
             }
@@ -2590,9 +2603,22 @@ public class AcidAgentLoop {
             }
             if ("upload".equals(act)) return "upload · " + args.optString("file_path", args.has("file_paths") ? "multi" : "");
             if ("navigate".equals(act)) return "navigate · " + args.optString("url");
-            if ("click".equals(act)) return "click · [" + args.optString("ref", args.optString("x") + "," + args.optString("y")) + "]";
-            if ("fill".equals(act)) return "fill · [" + args.optString("ref") + "] \"" + args.optString("text") + "\"";
-            if ("select".equals(act)) return "select · [" + args.optString("ref") + "] \"" + args.optString("text") + "\"";
+            if ("click".equals(act)) {
+                String ref = args.optString("ref", "").trim();
+                if (!ref.isEmpty()) return "click · [" + ref + "]";
+                String text = args.optString("text", "").trim();
+                if (!text.isEmpty()) return "click · \"" + text + "\"";
+                String sel = args.optString("selector", "").trim();
+                if (!sel.isEmpty()) return "click · " + sel;
+                if (args.has("x") && args.has("y")) return "click · [" + args.optInt("x") + "," + args.optInt("y") + "]";
+                return "click";
+            }
+            if ("fill".equals(act) || "select".equals(act)) {
+                String ref = args.optString("ref", "").trim();
+                String sel = args.optString("selector", "").trim();
+                String target = !ref.isEmpty() ? ("[" + ref + "] ") : (!sel.isEmpty() ? (sel + " ") : "");
+                return act + " · " + target + "\"" + args.optString("text", args.optString("value", "")) + "\"";
+            }
             if ("scroll".equals(act)) return "scroll · " + args.optString("direction", "down");
             if ("wait".equals(act)) return "wait · " + args.optString("condition", "stable") + (args.has("selector") ? " [" + args.optString("selector") + "]" : (args.has("text") ? " \"" + args.optString("text") + "\"" : ""));
             if ("set_mode".equals(act)) return "set_mode · " + args.optString("mode");

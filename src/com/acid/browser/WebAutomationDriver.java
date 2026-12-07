@@ -306,6 +306,83 @@ public class WebAutomationDriver {
     private static final String EVAL_PARSED_MARKER = "__acid_parsed__";
 
     /**
+     * Lightweight W3C DOM event-listener probe injected at page start so agent_bridge can detect
+     * non-semantic elements (e.g. uni-app / mobile H5 views) with click/tap listeners without
+     * wrapping user callbacks or touching framework internals.
+     */
+    private static final String INTERACTION_PROBE_JS =
+        "(function(){\n" +
+        "  if (window.__acidHasClickListener || typeof WeakMap === 'undefined' || typeof Set === 'undefined' || typeof EventTarget === 'undefined') return;\n" +
+        "  var proto = EventTarget.prototype;\n" +
+        "  if (!proto || typeof proto.addEventListener !== 'function') return;\n" +
+        "  var origAdd = proto.addEventListener;\n" +
+        "  var origRem = proto.removeEventListener;\n" +
+        "  var map = new WeakMap();\n" +
+        "  function isTapType(t) { return t === 'click' || t === 'touchend' || t === 'pointerup'; }\n" +
+        "  function isTrackable(el, fn, opts) {\n" +
+        "    if (!el || el.nodeType !== 1) return false;\n" +
+        "    var tag = el.tagName;\n" +
+        "    if (tag === 'HTML' || tag === 'BODY') return false;\n" +
+        "    if (typeof fn !== 'function' && (!fn || typeof fn.handleEvent !== 'function')) return false;\n" +
+        "    var capture = opts === true || !!(opts && typeof opts === 'object' && opts.capture);\n" +
+        "    return !capture;\n" +
+        "  }\n" +
+        "  proto.addEventListener = function(type, fn, opts) {\n" +
+        "    try {\n" +
+        "      if (isTapType(type) && isTrackable(this, fn, opts)) {\n" +
+        "        var perType = map.get(this);\n" +
+        "        if (!perType) { perType = Object.create(null); map.set(this, perType); }\n" +
+        "        if (!perType[type]) perType[type] = new Set();\n" +
+        "        perType[type].add(fn);\n" +
+        "      }\n" +
+        "    } catch (ignored) {}\n" +
+        "    return origAdd.apply(this, arguments);\n" +
+        "  };\n" +
+        "  if (typeof origRem === 'function') {\n" +
+        "    proto.removeEventListener = function(type, fn, opts) {\n" +
+        "      try {\n" +
+        "        var capture = opts === true || !!(opts && typeof opts === 'object' && opts.capture);\n" +
+        "        if (!capture && isTapType(type) && this && this.nodeType === 1) {\n" +
+        "          var perType = map.get(this);\n" +
+        "          if (perType && perType[type]) {\n" +
+        "            perType[type].delete(fn);\n" +
+        "            if (perType[type].size === 0) delete perType[type];\n" +
+        "            if (Object.keys(perType).length === 0) map.delete(this);\n" +
+        "          }\n" +
+        "        }\n" +
+        "      } catch (ignored) {}\n" +
+        "      return origRem.apply(this, arguments);\n" +
+        "    };\n" +
+        "  }\n" +
+        "  try {\n" +
+        "    Object.defineProperty(window, '__acidHasClickListener', {\n" +
+        "      value: function(el) {\n" +
+        "        var perType = el ? map.get(el) : null;\n" +
+        "        if (!perType) return false;\n" +
+        "        for (var k in perType) { if (perType[k] && perType[k].size > 0) return true; }\n" +
+        "        return false;\n" +
+        "      },\n" +
+        "      configurable: true\n" +
+        "    });\n" +
+        "  } catch (ignored) {}\n" +
+        "})();";
+
+    static String getInteractionProbeJsForTest() {
+        return INTERACTION_PROBE_JS;
+    }
+
+    public void installInteractionProbe(WebView view, String url) {
+        if (view == null || url == null) return;
+        String lower = url.trim().toLowerCase(java.util.Locale.US);
+        if (!lower.startsWith("http://") && !lower.startsWith("https://") && !lower.startsWith("file://")) {
+            return;
+        }
+        try {
+            view.evaluateJavascript(INTERACTION_PROBE_JS, null);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
      * Shared in-page serializer: Element/NodeList/Map/Set/circular/function/BigInt/NaN safe.
      * Defines __acidSer(value, mode) -> JSON string payload.
      */
