@@ -1533,6 +1533,16 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
         layout.addView(hsv, hLp);
     }
 
+    private static boolean isBookmarkIndexStillValid(
+        List<BrowserDataStore.EntryItem> live,
+        int index,
+        BrowserDataStore.EntryItem expected
+    ) {
+        return live != null && expected != null
+            && index >= 0 && index < live.size()
+            && sameBookmarkIdentity(live.get(index), expected);
+    }
+
     private void showBookmarkFormDialog(
         final int editIndex,
         String initTitle,
@@ -1540,6 +1550,9 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
         String initFolder
     ) {
         final boolean isEdit = (editIndex >= 0);
+        final BrowserDataStore.EntryItem expectedEditItem = isEdit
+            ? new BrowserDataStore.EntryItem(initTitle, initUrl, 0L, NetscapeBookmarkCodec.normalizeFolderPath(initFolder))
+            : null;
         final Context ctx = getContext();
         final EditText etTitle = AcidWidgets.inputField(ctx, mIsDarkMode, initTitle, "选填", true);
         final EditText etUrl = AcidWidgets.inputField(ctx, mIsDarkMode, initUrl, "https://...", true);
@@ -1580,6 +1593,12 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
                     }
                     String normFolder = NetscapeBookmarkCodec.normalizeFolderPath(f);
                     if (isEdit) {
+                        List<BrowserDataStore.EntryItem> live = mDataStore.loadBookmarks();
+                        if (!isBookmarkIndexStillValid(live, editIndex, expectedEditItem)) {
+                            refreshActivePage();
+                            AcidFeedback.warn(ctx, "书签列表已更新，请重试");
+                            return true;
+                        }
                         mDataStore.updateBookmark(editIndex, t, validUrl, normFolder);
                     } else {
                         mDataStore.addBookmark(t, validUrl, normFolder);
@@ -1710,6 +1729,12 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
             new Runnable() {
                 @Override
                 public void run() {
+                    List<BrowserDataStore.EntryItem> live = mDataStore.loadBookmarks();
+                    if (!isBookmarkIndexStillValid(live, index, item)) {
+                        refreshActivePage();
+                        AcidFeedback.warn(ctx, "书签列表已更新，请重试");
+                        return;
+                    }
                     mDataStore.removeBookmark(index);
                     refreshActivePage();
                     AcidFeedback.info(ctx, "已删除书签");
@@ -1718,9 +1743,27 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
         );
     }
 
+    private static boolean areBatchBookmarkTargetsValid(
+        List<BrowserDataStore.EntryItem> live,
+        Set<Integer> targets,
+        List<BrowserDataStore.EntryItem> snapshot
+    ) {
+        if (snapshot == null || targets == null) return false;
+        for (Integer idx : targets) {
+            if (idx == null || idx < 0 || idx >= snapshot.size()
+                || !isBookmarkIndexStillValid(live, idx, snapshot.get(idx))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void showBatchMoveBookmarksDialog() {
         if (mSelectedBookmarkIndices.isEmpty()) return;
         final Set<Integer> targets = new LinkedHashSet<Integer>(mSelectedBookmarkIndices);
+        final List<BrowserDataStore.EntryItem> snapshot = mMultiSelectBookmarkSnapshot != null
+            ? new ArrayList<BrowserDataStore.EntryItem>(mMultiSelectBookmarkSnapshot)
+            : (mCachedTabEntries != null ? new ArrayList<BrowserDataStore.EntryItem>(mCachedTabEntries) : null);
         final Context ctx = getContext();
 
         final EditText etFolder = AcidWidgets.inputField(
@@ -1745,6 +1788,13 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
             .setPositiveButton("移动", new AcidDialog.OnActionListener() {
                 @Override
                 public boolean onAction(Dialog dialog) {
+                    List<BrowserDataStore.EntryItem> live = mDataStore.loadBookmarks();
+                    if (!areBatchBookmarkTargetsValid(live, targets, snapshot)) {
+                        resetMultiSelectState();
+                        refreshActivePage();
+                        AcidFeedback.warn(ctx, "书签列表已更新，请重试");
+                        return true;
+                    }
                     String rawFolder = etFolder.getText() != null ? etFolder.getText().toString().trim() : "";
                     String normFolder = NetscapeBookmarkCodec.normalizeFolderPath(rawFolder);
                     int moved = mDataStore.moveBookmarksToFolder(targets, normFolder);
@@ -1769,6 +1819,9 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
     private void confirmBatchDeleteBookmarks() {
         if (mSelectedBookmarkIndices.isEmpty()) return;
         final Set<Integer> targets = new LinkedHashSet<Integer>(mSelectedBookmarkIndices);
+        final List<BrowserDataStore.EntryItem> snapshot = mMultiSelectBookmarkSnapshot != null
+            ? new ArrayList<BrowserDataStore.EntryItem>(mMultiSelectBookmarkSnapshot)
+            : (mCachedTabEntries != null ? new ArrayList<BrowserDataStore.EntryItem>(mCachedTabEntries) : null);
         final Context ctx = getContext();
         AcidDialogs.confirmDanger(
             ctx,
@@ -1779,6 +1832,13 @@ public class BookmarksHistorySheet extends AcidBottomSheetView {
             new Runnable() {
                 @Override
                 public void run() {
+                    List<BrowserDataStore.EntryItem> live = mDataStore.loadBookmarks();
+                    if (!areBatchBookmarkTargetsValid(live, targets, snapshot)) {
+                        resetMultiSelectState();
+                        refreshActivePage();
+                        AcidFeedback.warn(ctx, "书签列表已更新，请重试");
+                        return;
+                    }
                     int removed = mDataStore.removeBookmarks(targets);
                     resetMultiSelectState();
                     refreshActivePage();

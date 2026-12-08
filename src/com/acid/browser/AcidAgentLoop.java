@@ -1358,7 +1358,12 @@ public class AcidAgentLoop {
                         + w + ", 0.." + h + "] pixel coordinates."
                     : "[Attached Screenshot] Inspect this viewport image for visual context.";
                 if (!localLabels.isEmpty()) {
-                    baseText += "\nAlso attached workspace image(s): " + String.join(", ", localLabels);
+                    StringBuilder extra = new StringBuilder("\nAlso attached workspace image(s): ");
+                    for (int i = 0; i < localLabels.size(); i++) {
+                        if (i > 0) extra.append(", ");
+                        extra.append(localLabels.get(i));
+                    }
+                    baseText += extra.toString();
                 }
                 intro.put("text", baseText);
             }

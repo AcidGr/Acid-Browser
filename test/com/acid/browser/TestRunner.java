@@ -5447,6 +5447,7 @@ public final class TestRunner {
             AcidIo.writeFileUtf8Safe(new File(mergeUm.getUserscriptsDir(), "local_only.user.js"),
                 "// ==UserScript==\n// @name Local Only\n// @namespace https://local.test\n// @version 1.0\n// @match *://*/*\n// ==/UserScript==\nconsole.log('local');\n");
             mergeUm.getStorage().setValue("local_only", "k", "keep");
+            mergeUm.getStorage().setValue("https://acid.test:Cloud Demo", "localOnlyInnerKey", "keepInner");
             mergeUm.getStorage().flushSync();
             File mergeCustomAd = new File(dstMergeWs, "adblock/custom_rules.txt");
             AcidIo.writeFileUtf8Safe(mergeCustomAd, "||local-ad.example^\n");
@@ -5467,6 +5468,35 @@ public final class TestRunner {
                 "Merge preserves both local and cloud userscripts");
             assertEquals("keep", mergeUm.getStorage().getValue("local_only", "k", ""),
                 "Merge preserves local userscript storage key");
+            assertEquals("keepInner",
+                mergeUm.getStorage().getValue("https://acid.test:Cloud Demo", "localOnlyInnerKey", ""),
+                "Merge preserves local inner key within same userscript");
+            assertEquals(Integer.valueOf(42),
+                mergeUm.getStorage().getValue("https://acid.test:Cloud Demo", "counter", Integer.valueOf(0)),
+                "Merge imports cloud inner key within same userscript");
+
+            // 5b. Corrupt userscript_storage.json aborts before mutating bookmarks
+            ByteArrayOutputStream corruptUsBos = new ByteArrayOutputStream();
+            ZipOutputStream corruptUsZos = new ZipOutputStream(corruptUsBos);
+            corruptUsZos.putNextEntry(new ZipEntry("manifest.json"));
+            corruptUsZos.write("{\"formatVersion\":1,\"modules\":[\"bookmarks\",\"userscripts\"]}".getBytes(StandardCharsets.UTF_8));
+            corruptUsZos.closeEntry();
+            corruptUsZos.putNextEntry(new ZipEntry("bookmarks.html"));
+            corruptUsZos.write("<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p><DT><A HREF=\"https://wiped.example\">Wiped</A></DL><p>".getBytes(StandardCharsets.UTF_8));
+            corruptUsZos.closeEntry();
+            corruptUsZos.putNextEntry(new ZipEntry("userscript_storage.json"));
+            corruptUsZos.write("{corrupt_json".getBytes(StandardCharsets.UTF_8));
+            corruptUsZos.closeEntry();
+            corruptUsZos.close();
+            boolean abortedCorruptUs = false;
+            try {
+                BrowserBackupManager.restoreFromZipBytes(mergeTarget, corruptUsBos.toByteArray(), fullSel, true);
+            } catch (IOException expected) {
+                abortedCorruptUs = true;
+            }
+            assertTrue(abortedCorruptUs, "Corrupt userscript_storage.json aborts restore cleanly");
+            assertEquals(Integer.valueOf(3), Integer.valueOf(mergeStore.loadBookmarks().size()),
+                "Pre-validation aborts before overwriting existing bookmarks");
             String mergedAdRules = AcidIo.readFileUtf8(mergeCustomAd);
             assertTrue(mergedAdRules.contains("||local-ad.example^") && mergedAdRules.contains("||cloud-ad.example^"),
                 "Merge keeps local and cloud AdBlock rules");
@@ -8470,6 +8500,39 @@ public final class TestRunner {
                 "Unavailable Keystore preserves plaintext input on encrypt without crashing");
             assertEquals("", AcidSecretCipher.decrypt(enc1),
                 "Unavailable Keystore fails closed to empty on encrypted payload");
+
+            // 7. Temporary Keystore failure preserves stored encrypted API key across unrelated saves
+            AcidModelStore lockedStore = new AcidModelStore(modelPrefs);
+            assertEquals("", lockedStore.getProvider("deepseek").apiKey,
+                "Locked Keystore fails closed to empty in memory");
+            lockedStore.setReasoningEffort("high");
+            lockedStore.selectModel("deepseek", "deepseek-flash", "high");
+            lockedStore.saveToPrefs();
+            AcidSecretCipher.setKeyProviderForTest(new AcidSecretCipher.KeyProvider() {
+                @Override
+                public javax.crypto.SecretKey getOrCreateKey() {
+                    return primaryKey;
+                }
+            });
+            AcidModelStore unlockedAgain = new AcidModelStore(modelPrefs);
+            assertEquals("sk-legacy-ds-999", unlockedAgain.getProvider("deepseek").apiKey,
+                "Encrypted API key survives saves while Keystore is temporarily unavailable");
+
+            // 8. DownloadTask.cleanCheckpointFile() refuses to delete checkpoint owned by newer task
+            File ckptDir = File.createTempFile("acid_ckpt_owner_", "_dir");
+            ckptDir.delete();
+            ckptDir.mkdirs();
+            try {
+                DownloadTask oldTask = new DownloadTask(101L, "https://example.com/file.bin", "same.bin", "application/octet-stream", ckptDir, null);
+                DownloadTask newTask = new DownloadTask(102L, "https://example.com/file.bin", "same.bin", "application/octet-stream", ckptDir, null);
+                assertTrue(newTask.saveCheckpoint(), "New task writes checkpoint with id=102");
+                oldTask.cleanCheckpointFile();
+                assertTrue(newTask.checkpointFile.exists(), "Canceled old task does not delete newer task checkpoint");
+                newTask.cleanCheckpointFile();
+                assertTrue(!newTask.checkpointFile.exists(), "Owning task cleans its own checkpoint");
+            } finally {
+                SkillStorageVault.deleteRecursiveSafe(ckptDir);
+            }
         } finally {
             AcidSecretCipher.resetForTest();
         }

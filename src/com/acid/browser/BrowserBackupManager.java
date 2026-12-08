@@ -66,6 +66,7 @@ public final class BrowserBackupManager {
     private static final String ENTRY_SKILLS_SYNC = "skills_sync.json";
     private static final String ENTRY_ADBLOCK_CUSTOM = "adblock/custom_rules.txt";
     private static final String ENTRY_ADBLOCK_SUB = "adblock/subscriptions.txt";
+    private static final String RESTORE_BAK_PREFIX = ".acid_restore_bak_";
 
     private BrowserBackupManager() {}
 
@@ -270,7 +271,7 @@ public final class BrowserBackupManager {
         if (children == null) return;
         for (File f : children) {
             String name = f.getName();
-            if (name.contains(".tmp_") || ".DS_Store".equals(name)) continue;
+            if (name.contains(".tmp_") || name.startsWith(RESTORE_BAK_PREFIX) || ".DS_Store".equals(name)) continue;
             String entryPath = zipPrefix + "/" + name;
             if (f.isDirectory()) {
                 writeDirectoryToZip(zos, f, entryPath, stats);
@@ -404,6 +405,40 @@ public final class BrowserBackupManager {
                         stagedAdBlockMeta = new JSONObject(AcidIo.readFileUtf8(abMetaFile));
                     } catch (Exception e) {
                         throw new IOException("备份中的 adblock_meta.json 格式无效", e);
+                    }
+                }
+            }
+
+            if (sel.userscripts && zipBytes != null
+                && hasModuleInArchive(manifestModules, stagingDir, "userscripts",
+                    "userscripts", ENTRY_USERSCRIPT_STORAGE)) {
+                File usStorageFile = new File(stagingDir, ENTRY_USERSCRIPT_STORAGE);
+                if (usStorageFile.isFile()) {
+                    try {
+                        new JSONObject(AcidIo.readFileUtf8(usStorageFile));
+                    } catch (Exception e) {
+                        throw new IOException("备份中的 userscript_storage.json 格式无效", e);
+                    }
+                }
+            }
+
+            if (sel.skillsAndHomepage && zipBytes != null
+                && hasModuleInArchive(manifestModules, stagingDir, "skillsAndHomepage",
+                    "skills", ENTRY_SKILLS_SYNC, "homepage")) {
+                File disabledFile = new File(stagingDir, "skills/.disabled_skills.json");
+                if (disabledFile.isFile()) {
+                    try {
+                        new JSONArray(AcidIo.readFileUtf8(disabledFile));
+                    } catch (Exception e) {
+                        throw new IOException("备份中的 .disabled_skills.json 格式无效", e);
+                    }
+                }
+                File skillsSyncFile = new File(stagingDir, ENTRY_SKILLS_SYNC);
+                if (skillsSyncFile.isFile()) {
+                    try {
+                        new JSONObject(AcidIo.readFileUtf8(skillsSyncFile));
+                    } catch (Exception e) {
+                        throw new IOException("备份中的 skills_sync.json 格式无效", e);
                     }
                 }
             }
@@ -651,13 +686,7 @@ public final class BrowserBackupManager {
         File stagedScripts = new File(stagingDir, "userscripts");
         File localScripts = new File(target.workspaceDir, "userscripts");
         if (overwriteMode) {
-            SkillStorageVault.deleteRecursiveSafe(localScripts);
-            if (!localScripts.exists() && !localScripts.mkdirs()) {
-                throw new IOException("无法重建 userscripts 目录");
-            }
-            if (stagedScripts.isDirectory()) {
-                copyDirectoryOverlay(stagedScripts, localScripts, null);
-            }
+            replaceDirectoryTransactional(stagedScripts.isDirectory() ? stagedScripts : null, localScripts, "userscripts");
         } else if (stagedScripts.isDirectory()) {
             if (!localScripts.exists() && !localScripts.mkdirs()) {
                 throw new IOException("无法创建 userscripts 目录");
@@ -674,7 +703,7 @@ public final class BrowserBackupManager {
                 AcidIo.writeFileUtf8(localStorage, "{}");
             }
         } else if (stagedStorage.isFile()) {
-            mergeJsonObjectFile(stagedStorage, localStorage);
+            mergeUserscriptStorageFile(stagedStorage, localStorage);
         }
 
         if (target.userscriptManager != null) {
@@ -738,13 +767,7 @@ public final class BrowserBackupManager {
         File stagedHome = new File(stagingDir, "homepage");
         File localHome = new File(target.workspaceDir, "homepage");
         if (overwriteMode) {
-            SkillStorageVault.deleteRecursiveSafe(localHome);
-            if (!localHome.exists() && !localHome.mkdirs()) {
-                throw new IOException("无法重建 homepage 目录");
-            }
-            if (stagedHome.isDirectory()) {
-                copyDirectoryOverlay(stagedHome, localHome, null);
-            }
+            replaceDirectoryTransactional(stagedHome.isDirectory() ? stagedHome : null, localHome, "homepage");
             File homeIndex = new File(localHome, "index.html");
             if (!homeIndex.isFile() || homeIndex.length() == 0) {
                 target.dataStore.syncDefaultHomepage();
@@ -760,13 +783,7 @@ public final class BrowserBackupManager {
         File stagedSkills = new File(stagingDir, "skills");
         File localSkills = new File(target.workspaceDir, "skills");
         if (overwriteMode) {
-            SkillStorageVault.deleteRecursiveSafe(localSkills);
-            if (!localSkills.exists() && !localSkills.mkdirs()) {
-                throw new IOException("无法重建 skills 目录");
-            }
-            if (stagedSkills.isDirectory()) {
-                copyDirectoryOverlay(stagedSkills, localSkills, null);
-            }
+            replaceDirectoryTransactional(stagedSkills.isDirectory() ? stagedSkills : null, localSkills, "skills");
         } else if (stagedSkills.isDirectory()) {
             if (!localSkills.exists() && !localSkills.mkdirs()) {
                 throw new IOException("无法创建 skills 目录");
@@ -799,6 +816,81 @@ public final class BrowserBackupManager {
     // =========================================================================
     // File Merge Helpers
     // =========================================================================
+
+    private static void replaceDirectoryTransactional(
+        File stagedDir,
+        File localDir,
+        String dirLabel
+    ) throws IOException {
+        File parent = localDir.getParentFile();
+        String stalePrefix = RESTORE_BAK_PREFIX + localDir.getName() + "_";
+        if (parent != null && parent.isDirectory()) {
+            File[] siblings = parent.listFiles();
+            if (siblings != null) {
+                for (File sibling : siblings) {
+                    if (sibling.getName().startsWith(stalePrefix)) {
+                        SkillStorageVault.deleteRecursiveSafe(sibling);
+                    }
+                }
+            }
+        }
+        File backupDir = null;
+        if (localDir.exists() && parent != null) {
+            backupDir = new File(parent, stalePrefix + System.currentTimeMillis());
+            if (!localDir.renameTo(backupDir)) {
+                throw new IOException("无法备份原 " + dirLabel + " 目录");
+            }
+        }
+        boolean committed = false;
+        try {
+            if (!localDir.mkdirs()) {
+                throw new IOException("无法重建 " + dirLabel + " 目录");
+            }
+            if (stagedDir != null && stagedDir.isDirectory()) {
+                copyDirectoryOverlay(stagedDir, localDir, null);
+            }
+            committed = true;
+        } finally {
+            if (!committed) {
+                SkillStorageVault.deleteRecursiveSafe(localDir);
+                if (backupDir != null && backupDir.exists()) {
+                    backupDir.renameTo(localDir);
+                }
+            }
+        }
+        if (backupDir != null && backupDir.exists()) {
+            SkillStorageVault.deleteRecursiveSafe(backupDir);
+        }
+    }
+
+    private static void mergeUserscriptStorageFile(File backupFile, File localFile) throws IOException {
+        try {
+            JSONObject merged = localFile.isFile()
+                ? new JSONObject(AcidIo.readFileUtf8(localFile))
+                : new JSONObject();
+            JSONObject incoming = new JSONObject(AcidIo.readFileUtf8(backupFile));
+            Iterator<String> scriptKeys = incoming.keys();
+            while (scriptKeys.hasNext()) {
+                String scriptId = scriptKeys.next();
+                Object incomingVal = incoming.get(scriptId);
+                Object localVal = merged.opt(scriptId);
+                if (localVal instanceof JSONObject && incomingVal instanceof JSONObject) {
+                    JSONObject localScriptObj = (JSONObject) localVal;
+                    JSONObject incomingScriptObj = (JSONObject) incomingVal;
+                    Iterator<String> innerKeys = incomingScriptObj.keys();
+                    while (innerKeys.hasNext()) {
+                        String innerKey = innerKeys.next();
+                        localScriptObj.put(innerKey, incomingScriptObj.get(innerKey));
+                    }
+                } else {
+                    merged.put(scriptId, incomingVal);
+                }
+            }
+            AcidIo.writeFileUtf8(localFile, merged.toString(2));
+        } catch (Exception e) {
+            throw new IOException("合并 JSON 文件失败 (" + localFile.getName() + "): " + e.getMessage(), e);
+        }
+    }
 
     private static void copyDirectoryOverlay(
         File srcDir,

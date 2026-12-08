@@ -146,6 +146,7 @@ public class AcidModelStore {
         public boolean isCustom;
         public String baseUrl;
         public String apiKey;
+        String preservedEncryptedKey = "";
         public final List<ModelEntry> models = new ArrayList<ModelEntry>();
 
         public ConfiguredProvider(String id, String displayName, boolean isCustom, String baseUrl, String apiKey) {
@@ -176,7 +177,15 @@ public class AcidModelStore {
                 o.put("displayName", displayName);
                 o.put("isCustom", isCustom);
                 o.put("baseUrl", baseUrl);
-                o.put("apiKey", AcidSecretCipher.encrypt(apiKey));
+                String encodedKey;
+                if (!TextUtils.isEmpty(apiKey)) {
+                    encodedKey = AcidSecretCipher.encrypt(apiKey);
+                } else if (!TextUtils.isEmpty(preservedEncryptedKey)) {
+                    encodedKey = preservedEncryptedKey;
+                } else {
+                    encodedKey = "";
+                }
+                o.put("apiKey", encodedKey);
                 JSONArray arr = new JSONArray();
                 for (ModelEntry m : models) {
                     arr.put(m.toJson());
@@ -189,13 +198,18 @@ public class AcidModelStore {
         }
 
         public static ConfiguredProvider fromJson(JSONObject o) {
+            String rawApiKey = o.optString("apiKey", "");
+            String decryptedApiKey = AcidSecretCipher.decrypt(rawApiKey);
             ConfiguredProvider p = new ConfiguredProvider(
                 o.optString("id", ""),
                 o.optString("displayName", ""),
                 o.optBoolean("isCustom", false),
                 o.optString("baseUrl", ""),
-                AcidSecretCipher.decrypt(o.optString("apiKey", ""))
+                decryptedApiKey
             );
+            if (AcidSecretCipher.isEncrypted(rawApiKey) && decryptedApiKey.isEmpty()) {
+                p.preservedEncryptedKey = rawApiKey;
+            }
             JSONArray arr = o.optJSONArray("models");
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
@@ -600,6 +614,14 @@ public class AcidModelStore {
             }
         }
         if (idx >= 0) {
+            ConfiguredProvider existing = mProviders.get(idx);
+            if (!TextUtils.isEmpty(provider.apiKey)) {
+                provider.preservedEncryptedKey = "";
+            } else if (TextUtils.isEmpty(provider.preservedEncryptedKey)
+                    && TextUtils.isEmpty(existing.apiKey)
+                    && !TextUtils.isEmpty(existing.preservedEncryptedKey)) {
+                provider.preservedEncryptedKey = existing.preservedEncryptedKey;
+            }
             mProviders.set(idx, provider);
         } else {
             // Put DeepSeek first, otherwise append

@@ -564,6 +564,15 @@ public class DownloadTask {
         synchronized (mCheckpointIoLock) {
             try {
                 if (checkpointFile != null) {
+                    if (checkpointFile.exists() && checkpointFile.length() > 0) {
+                        try {
+                            JSONObject root = new JSONObject(AcidIo.readFileUtf8(checkpointFile));
+                            long savedId = root.optLong("id", -1L);
+                            if (savedId > 0 && savedId != this.id) {
+                                return;
+                            }
+                        } catch (Exception ignored) {}
+                    }
                     if (checkpointFile.exists()) {
                         checkpointFile.delete();
                     }

@@ -1572,6 +1572,7 @@ public final class AcidLocale {
         EN_MAP.put("允许使用 bash 工具", "Allow bash Tool");
         EN_MAP.put("已开启 bash 工具", "bash tool enabled");
         EN_MAP.put("已关闭 bash 工具", "bash tool disabled");
+        EN_MAP.put("书签列表已更新，请重试", "Bookmarks updated, please try again");
         EN_MAP.put("当前暴露：browser", "Currently exposed: browser");
         EN_MAP.put("当前暴露：browser, read, write, edit, bash", "Currently exposed: browser, read, write, edit, bash");
         EN_MAP.put("当前暴露：browser, read, write, edit（bash 已在设置中关闭）",

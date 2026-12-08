@@ -565,11 +565,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 float scale = Math.max((float) thumbW / w, (float) thumbH / h);
                 canvas.scale(scale, scale);
                 wv.draw(canvas);
-                Bitmap prev = mActiveTab.snapshot;
                 mActiveTab.snapshot = thumb;
-                if (prev != null && prev != thumb && !prev.isRecycled()) {
-                    try { prev.recycle(); } catch (Throwable ignored) {}
-                }
             }
         } catch (Exception e) {
             Log.w(TAG, "Failed to capture tab thumbnail", e);
@@ -733,12 +729,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             tab.homepageBridge.bumpNavGeneration();
             tab.homepageBridge.setTrustedHomepageActive(false);
         }
-        if (tab.snapshot != null) {
-            if (!tab.snapshot.isRecycled()) {
-                try { tab.snapshot.recycle(); } catch (Throwable ignored) {}
-            }
-            tab.snapshot = null;
-        }
+        tab.snapshot = null;
         if (tab.webView != null) {
             try {
                 if (mWebViewContainer != null) {

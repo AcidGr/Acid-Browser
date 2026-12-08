@@ -77,10 +77,10 @@ public class TabsOverviewView extends FrameLayout implements AcidOverlay {
         LinearLayout newBox = AcidIcons.createToolbarIconBtn(context, AcidIcons.ICON_PLUS, AcidTheme.LIGHT_ACCENT, new OnClickListener() {
             @Override
             public void onClick(View v) {
+                dismiss();
                 if (mController != null) {
                     mController.createNewTab(mController.getHomeUrl(), true);
                 }
-                dismiss();
             }
         });
         mBtnNewIcon = (AcidIcons.SvgIconView) newBox.getChildAt(0);
@@ -211,6 +211,9 @@ public class TabsOverviewView extends FrameLayout implements AcidOverlay {
             mController.setOverviewShowing(false);
         }
         setVisibility(View.GONE);
+        if (mTabsGridContainer != null) {
+            mTabsGridContainer.removeAllViews();
+        }
         if (mListener != null) {
             mListener.onOverviewClosed();
         }
@@ -391,15 +394,16 @@ public class TabsOverviewView extends FrameLayout implements AcidOverlay {
             @Override
             public void onClick(View v) {
                 if (mController == null) return;
-                if (isAgentDriving) {
+                if (mController.isTabDrivenByAgent(tab.id)) {
                     AcidFeedback.warn(getContext(), "该标签页正在被 Agent 使用，无法关闭。");
                     return;
                 }
                 boolean wasLastTab = mController.getTabs().size() <= 1;
-                mController.closeTab(tab.id);
                 if (wasLastTab) {
                     dismiss();
+                    mController.closeTab(tab.id);
                 } else {
+                    mController.closeTab(tab.id);
                     renderTabsGrid();
                 }
             }
@@ -442,10 +446,10 @@ public class TabsOverviewView extends FrameLayout implements AcidOverlay {
         card.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                dismiss();
                 if (mController != null) {
                     mController.switchToTab(tab.id);
                 }
-                dismiss();
             }
         });
 
