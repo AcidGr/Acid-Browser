@@ -307,6 +307,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testP0BoundedBodyAndUserscriptHardening(); }
         });
 
+        // 47. Agent Tab Target-Lost Recovery & Anti-Touch Overlay Lock
+        run("47. Agent Tab Recovery: Target-Lost Rebind Policy, Background Isolation & Anti-Touch Lock Restore", new TestCase() {
+            @Override public void execute() throws Exception { testAgentTabTargetLostRecoveryAndOverlayLock(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -8832,5 +8837,65 @@ public final class TestRunner {
             "Dispatch JS uses randomized key and never references hardcoded legacy dispatcher");
         assertTrue(jsRand.contains("\\u2028") && jsRand.contains("\\u2029"),
             "Dispatch JS escapes U+2028 and U+2029");
+    }
+
+    // =========================================================================
+    // 47. Agent Tab Target-Lost Recovery & Anti-Touch Overlay Lock
+    // =========================================================================
+
+    private static void testAgentTabTargetLostRecoveryAndOverlayLock() throws Exception {
+        // 1. Bound & watching foreground tab -> activate foreground + rebind
+        BrowserController.AgentTabActionPlan watching =
+            BrowserController.planAgentTabAction(6, false, 6);
+        assertTrue(watching.activateForeground, "Bound watching tab activates foreground");
+        assertTrue(watching.bindToTarget, "Bound watching tab rebinds agent");
+
+        // 2. Bound in background while user views another tab -> keep user's foreground + rebind in background
+        BrowserController.AgentTabActionPlan background =
+            BrowserController.planAgentTabAction(6, false, 2);
+        assertTrue(!background.activateForeground, "Background agent preserves user foreground tab");
+        assertTrue(background.bindToTarget, "Background agent still rebinds target tab");
+
+        // 3. Target lost after closing bound tab -> activate foreground + rebind to clear lost state
+        BrowserController.AgentTabActionPlan lost =
+            BrowserController.planAgentTabAction(-1, true, 2);
+        assertTrue(lost.activateForeground, "Lost target activates foreground on switch/new");
+        assertTrue(lost.bindToTarget, "Lost target must rebind to clear mAgentTargetLost");
+
+        // 4. Unbound human/MCP mode -> activate foreground, never bind
+        BrowserController.AgentTabActionPlan unbound =
+            BrowserController.planAgentTabAction(-1, false, 2);
+        assertTrue(unbound.activateForeground, "Unbound mode activates foreground");
+        assertTrue(!unbound.bindToTarget, "Unbound human/MCP mode must not bind agent");
+
+        // 5. End-to-end target state + overlay lock consistency across close -> targetLost -> recovery
+        assertEquals(Integer.valueOf(BrowserController.TARGET_BOUND_TAB),
+            Integer.valueOf(BrowserController.resolveAgentTargetState(6, false, true)),
+            "Bound live tab resolves to TARGET_BOUND_TAB");
+        assertTrue(AgentLockChromeOverlay.isChromeLocked(AgentOverlayView.MODE_AGENT, false, 6, 6),
+            "Chrome lock active while watching bound tab");
+        assertTrue(AgentOverlayView.shouldDrawHudOverlay(AgentOverlayView.MODE_AGENT, false, true, false, true, false),
+            "HUD overlay draws lock card while bound tab is driven");
+
+        // Bound tab closed -> TARGET_LOST & overlays unlocked
+        assertEquals(Integer.valueOf(BrowserController.TARGET_LOST),
+            Integer.valueOf(BrowserController.resolveAgentTargetState(-1, true, false)),
+            "Closed bound tab resolves to TARGET_LOST");
+        assertTrue(!AgentLockChromeOverlay.isChromeLocked(AgentOverlayView.MODE_AGENT, true, -1, 2),
+            "Chrome lock unlocks while target is lost");
+        assertTrue(!AgentOverlayView.shouldDrawHudOverlay(AgentOverlayView.MODE_AGENT, false, false, false, true, false),
+            "HUD overlay hides lock card while target is lost");
+
+        // Agent calls tabs(switch/new) -> plan rebinds to tab 2, clearing targetLost and restoring overlays
+        BrowserController.AgentTabActionPlan recovery =
+            BrowserController.planAgentTabAction(-1, true, 2);
+        assertTrue(recovery.bindToTarget, "Recovery plan rebinds to fallback/new tab");
+        assertEquals(Integer.valueOf(BrowserController.TARGET_BOUND_TAB),
+            Integer.valueOf(BrowserController.resolveAgentTargetState(2, false, true)),
+            "Rebound tab resolves back to TARGET_BOUND_TAB");
+        assertTrue(AgentLockChromeOverlay.isChromeLocked(AgentOverlayView.MODE_AGENT, false, 2, 2),
+            "Chrome lock restores immediately after recovery rebind");
+        assertTrue(AgentOverlayView.shouldDrawHudOverlay(AgentOverlayView.MODE_AGENT, false, true, false, true, false),
+            "HUD overlay restores lock card immediately after recovery rebind");
     }
 }

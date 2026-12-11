@@ -887,27 +887,10 @@ public class AcidSandboxTools {
                 @Override
                 public void run() {
                     try {
-                        boolean hasBoundTab = mController.getAgentBoundTabId() > 0;
-                        boolean isWatching = hasBoundTab
-                            && mController.getActiveTab() != null
-                            && mController.getActiveTab().id == mController.getAgentBoundTabId();
-
                         if ("new".equals(sub)) {
-                            BrowserController.TabSession created = mController.createNewTab(
-                                validatedNewTabUrl,
-                                !hasBoundTab || isWatching
-                            );
-                            if (hasBoundTab && created != null) {
-                                mController.setAgentBoundTabId(created.id);
-                            }
+                            mController.openTabForAgent(validatedNewTabUrl);
                         } else if ("switch".equals(sub)) {
-                            if (!hasBoundTab || isWatching) {
-                                if (mController.switchToTab(explicitTabId) && hasBoundTab) {
-                                    mController.setAgentBoundTabId(explicitTabId);
-                                }
-                            } else if (mController.getTabById(explicitTabId) != null) {
-                                mController.setAgentBoundTabId(explicitTabId);
-                            }
+                            mController.switchTabForAgent(explicitTabId);
                         } else if ("close".equals(sub)) {
                             mController.closeTab(explicitTabId);
                         }

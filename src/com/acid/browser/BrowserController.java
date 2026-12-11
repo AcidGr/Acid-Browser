@@ -958,6 +958,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         return mAgentBoundTabId;
     }
 
+    public boolean isAgentTargetLost() {
+        return mAgentTargetLost;
+    }
+
     public TabSession getTabById(int tabId) {
         for (TabSession t : mTabs) {
             if (t.id == tabId) return t;
@@ -1071,6 +1075,76 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         if (targetLost) return TARGET_LOST;
         if (boundTabId > 0) return boundTabExists ? TARGET_BOUND_TAB : TARGET_LOST;
         return TARGET_ACTIVE_TAB;
+    }
+
+    /**
+     * Decision plan for agent-initiated {@code tabs(new|switch)} actions:
+     * {@code activateForeground} controls whether the UI switches foreground focus,
+     * and {@code bindToTarget} controls whether the agent binding moves to the target tab
+     * (clearing any prior {@code mAgentTargetLost} state).
+     */
+    public static final class AgentTabActionPlan {
+        public final boolean activateForeground;
+        public final boolean bindToTarget;
+
+        public AgentTabActionPlan(boolean activateForeground, boolean bindToTarget) {
+            this.activateForeground = activateForeground;
+            this.bindToTarget = bindToTarget;
+        }
+    }
+
+    /**
+     * Pure decision function for {@link #openTabForAgent(String)} and {@link #switchTabForAgent(int)}.
+     * - Bound & watching foreground tab: activate foreground + rebind.
+     * - Bound in background while user views another tab: keep user's foreground tab + rebind in background.
+     * - Bound tab lost ({@code targetLost == true}): activate foreground + rebind (clears lost state and restores lock overlay).
+     * - Unbound human/MCP mode ({@code boundTabId <= 0 && !targetLost}): activate foreground, do not bind.
+     */
+    public static AgentTabActionPlan planAgentTabAction(int boundTabId, boolean targetLost, int activeTabId) {
+        boolean hasBoundTab = boundTabId > 0;
+        boolean isWatching = hasBoundTab && activeTabId > 0 && activeTabId == boundTabId;
+        boolean activateForeground = !hasBoundTab || isWatching;
+        boolean bindToTarget = hasBoundTab || targetLost;
+        return new AgentTabActionPlan(activateForeground, bindToTarget);
+    }
+
+    /**
+     * Opens a tab on behalf of the agent, preserving user foreground focus when the agent
+     * was driving in the background and restoring binding if the previous target was lost.
+     */
+    public TabSession openTabForAgent(String url) {
+        int activeId = (mActiveTab != null) ? mActiveTab.id : -1;
+        AgentTabActionPlan plan = planAgentTabAction(mAgentBoundTabId, mAgentTargetLost, activeId);
+        TabSession created = createNewTab(url, plan.activateForeground);
+        if (created != null && plan.bindToTarget) {
+            setAgentBoundTabId(created.id);
+        }
+        return created;
+    }
+
+    /**
+     * Switches the agent target (and foreground view when watching or unbound/lost) to {@code tabId},
+     * clearing any {@code mAgentTargetLost} state when rebinding.
+     */
+    public boolean switchTabForAgent(int tabId) {
+        int activeId = (mActiveTab != null) ? mActiveTab.id : -1;
+        AgentTabActionPlan plan = planAgentTabAction(mAgentBoundTabId, mAgentTargetLost, activeId);
+        if (plan.activateForeground) {
+            if (!switchToTab(tabId)) {
+                return false;
+            }
+            if (plan.bindToTarget) {
+                setAgentBoundTabId(tabId);
+            }
+            return true;
+        }
+        if (getTabById(tabId) == null) {
+            return false;
+        }
+        if (plan.bindToTarget) {
+            setAgentBoundTabId(tabId);
+        }
+        return true;
     }
 
     public void setOverviewShowing(boolean showing) {
