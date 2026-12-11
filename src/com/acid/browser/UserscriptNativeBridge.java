@@ -257,7 +257,7 @@ public class UserscriptNativeBridge {
             if ("xmlhttpRequest".equals(action)) {
                 WebView wv = getWebView();
                 if (wv != null && mHttpHandler != null) {
-                    mHttpHandler.executeRequest(wv, args);
+                    mHttpHandler.executeRequest(wv, args, meta);
                     return "true";
                 }
                 return "false";

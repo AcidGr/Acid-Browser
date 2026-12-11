@@ -6,6 +6,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Inet4Address;
@@ -665,20 +666,30 @@ public class HttpControlServer {
                 int len = (int) parsedLen;
                 if (len > 0) {
                     try {
-                        bodyBytes = new byte[len];
-                        int readTotal = 0;
-                        while (readTotal < len) {
-                            int r = is.read(bodyBytes, readTotal, len - readTotal);
-                            if (r < 0) break;
-                            readTotal += r;
-                        }
-                        if (readTotal < len) {
-                            byte[] truncated = new byte[readTotal];
-                            System.arraycopy(bodyBytes, 0, truncated, 0, readTotal);
-                            bodyBytes = truncated;
-                        }
+                        bodyBytes = AcidHttp.readFixedLengthBody(is, len, MAX_BODY_BYTES);
+                    } catch (AcidIo.SizeLimitExceededException sle) {
+                        sendJsonResponse(os, 413, new JSONObject()
+                            .put("jsonrpc", "2.0")
+                            .put("id", JSONObject.NULL)
+                            .put("error", new JSONObject()
+                                .put("code", -32000)
+                                .put("message", sle.getMessage())
+                            ));
+                        socket.close();
+                        return;
+                    } catch (IOException ioe) {
+                        Log.w(TAG, "Failed to read fixed-length request body: " + ioe.getMessage());
+                        sendJsonResponse(os, 400, new JSONObject()
+                            .put("jsonrpc", "2.0")
+                            .put("id", JSONObject.NULL)
+                            .put("error", new JSONObject()
+                                .put("code", -32600)
+                                .put("message", "Invalid Request: " + ioe.getMessage())
+                            ));
+                        socket.close();
+                        return;
                     } catch (OutOfMemoryError oom) {
-                        Log.e(TAG, "OOM while allocating " + len + " bytes for request body", oom);
+                        Log.e(TAG, "OOM while reading " + len + " bytes for request body", oom);
                         sendJsonResponse(os, 500, new JSONObject().put("error", "Server Out of Memory"));
                         socket.close();
                         return;

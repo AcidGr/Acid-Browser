@@ -176,22 +176,29 @@ assert.strictEqual(scrollBox.scrollTop, 0, 'scroll(top, targetRef) scrolls targe
 assert.strictEqual(global.windowScrollCalls.length, 0, 'scroll(top, targetRef) must NOT call window.scrollTo');
 console.log('✓ Case 3: scroll(top/bottom, targetRef) targets container without scrolling window');
 
-// Case 4: runtime_shim.js unconditionally overwrites hostile __acid_dispatch_http_cb
+// Case 4: runtime_shim.js registers randomized dispatcher even if hostile page locks legacy __acid_dispatch_http_cb
 let hostileCalled = false;
-window.__acid_dispatch_http_cb = () => { hostileCalled = true; };
+Object.defineProperty(window, '__acid_dispatch_http_cb', {
+    value: () => { hostileCalled = true; },
+    writable: false,
+    configurable: false
+});
 window.__acid_gm_bridge__ = { call: () => '{}' };
+const randomDispatchKey4 = '__acid_http_cb_a1b2c3d4e5f67890a1b2c3d4';
 let shimCode = fs.readFileSync('assets/userscripts/runtime_shim.js', 'utf8');
 shimCode = shimCode
     .replaceAll('/*__GUARD_KEY__*/', JSON.stringify('shim_test.user.js'))
     .replaceAll('/*__SAFE_SID__*/""', JSON.stringify('shim_test.user.js'))
     .replaceAll('/*__SAFE_SID__*/', JSON.stringify('shim_test.user.js'))
     .replaceAll('/*__SAFE_SECRET__*/""', JSON.stringify('tok'))
+    .replaceAll('/*__DISPATCH_CB_KEY__*/""', JSON.stringify(randomDispatchKey4))
     .replaceAll('/*__GM_INFO__*/{}', '{}');
 shimCode += '\n} catch(e) { throw e; }\n})();\n';
 eval(shimCode);
-window.__acid_dispatch_http_cb('missing_cb', { responseText: '{}' }, true);
-assert.strictEqual(hostileCalled, false, 'Hostile page-defined __acid_dispatch_http_cb must be overwritten, not reused via ||');
-console.log('✓ Case 4: runtime_shim.js replaces preexisting __acid_dispatch_http_cb');
+assert.strictEqual(typeof window[randomDispatchKey4], 'function', 'Randomized dispatcher is registered on window');
+window[randomDispatchKey4]('missing_cb', { responseText: '{}' }, true);
+assert.strictEqual(hostileCalled, false, 'Hostile page-defined __acid_dispatch_http_cb is never invoked');
+console.log('✓ Case 4: runtime_shim.js uses randomized dispatcher isolated from locked legacy __acid_dispatch_http_cb');
 
 // Case 5: runtime_shim.js does NOT force 'use strict' so legacy @require scripts work,
 // and @unwrap idempotency guard executes @require + body at most once across repeated injections.
@@ -360,15 +367,18 @@ window.__acid_gm_host__ = {
         return '{}';
     }
 };
+const randomDispatchKey10 = '__acid_http_cb_102030405060708090a0b0c0';
 let abortShim = fs.readFileSync('assets/userscripts/runtime_shim.js', 'utf8')
     .replaceAll('/*__GUARD_KEY__*/', JSON.stringify('shim_abort_test.user.js'))
     .replaceAll('/*__SAFE_SID__*/""', JSON.stringify('shim_abort_test.user.js'))
     .replaceAll('/*__SAFE_SID__*/', JSON.stringify('shim_abort_test.user.js'))
     .replaceAll('/*__SAFE_SECRET__*/""', JSON.stringify('tok3'))
+    .replaceAll('/*__DISPATCH_CB_KEY__*/""', JSON.stringify(randomDispatchKey10))
     .replaceAll('/*__GM_INFO__*/{}', '{}');
 abortShim += `
 var reqHandle = GM_xmlhttpRequest({
     url: 'https://example.test/stream',
+    anonymous: true,
     onload: function() {},
     onabort: function(res) { global.__acidTestAbortFired = res && res.aborted === true; }
 });
@@ -379,10 +389,12 @@ reqHandle.abort();
 delete global.__acidTestAbortFired;
 eval(abortShim);
 assert.ok(capturedXmlReq && capturedXmlReq.onabort && capturedXmlReq.onload, 'xmlhttpRequest registers onload and onabort keys');
+assert.strictEqual(capturedXmlReq.dispatchCb, randomDispatchKey10, 'xmlhttpRequest forwards per-injection dispatchCb key');
+assert.strictEqual(capturedXmlReq.anonymous, true, 'xmlhttpRequest forwards anonymous flag');
 assert.ok(capturedAbortCall && capturedAbortCall.id === capturedXmlReq.id, 'abort() notifies host with matching request id');
 assert.strictEqual(typeof window[capturedXmlReq.onload], 'undefined', 'Non-abort callback keys are pruned immediately on abort()');
 assert.strictEqual(typeof window[capturedXmlReq.onabort], 'function', 'onabort handler remains registered until host dispatches abort callback');
-window.__acid_dispatch_http_cb(capturedXmlReq.onabort, { aborted: true }, true);
+window[capturedXmlReq.dispatchCb](capturedXmlReq.onabort, { aborted: true }, true);
 assert.strictEqual(global.__acidTestAbortFired, true, 'details.onabort fires cleanly after abort()');
 assert.strictEqual(typeof window[capturedXmlReq.onabort], 'undefined', 'onabort handler is cleaned up after delivery');
 delete global.__acidTestAbortFired;
@@ -505,17 +517,18 @@ try {
 }
 console.log('✓ Case 13: Detached scroll() targetRef auto-heals across DOM replacement and errors cleanly when missing');
 
-// Case 14: runtime_shim.js locks __acid_dispatch_http_cb & filters GM.* Promise APIs by GM_info.script.grant
-const cbDescriptor = Object.getOwnPropertyDescriptor(window, '__acid_dispatch_http_cb');
-assert.ok(cbDescriptor && typeof cbDescriptor.value === 'function', '__acid_dispatch_http_cb exists on window');
-assert.strictEqual(cbDescriptor.writable, false, '__acid_dispatch_http_cb is locked writable: false');
-assert.strictEqual(cbDescriptor.configurable, false, '__acid_dispatch_http_cb is locked configurable: false');
+// Case 14: runtime_shim.js locks randomized dispatcher & filters GM.* Promise APIs by @grant (defaulting to local-only when omitted)
+const cbDescriptor = Object.getOwnPropertyDescriptor(window, randomDispatchKey10);
+assert.ok(cbDescriptor && typeof cbDescriptor.value === 'function', 'Randomized dispatcher exists on window');
+assert.strictEqual(cbDescriptor.writable, false, 'Randomized dispatcher is locked writable: false');
+assert.strictEqual(cbDescriptor.configurable, false, 'Randomized dispatcher is locked configurable: false');
 
 let grantScopedShim = fs.readFileSync('assets/userscripts/runtime_shim.js', 'utf8')
     .replaceAll('/*__GUARD_KEY__*/', JSON.stringify('shim_grant_scope_test.user.js'))
     .replaceAll('/*__SAFE_SID__*/""', JSON.stringify('shim_grant_scope_test.user.js'))
     .replaceAll('/*__SAFE_SID__*/', JSON.stringify('shim_grant_scope_test.user.js'))
     .replaceAll('/*__SAFE_SECRET__*/""', JSON.stringify('tok4'))
+    .replaceAll('/*__DISPATCH_CB_KEY__*/""', JSON.stringify(''))
     .replaceAll('/*__GM_INFO__*/{}', JSON.stringify({ script: { grant: ['GM_addStyle'] } }));
 grantScopedShim += `
 global.__acidGmScopeResult = {
@@ -535,8 +548,39 @@ assert.deepStrictEqual(global.__acidGmScopeResult, {
     hasGetValue: false,
     hasLog: false
 }, 'GM.* Promise namespace only exposes granted APIs while keeping dispatcher non-redefinable');
+
+let omittedGrantShim = fs.readFileSync('assets/userscripts/runtime_shim.js', 'utf8')
+    .replaceAll('/*__GUARD_KEY__*/', JSON.stringify('shim_default_grant_test.user.js'))
+    .replaceAll('/*__SAFE_SID__*/""', JSON.stringify('shim_default_grant_test.user.js'))
+    .replaceAll('/*__SAFE_SID__*/', JSON.stringify('shim_default_grant_test.user.js'))
+    .replaceAll('/*__SAFE_SECRET__*/""', JSON.stringify(''))
+    .replaceAll('/*__DISPATCH_CB_KEY__*/""', JSON.stringify(''))
+    .replaceAll('/*__GM_INFO__*/{}', JSON.stringify({ script: { grant: [] } }));
+omittedGrantShim += `
+global.__acidDefaultGrantScopeResult = {
+    hasAddStyle: typeof GM.addStyle === 'function',
+    hasAddElement: typeof GM.addElement === 'function',
+    hasRegisterMenu: typeof GM.registerMenuCommand === 'function',
+    hasXmlHttp: typeof GM.xmlHttpRequest !== 'undefined',
+    hasGetValue: typeof GM.getValue !== 'undefined',
+    hasSetClipboard: typeof GM.setClipboard !== 'undefined'
+};
+} catch(e) { throw e; }
+})();
+`;
+delete global.__acidDefaultGrantScopeResult;
+eval(omittedGrantShim);
+assert.deepStrictEqual(global.__acidDefaultGrantScopeResult, {
+    hasAddStyle: true,
+    hasAddElement: true,
+    hasRegisterMenu: true,
+    hasXmlHttp: false,
+    hasGetValue: false,
+    hasSetClipboard: false
+}, 'Omitting @grant defaults GM.* strictly to local-only DOM/menu APIs');
 delete global.__acidGmScopeResult;
-console.log('✓ Case 14: runtime_shim.js locks __acid_dispatch_http_cb and filters GM.* by @grant');
+delete global.__acidDefaultGrantScopeResult;
+console.log('✓ Case 14: runtime_shim.js locks randomized dispatcher and enforces default-safe @grant');
 
 // Case 15: observe() annotates visible input(file) and label(file-trigger) with accept & multiple
 {

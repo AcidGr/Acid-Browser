@@ -22,7 +22,19 @@ import java.util.concurrent.ConcurrentHashMap;
 public class UserscriptShaper {
 
     private static final Map<String, String> sTemplateCache = new ConcurrentHashMap<String, String>();
+    private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
     private static Context sContext;
+
+    static String generateDispatchCallbackKey() {
+        byte[] bytes = new byte[12];
+        RANDOM.nextBytes(bytes);
+        StringBuilder sb = new StringBuilder("__acid_http_cb_");
+        for (byte b : bytes) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
 
     /**
      * Initializes the shaper with an application context for resolving assets inside the APK.
@@ -73,11 +85,15 @@ public class UserscriptShaper {
             org.json.JSONArray grantArr = new org.json.JSONArray();
             for (String g : meta.grants) grantArr.put(g);
             scriptObj.put("grant", grantArr);
+            org.json.JSONArray connectArr = new org.json.JSONArray();
+            for (String c : meta.connects) connectArr.put(c);
+            scriptObj.put("connect", connectArr);
             gmInfo.put("script", scriptObj);
             gmInfo.put("scriptHandler", "Acid");
             gmInfo.put("version", BuildInfo.VERSION_NAME);
         } catch (Exception ignored) {}
         String gmInfoJson = gmInfo.toString();
+        String dispatchCbKey = meta.isGranted("GM_xmlhttpRequest") ? generateDispatchCallbackKey() : "";
 
         String template = getTemplate("userscripts/runtime_shim.js");
         String shimHeader = template
@@ -85,6 +101,7 @@ public class UserscriptShaper {
             .replace("/*__SAFE_SID__*/\"\"", safeScriptId)
             .replace("/*__SAFE_SID__*/", safeScriptId)
             .replace("/*__SAFE_SECRET__*/\"\"", safeSecret)
+            .replace("/*__DISPATCH_CB_KEY__*/\"\"", JSONObject.quote(dispatchCbKey))
             .replace("/*__GM_INFO__*/{}", gmInfoJson);
 
         if (meta.unwrap && !hasAnyShimApiGrant(meta)) {
@@ -178,9 +195,7 @@ public class UserscriptShaper {
     private static boolean hasAnyNativeBridgeGrant(UserscriptMeta meta) {
         if (meta == null || (meta.unwrap && meta.grants.isEmpty())) return false;
         for (String api : APIS) {
-            if ("GM_addStyle".equals(api) || "GM_addElement".equals(api)
-                || "GM_registerMenuCommand".equals(api) || "GM_unregisterMenuCommand".equals(api)
-                || "GM_addValueChangeListener".equals(api) || "GM_removeValueChangeListener".equals(api)) {
+            if (!UserscriptMeta.isNativeBridgeGrant(api)) {
                 continue;
             }
             if (meta.isGranted(api)) {

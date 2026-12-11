@@ -302,6 +302,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testSecretAtRestEncryption(); }
         });
 
+        // 46. P0 Hardening: Bounded MCP Body Read, Default-Safe @grant, @connect Allowlist, SSRF & Randomized HTTP Dispatcher
+        run("46. P0 Hardening: Bounded MCP Body Read, Default-Safe @grant, @connect Allowlist, SSRF & Randomized Dispatcher", new TestCase() {
+            @Override public void execute() throws Exception { testP0BoundedBodyAndUserscriptHardening(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -8576,5 +8581,256 @@ public final class TestRunner {
         }
         int split = raw.indexOf("\r\n\r\n");
         return new JSONObject(split >= 0 ? raw.substring(split + 4) : raw);
+    }
+
+    // =========================================================================
+    // 46. P0 Hardening: Bounded Body Read & Userscript Privilege Tightening
+    // =========================================================================
+
+    private static void testP0BoundedBodyAndUserscriptHardening() throws Exception {
+        // 1. AcidHttp.readFixedLengthBody unit contracts
+        byte[] exact = AcidHttp.readFixedLengthBody(
+            new ByteArrayInputStream("hello world".getBytes(StandardCharsets.UTF_8)), 11, 1024);
+        assertEquals("hello world", new String(exact, StandardCharsets.UTF_8), "Exact fixed-length read matches");
+        assertEquals(0, Integer.valueOf(AcidHttp.readFixedLengthBody(
+            new ByteArrayInputStream(new byte[0]), 0, 1024).length), "Zero-length body returns empty array");
+
+        boolean capThrown = false;
+        try {
+            AcidHttp.readFixedLengthBody(new ByteArrayInputStream(new byte[0]), 2048, 1024);
+        } catch (AcidIo.SizeLimitExceededException sle) {
+            capThrown = true;
+        }
+        assertTrue(capThrown, "Oversized Content-Length rejected before allocating buffer");
+
+        boolean eofThrown = false;
+        try {
+            AcidHttp.readFixedLengthBody(new ByteArrayInputStream("abc".getBytes(StandardCharsets.US_ASCII)), 50, 1024);
+        } catch (java.io.EOFException eof) {
+            eofThrown = true;
+        }
+        assertTrue(eofThrown, "Premature EOF throws EOFException instead of silently truncating");
+
+        // 2. Live HttpControlServer rejects short-read / 10MB header-only requests cleanly with 400
+        File tmpDir = File.createTempFile("acid_p0_mcp_", "_dir");
+        tmpDir.delete();
+        tmpDir.mkdirs();
+        int mcpPort;
+        ServerSocket probe = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+        try {
+            mcpPort = probe.getLocalPort();
+        } finally {
+            probe.close();
+        }
+        BrowserDataStore mcpStore = new BrowserDataStore(
+            new InMemoryPrefs(), new InMemoryPrefs(),
+            new File(tmpDir, "settings.json"),
+            new File(tmpDir, "bookmarks.json"),
+            new File(tmpDir, "history.json"));
+        mcpStore.setMcpAuthEnabled(false);
+        HttpControlServer srv = new HttpControlServer(null, null, mcpPort);
+        srv.setDataStoreForTest(mcpStore);
+        try {
+            final CountDownLatch started = new CountDownLatch(1);
+            srv.start(new HttpControlServer.StartCallback() {
+                @Override public void onStartResult(boolean success, String errorMessage) {
+                    started.countDown();
+                }
+            });
+            assertTrue(started.await(3, TimeUnit.SECONDS), "HttpControlServer started for P0 bounded body test");
+
+            // Case A: Content-Length: 500 with only 5 bytes then EOF -> 400
+            Socket s1 = new Socket("127.0.0.1", mcpPort);
+            try {
+                s1.setSoTimeout(3000);
+                OutputStream out = s1.getOutputStream();
+                out.write(("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + mcpPort
+                    + "\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"a\":")
+                    .getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                s1.shutdownOutput();
+                String resp1 = AcidIo.readStreamUtf8(s1.getInputStream());
+                assertTrue(resp1.startsWith("HTTP/1.1 400"), "Short fixed-length body returns HTTP 400, got: " + resp1);
+                assertTrue(resp1.contains("Premature EOF"), "HTTP 400 explains premature EOF");
+            } finally {
+                s1.close();
+            }
+
+            // Case B: Content-Length: 10485760 (10MB) with 0 body bytes then EOF -> 400 without OOM
+            Socket s2 = new Socket("127.0.0.1", mcpPort);
+            try {
+                s2.setSoTimeout(3000);
+                OutputStream out = s2.getOutputStream();
+                out.write(("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + mcpPort
+                    + "\r\nContent-Type: application/json\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                s2.shutdownOutput();
+                String resp2 = AcidIo.readStreamUtf8(s2.getInputStream());
+                assertTrue(resp2.startsWith("HTTP/1.1 400"), "10MB header-only EOF request returns HTTP 400 without OOM");
+            } finally {
+                s2.close();
+            }
+        } finally {
+            srv.stop();
+            SkillStorageVault.deleteRecursiveSafe(tmpDir);
+        }
+
+        // 3. UserscriptMeta & UserscriptShaper: omitting @grant defaults strictly to local-only DOM/menu APIs
+        UserscriptMeta noGrantMeta = UserscriptMeta.parse("simple_style.user.js",
+            "// ==UserScript==\n// @name SimpleStyle\n// @match *://*/*\n// ==/UserScript==\nGM_addStyle('body{}');");
+        assertTrue(noGrantMeta.isGranted("GM_addStyle"), "Omitted @grant allows GM_addStyle");
+        assertTrue(noGrantMeta.isGranted("GM_addElement"), "Omitted @grant allows GM_addElement");
+        assertTrue(noGrantMeta.isGranted("GM_registerMenuCommand"), "Omitted @grant allows GM_registerMenuCommand");
+        assertTrue(noGrantMeta.isGranted("GM_unregisterMenuCommand"), "Omitted @grant allows GM_unregisterMenuCommand");
+        assertTrue(!noGrantMeta.isGranted("GM_xmlhttpRequest"), "Omitted @grant denies GM_xmlhttpRequest");
+        assertTrue(!noGrantMeta.isGranted("GM_setValue"), "Omitted @grant denies GM_setValue");
+        assertTrue(!noGrantMeta.isGranted("GM_getValue"), "Omitted @grant denies GM_getValue");
+        assertTrue(!noGrantMeta.isGranted("GM_download"), "Omitted @grant denies GM_download");
+        assertTrue(!noGrantMeta.isGranted("GM_setClipboard"), "Omitted @grant denies GM_setClipboard");
+        assertTrue(!noGrantMeta.isGranted("GM_openInTab"), "Omitted @grant denies GM_openInTab");
+        assertTrue(!noGrantMeta.isGranted("GM_log"), "Omitted @grant denies GM_log");
+
+        String shapedDefault = UserscriptShaper.shape(noGrantMeta, null, "secret_tok_999");
+        assertTrue(!shapedDefault.contains("secret_tok_999"), "Omitted @grant never embeds native bridge secret");
+        assertTrue(!shapedDefault.contains("__acid_http_cb_"), "Omitted @grant does not emit HTTP dispatcher key");
+
+        // Explicit @grant GM_xmlhttpRequest embeds secret and generates unique randomized dispatcher keys
+        UserscriptMeta xhrMeta = UserscriptMeta.parse("xhr_script.user.js",
+            "// ==UserScript==\n// @name XhrScript\n// @match https://app.example/*\n"
+            + "// @grant GM_xmlhttpRequest\n// @connect api.example.com\n// ==/UserScript==\nGM_xmlhttpRequest({});");
+        assertTrue(xhrMeta.isGranted("GM_xmlhttpRequest"), "Explicit @grant GM_xmlhttpRequest granted");
+        String shapedXhr1 = UserscriptShaper.shape(xhrMeta, null, "xhr_secret_123");
+        String shapedXhr2 = UserscriptShaper.shape(xhrMeta, null, "xhr_secret_123");
+        assertTrue(shapedXhr1.contains("xhr_secret_123"), "Explicit native grant embeds script secret");
+        int k1Idx = shapedXhr1.indexOf("__acid_http_cb_");
+        int k2Idx = shapedXhr2.indexOf("__acid_http_cb_");
+        assertTrue(k1Idx > 0 && k2Idx > 0, "Explicit GM_xmlhttpRequest embeds randomized dispatcher key");
+        String key1 = shapedXhr1.substring(k1Idx, shapedXhr1.indexOf('"', k1Idx));
+        String key2 = shapedXhr2.substring(k2Idx, shapedXhr2.indexOf('"', k2Idx));
+        assertTrue(UserscriptHttpHandler.isValidDispatchKey(key1) && UserscriptHttpHandler.isValidDispatchKey(key2),
+            "Generated dispatcher keys pass validation");
+        assertTrue(!key1.equals(key2), "Consecutive shape() calls generate distinct randomized dispatcher keys");
+
+        // 4. @connect policy allowlist
+        assertTrue(noGrantMeta.isConnectAllowed("app.test", "app.test"), "Default @connect allows self host");
+        assertTrue(!noGrantMeta.isConnectAllowed("other.test", "app.test"), "Default @connect blocks cross-domain host");
+        assertTrue(xhrMeta.isConnectAllowed("api.example.com", "app.example"), "@connect allows exact declared host");
+        assertTrue(xhrMeta.isConnectAllowed("v2.api.example.com", "app.example"), "@connect allows subdomain of declared host");
+        assertTrue(!xhrMeta.isConnectAllowed("evilapi.example.com", "app.example"), "@connect blocks lookalike host");
+        assertTrue(!xhrMeta.isConnectAllowed("other.com", "app.example"), "@connect blocks undeclared host");
+
+        UserscriptMeta wildcardSubMeta = UserscriptMeta.parse("wc.user.js",
+            "// ==UserScript==\n// @grant GM_xmlhttpRequest\n// @connect *.example.com\n// @connect self\n// ==/UserScript==\n;");
+        assertTrue(wildcardSubMeta.isConnectAllowed("example.com", "app.test"), "@connect *.example.com allows apex");
+        assertTrue(wildcardSubMeta.isConnectAllowed("sub.example.com", "app.test"), "@connect *.example.com allows subdomain");
+        assertTrue(wildcardSubMeta.isConnectAllowed("app.test", "app.test"), "@connect self allows page host");
+        assertTrue(!wildcardSubMeta.isConnectAllowed("badexample.com", "app.test"), "@connect *.example.com blocks lookalike");
+
+        UserscriptMeta starMeta = UserscriptMeta.parse("star.user.js",
+            "// ==UserScript==\n// @grant GM_xmlhttpRequest\n// @connect *\n// ==/UserScript==\n;");
+        assertTrue(starMeta.isConnectAllowed("cdn.other.net", "app.test"), "@connect * allows arbitrary public host");
+
+        // 5. UserscriptHttpHandler SSRF loopback/LAN block & @connect enforcement across redirects
+        for (String localUrl : new String[] { "http://127.0.0.1:8080/test", "http://192.168.1.1/admin" }) {
+            boolean localBlocked = false;
+            try {
+                UserscriptHttpHandler.validateAllowedHttpTarget(new URL(localUrl));
+            } catch (SecurityException se) {
+                localBlocked = true;
+            }
+            assertTrue(localBlocked, "GM_xmlhttpRequest blocks loopback/LAN target by default: " + localUrl);
+        }
+        UserscriptHttpHandler.validateAllowedHttpTarget(new URL("https://example.com/api"));
+
+        final ServerSocket connectSrv = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+        final int connectPort = connectSrv.getLocalPort();
+        Thread connectThread = new Thread(new Runnable() {
+            @Override public void run() {
+                while (!connectSrv.isClosed()) {
+                    try {
+                        Socket s = connectSrv.accept();
+                        try {
+                            InputStream in = s.getInputStream();
+                            String req = readHttpAsciiLine(in);
+                            String l;
+                            while ((l = readHttpAsciiLine(in)) != null && !l.isEmpty()) {}
+                            OutputStream out = s.getOutputStream();
+                            if (req != null && req.contains("/redir")) {
+                                out.write(("HTTP/1.1 302 Found\r\nLocation: http://evil.example.org/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .getBytes(StandardCharsets.US_ASCII));
+                            } else {
+                                byte[] ok = "OK".getBytes(StandardCharsets.US_ASCII);
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + ok.length + "\r\nConnection: close\r\n\r\n")
+                                    .getBytes(StandardCharsets.US_ASCII));
+                                out.write(ok);
+                            }
+                            out.flush();
+                        } finally {
+                            s.close();
+                        }
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            }
+        });
+        connectThread.setDaemon(true);
+        connectThread.start();
+        try {
+            UserscriptHttpHandler handler = new UserscriptHttpHandler();
+            UserscriptMeta localConnectMeta = UserscriptMeta.parse("conn.user.js",
+                "// ==UserScript==\n// @grant GM_xmlhttpRequest\n// @connect 127.0.0.1\n// ==/UserScript==\n;");
+            String okUrl = "http://127.0.0.1:" + connectPort + "/ok";
+            JSONObject okRes = handler.executeRequestForTest(
+                new JSONObject().put("url", okUrl),
+                localConnectMeta,
+                "https://app.test",
+                AcidHttp.createDownloadValidator(okUrl)
+            );
+            assertEquals(Integer.valueOf(200), Integer.valueOf(okRes.getInt("status")),
+                "@connect-allowed host succeeds");
+
+            boolean crossBlocked = false;
+            try {
+                handler.executeRequestForTest(
+                    new JSONObject().put("url", "http://other.example.org/secret"),
+                    localConnectMeta,
+                    "https://app.test",
+                    new AcidHttp.UrlValidator() {
+                        @Override public void validate(URL url) {}
+                    }
+                );
+            } catch (SecurityException se) {
+                crossBlocked = true;
+            }
+            assertTrue(crossBlocked, "Disallowed @connect initial host throws SecurityException");
+
+            boolean redirConnectBlocked = false;
+            String redirUrl = "http://127.0.0.1:" + connectPort + "/redir";
+            try {
+                handler.executeRequestForTest(
+                    new JSONObject().put("url", redirUrl),
+                    localConnectMeta,
+                    "https://app.test",
+                    new AcidHttp.UrlValidator() {
+                        @Override public void validate(URL url) {}
+                    }
+                );
+            } catch (SecurityException se) {
+                redirConnectBlocked = true;
+            }
+            assertTrue(redirConnectBlocked, "302 redirect to disallowed @connect host throws SecurityException");
+        } finally {
+            try { connectSrv.close(); } catch (Exception ignored) {}
+        }
+
+        // 6. Randomized callback JS builder & U+2028/U+2029 escaping
+        String jsRand = UserscriptHttpHandler.buildCallbackDispatchJs(
+            key1, "_acid_xhr_1_onload", "{\"text\":\"a\u2028b\u2029c\"}", true);
+        assertTrue(jsRand.contains(key1) && !jsRand.contains("__acid_dispatch_http_cb"),
+            "Dispatch JS uses randomized key and never references hardcoded legacy dispatcher");
+        assertTrue(jsRand.contains("\\u2028") && jsRand.contains("\\u2029"),
+            "Dispatch JS escapes U+2028 and U+2029");
     }
 }

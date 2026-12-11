@@ -46,6 +46,10 @@ public class UserscriptHttpHandler {
     }
 
     public void executeRequest(final WebView webView, final JSONObject details) {
+        executeRequest(webView, details, null);
+    }
+
+    public void executeRequest(final WebView webView, final JSONObject details, final UserscriptMeta meta) {
         if (webView == null || details == null) return;
 
         final String reqId = details.optString("id", "");
@@ -65,16 +69,25 @@ public class UserscriptHttpHandler {
                 if (origin == null) {
                     if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
                     Log.w(TAG, "Skipping GM_xmlhttpRequest: unavailable or non-HTTP(S) page origin");
+                    JSONObject errObj = new JSONObject();
+                    try {
+                        errObj.put("error", "Unavailable or non-HTTP(S) page origin");
+                        errObj.put("status", 0);
+                        errObj.put("statusText", "Error");
+                        errObj.put("readyState", 4);
+                        errObj.put("finalUrl", details.optString("url", ""));
+                    } catch (Exception ignored) {}
+                    dispatchCallbackOnMain(webView, details, errObj, "onerror", null, false);
                     return;
                 }
 
                 // Fire-and-forget lifecycle events the script may listen to.
-                dispatchCallbackOnMain(webView, details, startedObject(), "onloadstart", origin);
+                dispatchCallbackOnMain(webView, details, startedObject(), "onloadstart", origin, true);
 
                 flight.handle = AcidAsync.run(new AcidAsync.Task<JSONObject>() {
                     @Override
                     public JSONObject execute() throws Exception {
-                        return doHttpRequest(details, flight);
+                        return doHttpRequest(details, flight, meta, origin, null);
                     }
                 }, new AcidAsync.Callback<JSONObject>() {
                     @Override
@@ -139,14 +152,25 @@ public class UserscriptHttpHandler {
     }
 
     JSONObject executeRequestForTest(JSONObject details, AcidHttp.UrlValidator validator) throws Exception {
-        return doHttpRequest(details, new Inflight(), validator);
+        return doHttpRequest(details, new Inflight(), null, null, validator);
     }
 
-    private JSONObject doHttpRequest(JSONObject details, Inflight flight) throws Exception {
-        return doHttpRequest(details, flight, null);
+    JSONObject executeRequestForTest(
+        JSONObject details,
+        UserscriptMeta meta,
+        String pageOrigin,
+        AcidHttp.UrlValidator validator
+    ) throws Exception {
+        return doHttpRequest(details, new Inflight(), meta, pageOrigin, validator);
     }
 
-    private JSONObject doHttpRequest(JSONObject details, Inflight flight, AcidHttp.UrlValidator validatorOverride) throws Exception {
+    private JSONObject doHttpRequest(
+        JSONObject details,
+        Inflight flight,
+        UserscriptMeta meta,
+        String pageOrigin,
+        AcidHttp.UrlValidator validatorOverride
+    ) throws Exception {
         String urlStr = details.optString("url", "").trim();
         if (urlStr.isEmpty()) {
             throw new IllegalArgumentException("Missing request url");
@@ -158,6 +182,7 @@ public class UserscriptHttpHandler {
 
         String responseType = details.optString("responseType", "text").toLowerCase();
         boolean isBinary = "blob".equals(responseType) || "arraybuffer".equals(responseType) || "stream".equals(responseType);
+        boolean anonymous = details.optBoolean("anonymous", false);
 
         String ua = details.optString("v_ua", "");
         if (ua.isEmpty()) {
@@ -185,11 +210,8 @@ public class UserscriptHttpHandler {
         boolean connected = false;
         for (int redirects = 0; redirects <= AcidHttp.MAX_REDIRECTS; redirects++) {
             URL url = new URL(currentUrl);
-            if (validatorOverride != null) {
-                validatorOverride.validate(url);
-            } else {
-                validateAllowedHttpTarget(url);
-            }
+            validateTarget(url, validatorOverride);
+            validateConnectPolicy(url, meta, pageOrigin);
             HttpURLConnection nextConn = (HttpURLConnection) url.openConnection();
             conn = nextConn;
             flight.conn = nextConn;
@@ -201,16 +223,18 @@ public class UserscriptHttpHandler {
                 nextConn.setInstanceFollowRedirects(false); // Manually handle redirects to enforce security policy and sync cookies
                 nextConn.setRequestProperty("User-Agent", ua);
 
-                // Inject site cookies if available
-                try {
-                    CookieManager cm = CookieManager.getInstance();
-                    if (cm != null) {
-                        String cookie = cm.getCookie(currentUrl);
-                        if (cookie != null && !cookie.isEmpty()) {
-                            nextConn.setRequestProperty("Cookie", cookie);
+                // Inject site cookies if available unless anonymous mode is requested
+                if (!anonymous) {
+                    try {
+                        CookieManager cm = CookieManager.getInstance();
+                        if (cm != null) {
+                            String cookie = cm.getCookie(currentUrl);
+                            if (cookie != null && !cookie.isEmpty()) {
+                                nextConn.setRequestProperty("Cookie", cookie);
+                            }
                         }
-                    }
-                } catch (Throwable ignored) {}
+                    } catch (Throwable ignored) {}
+                }
 
                 // Apply custom headers
                 for (Map.Entry<String, String> entry : customHeaders.entrySet()) {
@@ -235,9 +259,9 @@ public class UserscriptHttpHandler {
                 statusText = nextConn.getResponseMessage();
                 if (statusText == null) statusText = "";
 
-                // Synchronize Set-Cookie headers back to CookieManager
+                // Synchronize Set-Cookie headers back to CookieManager unless anonymous mode is requested
                 headerFields = nextConn.getHeaderFields();
-                if (headerFields != null) {
+                if (!anonymous && headerFields != null) {
                     for (Map.Entry<String, List<String>> entry : headerFields.entrySet()) {
                         String key = entry.getKey();
                         if (key != null && "set-cookie".equalsIgnoreCase(key)) {
@@ -258,7 +282,8 @@ public class UserscriptHttpHandler {
                     String loc = nextConn.getHeaderField("Location");
                     if (loc != null && !loc.trim().isEmpty()) {
                         URL nextUrl = new URL(new URL(currentUrl), loc.trim());
-                        validateAllowedHttpTarget(nextUrl);
+                        validateTarget(nextUrl, validatorOverride);
+                        validateConnectPolicy(nextUrl, meta, pageOrigin);
                         if (!AcidHttp.isSameOrigin(new URL(currentUrl), nextUrl)) {
                             AcidHttp.stripSensitiveHeaders(customHeaders);
                         }
@@ -289,15 +314,17 @@ public class UserscriptHttpHandler {
         }
 
         if (!connected || conn == null) {
-            throw new java.io.IOException("Too many redirects (max 5)");
+            throw new java.io.IOException("Too many redirects (max " + AcidHttp.MAX_REDIRECTS + ")");
         }
 
-        try {
-            CookieManager cm = CookieManager.getInstance();
-            if (cm != null) {
-                cm.flush();
-            }
-        } catch (Throwable ignored) {}
+        if (!anonymous) {
+            try {
+                CookieManager cm = CookieManager.getInstance();
+                if (cm != null) {
+                    cm.flush();
+                }
+            } catch (Throwable ignored) {}
+        }
 
         // Extract response headers
         StringBuilder rawHeaders = new StringBuilder();
@@ -438,7 +465,7 @@ public class UserscriptHttpHandler {
         mMainHandler.post(new Runnable() {
             @Override
             public void run() {
-                dispatchCallbackOnMain(webView, details, responseObj, event, expectedOrigin);
+                dispatchCallbackOnMain(webView, details, responseObj, event, expectedOrigin, true);
             }
         });
     }
@@ -450,13 +477,8 @@ public class UserscriptHttpHandler {
         final String event,
         final Inflight flight
     ) {
-        if (webView == null || details == null || responseObj == null || flight == null) return;
-        mMainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                dispatchCallbackOnMain(webView, details, responseObj, event, flight.origin);
-            }
-        });
+        if (flight == null) return;
+        dispatchCallback(webView, details, responseObj, event, flight.origin);
     }
 
     private void dispatchCallbackOnMain(
@@ -464,7 +486,8 @@ public class UserscriptHttpHandler {
         JSONObject details,
         JSONObject responseObj,
         String event,
-        String expectedOrigin
+        String expectedOrigin,
+        boolean checkOrigin
     ) {
         if (webView == null || details == null || responseObj == null) return;
         final boolean last = !"onloadstart".equals(event) && !"onreadystatechange".equals(event)
@@ -483,23 +506,58 @@ public class UserscriptHttpHandler {
             return;
         }
 
-        String currentUrl = safeGetUrl(webView);
-        if (!isOriginMatching(expectedOrigin, currentUrl)) {
-            Log.i(TAG, "Dropped GM_xmlhttpRequest callback '" + event
-                + "': page origin changed from " + expectedOrigin + " to " + extractOrigin(currentUrl));
-            return;
+        if (checkOrigin) {
+            String currentUrl = safeGetUrl(webView);
+            if (!isOriginMatching(expectedOrigin, currentUrl)) {
+                Log.i(TAG, "Dropped GM_xmlhttpRequest callback '" + event
+                    + "': page origin changed from " + expectedOrigin + " to " + extractOrigin(currentUrl));
+                return;
+            }
         }
 
         try {
-            String name = JSONObject.quote(cbName);
-            String js = "try{if(window.__acid_dispatch_http_cb){window.__acid_dispatch_http_cb("
-                + name + "," + payloadJson + "," + last + ");}else{var _f=window["
-                + name + "];if(typeof _f==='function'){" + (last ? "delete window[" + name + "];" : "")
-                + "_f(" + payloadJson + ");}}}catch(e){console.error('[AcidUserscriptHttpCallbackError]',e);}";
+            String dispatchKey = details.optString("dispatchCb", "");
+            String js = buildCallbackDispatchJs(dispatchKey, cbName, payloadJson, last);
             webView.evaluateJavascript(js, null);
         } catch (Exception e) {
             Log.w(TAG, "Failed to dispatch userscript HTTP callback", e);
         }
+    }
+
+    static boolean isValidDispatchKey(String key) {
+        if (key == null) return false;
+        final String prefix = "__acid_http_cb_";
+        if (!key.startsWith(prefix)) return false;
+        int suffixLen = key.length() - prefix.length();
+        if (suffixLen < 16 || suffixLen > 64) return false;
+        for (int i = prefix.length(); i < key.length(); i++) {
+            char c = key.charAt(i);
+            boolean isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!isHex) return false;
+        }
+        return true;
+    }
+
+    static String buildCallbackDispatchJs(
+        String dispatchKey,
+        String cbName,
+        String payloadJson,
+        boolean last
+    ) {
+        String name = JSONObject.quote(cbName != null ? cbName : "");
+        String safePayload = (payloadJson != null ? payloadJson : "{}")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029");
+        if (isValidDispatchKey(dispatchKey)) {
+            String quotedDispatch = JSONObject.quote(dispatchKey);
+            return "try{var _d=window[" + quotedDispatch + "];if(typeof _d==='function'){_d("
+                + name + "," + safePayload + "," + last + ");}else{var _f=window["
+                + name + "];if(typeof _f==='function'){" + (last ? "delete window[" + name + "];" : "")
+                + "_f(" + safePayload + ");}}}catch(e){console.error('[AcidUserscriptHttpCallbackError]',e);}";
+        }
+        return "try{var _f=window[" + name + "];if(typeof _f==='function'){"
+            + (last ? "delete window[" + name + "];" : "")
+            + "_f(" + safePayload + ");}}catch(e){console.error('[AcidUserscriptHttpCallbackError]',e);}";
     }
 
     private static String safeGetUrl(WebView webView) {
@@ -537,11 +595,40 @@ public class UserscriptHttpHandler {
         return expectedOrigin.equals(currentOrigin);
     }
 
+    private static void validateTarget(URL url, AcidHttp.UrlValidator validatorOverride) throws Exception {
+        if (validatorOverride != null) {
+            validatorOverride.validate(url);
+        } else {
+            validateAllowedHttpTarget(url);
+        }
+    }
+
+    private static String extractHostFromOrigin(String pageOrigin) {
+        if (pageOrigin == null || pageOrigin.trim().isEmpty()) return "";
+        try {
+            return new URL(pageOrigin.trim()).getHost();
+        } catch (Exception ignored) {
+            return pageOrigin.trim();
+        }
+    }
+
+    static void validateConnectPolicy(URL url, UserscriptMeta meta, String pageOrigin) throws SecurityException {
+        if (meta == null) return;
+        String targetHost = url != null ? url.getHost() : "";
+        String pageHost = extractHostFromOrigin(pageOrigin);
+        if (!meta.isConnectAllowed(targetHost, pageHost)) {
+            throw new SecurityException(
+                "Blocked GM_xmlhttpRequest to '" + targetHost
+                + "': host not allowed by @connect policy (declare '// @connect " + targetHost + "' in script header)"
+            );
+        }
+    }
+
     /**
-     * Enforces HTTP(S)-only transport and blocks SSRF attempts against the local Acid MCP control port.
+     * Enforces HTTP(S)-only transport and blocks SSRF attempts against loopback, LAN, and the local Acid MCP port.
      */
     public static void validateAllowedHttpTarget(URL url) throws SecurityException {
-        AcidHttp.validateHttpTargetForSsrf(url, false, "GM_xmlhttpRequest");
+        AcidHttp.validateHttpTargetForSsrf(url, true, "GM_xmlhttpRequest");
     }
 
     private static void stripBodyHeadersForGet(Map<String, String> headers) {

@@ -20,6 +20,7 @@ try {
   var _host = window.__acid_gm_host__;
   var _secret = /*__SAFE_SECRET__*/"";
   var _sid = /*__SAFE_SID__*/"";
+  var _dispatchKey = /*__DISPATCH_CB_KEY__*/"";
   var _stringify = JSON.stringify.bind(JSON), _parse = JSON.parse.bind(JSON);
   var _defProp = Object.defineProperty;
   var _callHost = function(act, obj) {
@@ -140,8 +141,12 @@ try {
       headers: details.headers || {}, data: null,
       timeout: details.timeout || 15000,
       responseType: details.responseType || 'text',
+      anonymous: !!details.anonymous,
       v_ua: navigator.userAgent
     };
+    if (_dispatchKey) {
+      req.dispatchCb = _dispatchKey;
+    }
     var d = details.data;
     if (typeof FormData !== 'undefined' && d instanceof FormData) d = new URLSearchParams(d).toString();
     else if (typeof URLSearchParams !== 'undefined' && d instanceof URLSearchParams) d = d.toString();
@@ -241,17 +246,19 @@ try {
       }
     } catch(e) { console.error('[AcidUserscriptHttpCallbackError]', e); }
   };
-  try {
-    var _dDesc = Object.getOwnPropertyDescriptor(window, '__acid_dispatch_http_cb');
-    if (!_dDesc || _dDesc.configurable) {
-      _defProp(window, '__acid_dispatch_http_cb', {
-        value: _dispatchHttpCb, writable: false, configurable: false, enumerable: false
-      });
-    } else if (_dDesc.writable) {
-      window.__acid_dispatch_http_cb = _dispatchHttpCb;
+  if (_dispatchKey) {
+    try {
+      var _dDesc = Object.getOwnPropertyDescriptor(window, _dispatchKey);
+      if (!_dDesc || _dDesc.configurable) {
+        _defProp(window, _dispatchKey, {
+          value: _dispatchHttpCb, writable: false, configurable: false, enumerable: false
+        });
+      } else if (_dDesc.writable) {
+        window[_dispatchKey] = _dispatchHttpCb;
+      }
+    } catch(e) {
+      try { window[_dispatchKey] = _dispatchHttpCb; } catch(e2){}
     }
-  } catch(e) {
-    try { window.__acid_dispatch_http_cb = _dispatchHttpCb; } catch(e2){}
   }
 
   // ---- GM.* promise API (filtered by @grant) ----
@@ -265,11 +272,20 @@ try {
   for (var _gi = 0; _gi < _rawGrants.length; _gi++) {
     _grantSet[_normGrant(_rawGrants[_gi])] = true;
   }
+  var _defaultSafeGrants = {
+    gm_addstyle: true,
+    gm_addelement: true,
+    gm_registermenucommand: true,
+    gm_unregistermenucommand: true
+  };
   var _isGmGranted = function() {
-    if (!_hasExplicitGrants) return true;
     for (var _i = 0; _i < arguments.length; _i++) {
       var _w = _normGrant(arguments[_i]);
-      if (_w !== 'none' && _grantSet[_w]) return true;
+      if (!_hasExplicitGrants) {
+        if (_defaultSafeGrants[_w]) return true;
+      } else if (_w !== 'none' && _grantSet[_w]) {
+        return true;
+      }
     }
     return false;
   };

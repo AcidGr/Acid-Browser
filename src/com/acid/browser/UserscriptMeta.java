@@ -41,6 +41,7 @@ public class UserscriptMeta {
     public final List<String> requires = new ArrayList<String>();
     public final List<String> resources = new ArrayList<String>();
     public final List<String> grants = new ArrayList<String>();
+    public final List<String> connects = new ArrayList<String>();
     /** {@code @unwrap}: run the body without the protective IIFE wrapper. */
     public boolean unwrap = false;
     public String author = "";
@@ -146,6 +147,8 @@ public class UserscriptMeta {
             if (!value.isEmpty()) resources.add(value);
         } else if ("grant".equals(key)) {
             if (!value.isEmpty()) grants.add(value);
+        } else if ("connect".equals(key)) {
+            if (!value.isEmpty()) connects.add(value);
         } else if ("unwrap".equals(key)) {
             unwrap = true;
         } else if ("author".equals(key)) {
@@ -181,23 +184,114 @@ public class UserscriptMeta {
     }
 
     /**
+     * Purely local page-DOM / menu APIs that never cross the native bridge or access
+     * storage, clipboard, downloads, or cross-origin HTTP. Safe as default when {@code @grant} is omitted.
+     */
+    public static boolean isLocalOnlyGrant(String api) {
+        String n = normalizeGrant(api);
+        return "gm_addstyle".equals(n)
+            || "gm_addelement".equals(n)
+            || "gm_registermenucommand".equals(n)
+            || "gm_unregistermenucommand".equals(n);
+    }
+
+    /**
+     * True when {@code api} requires authenticating across the native {@code __acid_gm_host__} bridge
+     * (and therefore embedding the per-script secret in the injected closure).
+     */
+    public static boolean isNativeBridgeGrant(String api) {
+        String n = normalizeGrant(api);
+        if (n.isEmpty() || "none".equals(n) || isLocalOnlyGrant(n)) {
+            return false;
+        }
+        return !"gm_addvaluechangelistener".equals(n)
+            && !"gm_removevaluechangelistener".equals(n);
+    }
+
+    /**
      * True when this script may use any of the given GM APIs.
      *
-     * <p>A script with no {@code @grant} line at all stays unrestricted: scripts written by
-     * the agent follow a template without one, and that legacy behaviour is kept. As soon as a
-     * script declares grants, only those APIs are available ({@code @grant none} = none).
+     * <p>When {@code @grant} is omitted (and {@code @unwrap} is not set), only local-only DOM/menu
+     * helpers ({@link #isLocalOnlyGrant}) are granted so untrusted pages cannot harvest bridge
+     * secrets from simple styling/DOM scripts. Privileged APIs such as {@code GM_xmlhttpRequest}
+     * and storage must always be declared explicitly via {@code @grant}.
      */
     public boolean isGranted(String... apis) {
         if (grants.isEmpty()) {
-            // @unwrap scripts without an explicit @grant opt out of privileged bridge APIs
-            // so secrets are never exposed to page scope and @unwrap works as authored.
-            return !unwrap;
+            if (unwrap) {
+                return false;
+            }
+            for (String api : apis) {
+                if (isLocalOnlyGrant(api)) return true;
+            }
+            return false;
         }
         for (String api : apis) {
             String want = normalizeGrant(api);
             for (String g : grants) {
                 String have = normalizeGrant(g);
                 if (!"none".equals(have) && have.equals(want)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeHost(String host) {
+        if (host == null) return "";
+        String h = host.trim().toLowerCase(java.util.Locale.ROOT);
+        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+            h = h.substring(1, h.length() - 1);
+        }
+        while (h.endsWith(".")) {
+            h = h.substring(0, h.length() - 1);
+        }
+        return h;
+    }
+
+    /**
+     * Evaluates Tampermonkey {@code @connect} domain allowlist for {@code GM_xmlhttpRequest}.
+     * When no {@code @connect} rule is declared, defaults strictly to {@code self} (same host
+     * as the active page).
+     */
+    public boolean isConnectAllowed(String targetHost, String pageHost) {
+        String normTarget = normalizeHost(targetHost);
+        if (normTarget.isEmpty()) return false;
+        String normPage = normalizeHost(pageHost);
+
+        if (connects.isEmpty()) {
+            return !normPage.isEmpty() && normTarget.equals(normPage);
+        }
+
+        for (String rule : connects) {
+            String r = rule == null ? "" : rule.trim().toLowerCase(java.util.Locale.ROOT);
+            if (r.isEmpty()) continue;
+            if ("*".equals(r)) {
+                return true;
+            }
+            if ("self".equals(r)) {
+                if (!normPage.isEmpty() && normTarget.equals(normPage)) {
+                    return true;
+                }
+                continue;
+            }
+            if (r.startsWith("*.")) {
+                r = r.substring(2);
+            }
+            String domain = normalizeHost(r);
+            if (domain.isEmpty() || domain.indexOf('*') >= 0
+                || domain.indexOf('/') >= 0 || domain.indexOf(':') >= 0) {
+                continue;
+            }
+            boolean hasWhitespace = false;
+            for (int i = 0; i < domain.length(); i++) {
+                if (Character.isWhitespace(domain.charAt(i))) {
+                    hasWhitespace = true;
+                    break;
+                }
+            }
+            if (hasWhitespace) continue;
+            if (normTarget.equals(domain) || normTarget.endsWith("." + domain)) {
+                return true;
             }
         }
         return false;

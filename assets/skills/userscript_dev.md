@@ -68,7 +68,8 @@
 | `@exclude` | 通配符 | 否 | 排除网址 |
 | `@exclude-match` | 通配符 | 否 | 排除网址，与 `@exclude` 等价 |
 | `@run-at` | 枚举 | 否 | `document-start` / `document-end` / `document-idle`，默认 `document-idle` |
-| `@grant` | API 名 | 否 | 声明使用的 GM API，可写多行 |
+| `@grant` | API 名 | 否 | 声明使用的 GM API，可写多行（不写仅开放纯本地 DOM/菜单 API） |
+| `@connect` | 域名 / `self` / `*` | 否 | `GM_xmlhttpRequest` 允许请求的域名白名单，未声明时默认仅允许当前页同域 `self` |
 | `@require` | URL | 否 | 外部依赖库，安装时自动下载并缓存 |
 | `@resource` | `名称 URL` | 否 | 静态资源，用 `GM_getResourceText(名称)` 读取 |
 | `@unwrap` | 无值 | 否 | 让脚本在页面作用域运行，不套闭包 |
@@ -94,14 +95,15 @@
 
 ## 4. `@grant` 规则
 
-- **完全不写 `@grant`**：脚本可使用全部 GM API。
+- **完全不写 `@grant`**：出于安全隔离考虑，仅提供纯本地 DOM 与菜单 API（`GM_addStyle`、`GM_addElement`、`GM_registerMenuCommand`、`GM_unregisterMenuCommand`），**不注入原生桥接密钥，也不开放特权接口**。
 - **写了任意 `@grant`**：只有声明过的 API 存在，其余为 `undefined`。`@grant none` 表示不提供任何 GM API。
-- 脚本用到的每个 API 都要声明，包括 `GM_xmlhttpRequest`。
+- 使用存储、跨域请求、剪贴板、下载、开新标签页、通知、日志或 `@resource` 等特权 API 时，**必须显式声明**对应的 `@grant`：
 
 ```javascript
 // @grant GM_getValue
 // @grant GM_setValue
 // @grant GM_xmlhttpRequest
+// @connect api.example.com
 ```
 
 ---
@@ -133,13 +135,20 @@ GM_removeValueChangeListener(id);
 
 ### 跨域请求
 
-不受 WebView CORS 限制，自动携带站点 Cookie。
+不受 WebView CORS 限制，默认携带站点 Cookie（可传 `anonymous: true` 禁用）。为防止越权跨域读取，`GM_xmlhttpRequest` 遵循 `@connect` 白名单并默认拦截本机回环及局域网地址：
+
+- **未声明 `@connect`**：默认仅允许请求当前页面同域（`self`）。
+- **声明 `@connect example.com`**：允许 `example.com` 及其子域；也可使用 `@connect self` 或 `@connect *`（仍受本机/内网 SSRF 拦截）。
 
 ```javascript
+// @grant   GM_xmlhttpRequest
+// @connect api.example.com
+
 GM_xmlhttpRequest({
     method: 'GET',
     url: 'https://api.example.com/data',
     headers: { 'X-Token': 'abc' },
+    anonymous: false,               // true 时不读取也不写入浏览器 Cookie
     timeout: 15000,
     responseType: 'json',           // text | json | blob | arraybuffer | document
     onload: function (res) {

@@ -590,6 +590,44 @@ public final class AcidHttp {
     }
 
     /**
+     * Reads a fixed {@code Content-Length} HTTP/1.1 body incrementally using a small scratch
+     * buffer (never pre-allocating {@code new byte[contentLength]}), rejecting oversized payloads
+     * before buffering and throwing {@link java.io.EOFException} on premature EOF.
+     */
+    public static byte[] readFixedLengthBody(InputStream is, int contentLength, int maxBytes) throws IOException {
+        if (is == null) {
+            throw new IOException("Fixed-length input stream is null");
+        }
+        if (contentLength < 0) {
+            throw new IOException("Invalid negative contentLength: " + contentLength);
+        }
+        if (maxBytes >= 0 && contentLength > maxBytes) {
+            throw new AcidIo.SizeLimitExceededException(
+                "Payload Too Large: Content-Length exceeds limit (" + maxBytes + " bytes)"
+            );
+        }
+        if (contentLength == 0) {
+            return new byte[0];
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(contentLength, 8192));
+        byte[] buf = new byte[8192];
+        int remaining = contentLength;
+        while (remaining > 0) {
+            int toRead = Math.min(remaining, buf.length);
+            int r = is.read(buf, 0, toRead);
+            if (r < 0) {
+                throw new java.io.EOFException(
+                    "Premature EOF while reading fixed-length body: expected "
+                    + contentLength + " bytes, got " + (contentLength - remaining)
+                );
+            }
+            baos.write(buf, 0, r);
+            remaining -= r;
+        }
+        return baos.toByteArray();
+    }
+
+    /**
      * Reads an HTTP/1.1 {@code Transfer-Encoding: chunked} body up to {@code maxBytes},
      * rejecting negative/signed chunk sizes, premature EOF, oversized payloads before buffering,
      * and reusing a single read buffer across chunks.
