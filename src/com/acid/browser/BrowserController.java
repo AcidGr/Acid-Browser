@@ -43,6 +43,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Core controller managing Tab sessions, WebView lifecycle, Mobile/Desktop identity,
@@ -185,8 +187,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     private String mLastBlockedDeepLink = "";
     private String mLastAskedAppLaunchUrl = "";
     private long mLastAskedAppLaunchTimeMs = 0L;
-    private volatile int mTriggeredDownloads = 0;
+    private final AtomicInteger mTriggeredDownloads = new AtomicInteger(0);
     private volatile String mLastTriggeredDownloadInfo = "";
+    private volatile boolean mDestroyed = false;
+    private final Object mHomeBookmarksPushLock = new Object();
+    private Future<?> mHomeBookmarksPushFuture = null;
     private View mCustomView = null;
     private WebChromeClient.CustomViewCallback mCustomViewCallback = null;
     private WindowPixelCopyCapturer mWindowPixelCopyCapturer = null;
@@ -629,6 +634,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 Canvas canvas = new Canvas(thumb);
                 float scale = Math.max((float) thumbW / w, (float) thumbH / h);
                 canvas.scale(scale, scale);
+                canvas.translate(-wv.getScrollX(), -wv.getScrollY());
                 wv.draw(canvas);
                 mActiveTab.snapshot = thumb;
             }
@@ -1778,10 +1784,11 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             return fileName + " (userscript installer)";
         }
 
-        mTriggeredDownloads++;
-        mLastTriggeredDownloadInfo = fileName + " ("
+        mTriggeredDownloads.incrementAndGet();
+        final String info = fileName + " ("
             + com.acid.browser.download.DownloadItem.formatSize(resolvedLength)
             + ", " + resolvedMime + ")";
+        mLastTriggeredDownloadInfo = info;
 
         mMainHandler.post(new Runnable() {
             @Override
@@ -1800,7 +1807,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 }
             }
         });
-        return mLastTriggeredDownloadInfo;
+        return info;
     }
 
     public static int resolveEffectiveAppLaunchPolicy(int configuredPolicy, int controlMode) {
@@ -2568,27 +2575,36 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     }
 
     public void pushBookmarksToActiveHomeTabs() {
-        if (mDataStore == null) return;
-        AcidAsync.run(new Runnable() {
-            @Override
-            public void run() {
-                if (mDataStore == null) return;
-                org.json.JSONArray arr = buildBookmarksJsonWithCachedIcons();
-                final String lang = AcidLocale.isEn() ? "en" : "zh";
-                final String js = "try{if(window.__updateAcidLanguage){window.__updateAcidLanguage('" + lang + "');}if(window.__updateAcidBookmarks){window.__updateAcidBookmarks(" + arr.toString() + ");}}catch(e){}";
-                mMainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        for (TabSession t : mTabs) {
-                            if (t != null && t.webView != null && !t.pendingLazyLoad
-                                    && isTrustedLocalHomepageFileUrl(t.url, getWorkspaceDir())) {
-                                t.webView.evaluateJavascript(js, null);
+        if (mDestroyed || mDataStore == null) return;
+        synchronized (mHomeBookmarksPushLock) {
+            if (mDestroyed) return;
+            if (mHomeBookmarksPushFuture != null) {
+                mHomeBookmarksPushFuture.cancel(true);
+                mHomeBookmarksPushFuture = null;
+            }
+            mHomeBookmarksPushFuture = AcidAsync.run(new Runnable() {
+                @Override
+                public void run() {
+                    if (mDestroyed || mDataStore == null || Thread.currentThread().isInterrupted()) return;
+                    org.json.JSONArray arr = buildBookmarksJsonWithCachedIcons();
+                    if (mDestroyed || Thread.currentThread().isInterrupted()) return;
+                    final String lang = AcidLocale.isEn() ? "en" : "zh";
+                    final String js = "try{if(window.__updateAcidLanguage){window.__updateAcidLanguage('" + lang + "');}if(window.__updateAcidBookmarks){window.__updateAcidBookmarks(" + arr.toString() + ");}}catch(e){}";
+                    mMainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (mDestroyed) return;
+                            for (TabSession t : mTabs) {
+                                if (t != null && t.webView != null && !t.pendingLazyLoad
+                                        && isTrustedLocalHomepageFileUrl(t.url, getWorkspaceDir())) {
+                                    t.webView.evaluateJavascript(js, null);
+                                }
                             }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
+        }
     }
 
     public void pushLanguageToActiveHomeTabs() {
@@ -2897,7 +2913,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
     @Override
     public int getTriggeredDownloadsCount() {
-        return mTriggeredDownloads;
+        return mTriggeredDownloads.get();
     }
 
     @Override
@@ -3338,6 +3354,13 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
 
     public void destroy() {
         flushTabSessionNow();
+        mDestroyed = true;
+        synchronized (mHomeBookmarksPushLock) {
+            if (mHomeBookmarksPushFuture != null) {
+                mHomeBookmarksPushFuture.cancel(true);
+                mHomeBookmarksPushFuture = null;
+            }
+        }
         mSuppressTabSessionPersistence = true;
         mWindowPixelCopyCapturer = null;
         mMediaPermissionCoordinator.cancelAll("destroy");

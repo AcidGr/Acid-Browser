@@ -281,7 +281,7 @@ public final class AcidDialog {
                         public void onClick(View v) {
                             AcidTheme.hideKeyboard(v);
                             boolean close = (mNegativeListener == null) || mNegativeListener.onAction(dialog);
-                            if (close) dialog.dismiss();
+                            if (close) safeDismiss(dialog, mContext);
                         }
                     }
                 );
@@ -303,7 +303,7 @@ public final class AcidDialog {
                         public void onClick(View v) {
                             AcidTheme.hideKeyboard(v);
                             boolean close = (mPositiveListener == null) || mPositiveListener.onAction(dialog);
-                            if (close) dialog.dismiss();
+                            if (close) safeDismiss(dialog, mContext);
                         }
                     }
                 );
@@ -342,6 +342,17 @@ public final class AcidDialog {
             }
         }
         return dialog;
+    }
+
+    static void safeDismiss(Dialog dialog, Context ctx) {
+        if (dialog == null) return;
+        try {
+            if (dialog.isShowing() && !isHostActivityInactive(ctx)) {
+                dialog.dismiss();
+            }
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            Log.w("AcidDialog", "Ignored dialog.dismiss() on detached host window", e);
+        }
     }
 
     private static boolean isHostActivityInactive(Context ctx) {
@@ -399,7 +410,7 @@ public final class AcidDialog {
                     if (mSingleListener != null) {
                         mSingleListener.onItemSelected(dialog, idx);
                     } else {
-                        dialog.dismiss();
+                        safeDismiss(dialog, mContext);
                     }
                 }
             });

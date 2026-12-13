@@ -322,6 +322,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testUserscriptBridgeHardening(); }
         });
 
+        // 50. Tier-1 P1 Bugs & Perf Fixes
+        run("50. Tier-1 P1 Fixes: WebDav 1xx Cap, AcidHttp Redirects, Favicon Scale, Netscape Quote Recovery, Bookmark Lock, AdBlock Linear/SafeRegex & Userscript Cache", new TestCase() {
+            @Override public void execute() throws Exception { testTier1P1BugAndPerfFixes(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -9386,6 +9391,269 @@ public final class TestRunner {
             assertTrue(!UserscriptManager.isHttpOrHttpsUrl("javascript:alert(1)"), "javascript: rejected");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(tmpDir);
+        }
+    }
+
+    private static void testTier1P1BugAndPerfFixes() throws Exception {
+        // 1. WebDavClient caps consecutive 1xx interim responses (prevents infinite SO_TIMEOUT trap)
+        final ServerSocket dav1xxServer = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+        final int dav1xxPort = dav1xxServer.getLocalPort();
+        Thread dav1xxThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Socket sock = dav1xxServer.accept();
+                    try {
+                        InputStream in = sock.getInputStream();
+                        byte[] drain = new byte[1024];
+                        in.read(drain);
+                        OutputStream out = sock.getOutputStream();
+                        for (int i = 0; i < 8; i++) {
+                            out.write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                        }
+                        out.flush();
+                    } finally {
+                        sock.close();
+                    }
+                } catch (Exception ignored) {}
+            }
+        });
+        dav1xxThread.setDaemon(true);
+        dav1xxThread.start();
+        try {
+            WebDavClient.WebDavConfig davCfg = new WebDavClient.WebDavConfig(
+                "http://127.0.0.1:" + dav1xxPort + "/dav", "", "u", "p");
+            boolean capped1xx = false;
+            try {
+                WebDavClient.testConnection(davCfg);
+            } catch (IOException ioe) {
+                capped1xx = ioe.getMessage() != null && ioe.getMessage().contains("1xx");
+            }
+            assertTrue(capped1xx, "WebDavClient rejects >5 consecutive 1xx interim responses");
+        } finally {
+            try { dav1xxServer.close(); } catch (Exception ignored) {}
+        }
+
+        // 2. AcidHttp.openConnectionWithRedirects honors maxRedirects=0 and converts POST->GET on 302/303
+        final ServerSocket redirSrv = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+        final int redirPort = redirSrv.getLocalPort();
+        final List<String> seenRequests = Collections.synchronizedList(new ArrayList<String>());
+        Thread redirThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!redirSrv.isClosed()) {
+                    try {
+                        final Socket s = redirSrv.accept();
+                        try {
+                            InputStream in = s.getInputStream();
+                            String reqLine = readHttpAsciiLine(in);
+                            boolean sawContentType = false;
+                            boolean sawContentLength = false;
+                            int contentLen = 0;
+                            String h;
+                            while ((h = readHttpAsciiLine(in)) != null && !h.isEmpty()) {
+                                String lh = h.toLowerCase(java.util.Locale.ROOT);
+                                if (lh.startsWith("content-type:")) sawContentType = true;
+                                if (lh.startsWith("content-length:")) {
+                                    sawContentLength = true;
+                                    try { contentLen = Integer.parseInt(h.substring(15).trim()); } catch (Exception ignored) {}
+                                }
+                            }
+                            for (int b = 0; b < contentLen; b++) {
+                                if (in.read() < 0) break;
+                            }
+                            seenRequests.add(reqLine + "|ct=" + sawContentType + "|cl=" + sawContentLength);
+                            OutputStream out = s.getOutputStream();
+                            if (reqLine != null && reqLine.contains("/bounce302")) {
+                                out.write(("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" + redirPort + "/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .getBytes(StandardCharsets.US_ASCII));
+                            } else {
+                                byte[] ok = "DONE".getBytes(StandardCharsets.US_ASCII);
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + ok.length + "\r\nConnection: close\r\n\r\n")
+                                    .getBytes(StandardCharsets.US_ASCII));
+                                out.write(ok);
+                            }
+                            out.flush();
+                        } finally {
+                            s.close();
+                        }
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            }
+        });
+        redirThread.setDaemon(true);
+        redirThread.start();
+        try {
+            String bounceUrl = "http://127.0.0.1:" + redirPort + "/bounce302";
+            boolean zeroBlocked = false;
+            try {
+                java.net.HttpURLConnection c0 = AcidHttp.openConnectionWithRedirects(
+                    bounceUrl, "GET", null, 3000, 3000, 0,
+                    AcidHttp.createDownloadValidator(bounceUrl),
+                    AcidHttp.SAME_ORIGIN_CREDENTIALS, null);
+                c0.disconnect();
+            } catch (IOException ioe) {
+                zeroBlocked = ioe.getMessage() != null && ioe.getMessage().contains("exceeded 0");
+            }
+            assertTrue(zeroBlocked, "maxRedirects=0 immediately rejects redirect instead of falling back to 5");
+
+            Map<String, String> postHeaders = new HashMap<String, String>();
+            postHeaders.put("Content-Type", "application/json");
+            postHeaders.put("Content-Length", "2");
+            seenRequests.clear();
+            java.net.HttpURLConnection postHop = AcidHttp.openConnectionWithRedirects(
+                bounceUrl, "POST", postHeaders, 3000, 3000, 2,
+                AcidHttp.createDownloadValidator(bounceUrl),
+                AcidHttp.SAME_ORIGIN_CREDENTIALS,
+                new AcidHttp.RedirectListener() {
+                    @Override
+                    public void onConnectionOpened(java.net.HttpURLConnection conn, URL url, Map<String, String> activeHeaders) throws IOException {
+                        if ("POST".equals(conn.getRequestMethod())) {
+                            conn.setDoOutput(true);
+                            OutputStream os = conn.getOutputStream();
+                            os.write("{}".getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                            os.close();
+                        }
+                    }
+                    @Override public void onConnectionClosing(java.net.HttpURLConnection conn) {}
+                });
+            try {
+                assertEquals(Integer.valueOf(200), Integer.valueOf(postHop.getResponseCode()),
+                    "POST->302->GET redirect completes with 200");
+            } finally {
+                postHop.disconnect();
+            }
+            assertEquals(Integer.valueOf(2), Integer.valueOf(seenRequests.size()), "Redirect followed in 2 hops");
+            assertTrue(seenRequests.get(0).startsWith("POST /bounce302"), "First hop sent POST");
+            assertTrue(seenRequests.get(1).equals("GET /final HTTP/1.1|ct=false|cl=false"),
+                "Second hop switched to GET and stripped Content-Type/Content-Length: " + seenRequests.get(1));
+        } finally {
+            try { redirSrv.close(); } catch (Exception ignored) {}
+        }
+
+        // 3. FaviconManager.computeScaledFaviconDims caps oversized favicons to 192px while preserving small ones
+        int[] smallDims = FaviconManager.computeScaledFaviconDims(64, 48, FaviconManager.MAX_FAVICON_DIM);
+        assertEquals(64, smallDims[0], "Small favicon width preserved");
+        assertEquals(48, smallDims[1], "Small favicon height preserved");
+        int[] wideDims = FaviconManager.computeScaledFaviconDims(1024, 512, FaviconManager.MAX_FAVICON_DIM);
+        assertEquals(192, wideDims[0], "Wide favicon scaled to 192");
+        assertEquals(96, wideDims[1], "Wide favicon height scaled proportionally");
+        int[] tallDims = FaviconManager.computeScaledFaviconDims(512, 1024, FaviconManager.MAX_FAVICON_DIM);
+        assertEquals(96, tallDims[0], "Tall favicon width scaled proportionally");
+        assertEquals(192, tallDims[1], "Tall favicon height scaled to 192");
+        int[] thinDims = FaviconManager.computeScaledFaviconDims(4000, 10, FaviconManager.MAX_FAVICON_DIM);
+        assertEquals(192, thinDims[0], "Thin favicon width capped");
+        assertEquals(1, thinDims[1], "Thin favicon height clamped to >=1");
+
+        // 4. NetscapeBookmarkCodec recovers when an HTML attribute quote is unclosed instead of truncating remaining bookmarks
+        String brokenHtml = "<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>\n"
+            + "<DT><A HREF=\"https://broken.example/1\" TITLE=\"unclosed>Broken</A>\n"
+            + "<DT><H3 ADD_DATE=\"1700000000\">RecoveredFolder</H3>\n"
+            + "<DL><p>\n"
+            + "<DT><A HREF=\"https://valid.example/2\" TITLE=\"a > b\">ValidTwo</A>\n"
+            + "<DT><A HREF=\"https://multi.example/3\" TITLE=\"x > y\" ICON=\"line1\nline2\">MultiLineAttr</A>\n"
+            + "</DL><p></DL><p>";
+        NetscapeBookmarkCodec.ImportParseResult parsedHtml = NetscapeBookmarkCodec.parseImportContent(brokenHtml);
+        assertTrue(parsedHtml.ok, "HTML with unclosed attribute quote still imports remaining bookmarks");
+        assertEquals(Integer.valueOf(3), Integer.valueOf(parsedHtml.items.size()),
+            "All three bookmarks (unclosed quote, normal quoted '>', and quoted '>' + multiline attr) are recovered");
+        assertEquals("https://broken.example/1", parsedHtml.items.get(0).url, "First bookmark URL matches");
+        assertEquals("https://valid.example/2", parsedHtml.items.get(1).url, "Recovered bookmark URL matches");
+        assertEquals("ValidTwo", parsedHtml.items.get(1).title, "Valid quoted '>' inside TITLE preserved");
+        assertEquals("RecoveredFolder", parsedHtml.items.get(1).folder, "Folder after malformed tag recovered");
+        assertEquals("https://multi.example/3", parsedHtml.items.get(2).url, "Multiline attr bookmark URL matches");
+        assertEquals("MultiLineAttr", parsedHtml.items.get(2).title, "Valid quoted '>' + multiline attribute preserved");
+
+        // 5. BookmarkRepository no-arg saveBookmarksToJsonFile captures live state + revision inside mFileLock
+        File bmDir = File.createTempFile("acid_t1_bm_", "_dir");
+        bmDir.delete();
+        bmDir.mkdirs();
+        try {
+            InMemoryPrefs bmPrefs = new InMemoryPrefs();
+            File bmFile = new File(bmDir, "bookmarks.json");
+            BookmarkRepository bmRepo = new BookmarkRepository(null, bmPrefs, bmFile);
+            bmRepo.addBookmark("First", "https://first.example/");
+            bmPrefs.edit().putBoolean(BookmarkRepository.PREF_BOOKMARKS_PENDING_SYNC, true).apply();
+            assertTrue(bmRepo.saveBookmarksToJsonFile(), "No-arg saveBookmarksToJsonFile succeeds");
+            String jsonText = AcidIo.readFileUtf8OrEmpty(bmFile, 64 * 1024);
+            assertTrue(jsonText.contains("https://first.example/"), "Saved JSON contains latest bookmark");
+            assertTrue(!bmPrefs.getBoolean(BookmarkRepository.PREF_BOOKMARKS_PENDING_SYNC, true),
+                "No-arg save clears pending-sync flag when revision is current");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(bmDir);
+        }
+
+        // 6. AdBlockManager linear wildcard matching & safe regex guard
+        AdBlockManager.RuleSet abPerfRs = new AdBlockManager.RuleSet();
+        assertTrue(AdBlockManager.parseRuleLine("/ads/*/banner/", abPerfRs), "Wildcard rule parsed");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(abPerfRs.wildcardPathPatterns.size()),
+            "Wildcard rule stored in linear wildcardPathPatterns, not regexPatterns");
+        assertEquals(Integer.valueOf(0), Integer.valueOf(abPerfRs.regexPatterns.size()),
+            "Wildcard rule does not compile a Pattern");
+        assertTrue(AdBlockManager.matchesWildcardSegments("/ads/v2/banner/top.js", abPerfRs.wildcardPathPatterns.get(0)),
+            "Wildcard segments match ordered substrings");
+        assertTrue(!AdBlockManager.matchesWildcardSegments("/banner/ads/", abPerfRs.wildcardPathPatterns.get(0)),
+            "Wildcard segments preserve segment order");
+        assertTrue(!AdBlockManager.parseRuleLine("/*", abPerfRs), "Degenerate /* rule rejected");
+        assertTrue(!AdBlockManager.parseRuleLine("/*/", abPerfRs), "Degenerate /*/ rule rejected");
+        assertTrue(!AdBlockManager.parseRuleLine("/*/*/", abPerfRs), "Degenerate /*/*/ rule rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("(a+)+$"), "Nested quantifier (a+)+ rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("([a-z]+)*b"), "Nested quantifier ([a-z]+)* rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("(a+){2,10}"), "Nested brace quantifier rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("((a+)|b)*"), "Transitive nested quantifier rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("(?=foo)bar"), "Lookahead rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("(a)\\1"), "Backreference rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("a??"), "Stacked ?? rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("a*??"), "Stacked *?? rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("a?+"), "Possessive/stacked ?+ rejected");
+        assertTrue(!AdBlockManager.isSafeRegexPattern("(?:a+)+"), "Non-capturing nested quantifier rejected");
+        assertTrue(AdBlockManager.isSafeRegexPattern("(?:foo|bar)+"), "Safe non-capturing quantified group accepted");
+        assertTrue(AdBlockManager.isSafeRegexPattern("^https?:\\/\\/ad[0-9]+\\.tracker\\.test\\/.*?$"),
+            "Benign regex with non-greedy quantifier accepted");
+        assertTrue(!AdBlockManager.parseRuleLine("/(a+)+$/", abPerfRs), "parseRuleLine rejects ReDoS regex");
+
+        AdBlockManager.RuleSet capRs = new AdBlockManager.RuleSet();
+        for (int ri = 0; ri < AdBlockManager.MAX_REGEX_RULES + 5; ri++) {
+            boolean accepted = AdBlockManager.parseRuleLine("/^https?:\\/\\/t" + ri + "\\.example\\//", capRs);
+            if (ri < AdBlockManager.MAX_REGEX_RULES) {
+                assertTrue(accepted, "Regex rule within MAX_REGEX_RULES accepted");
+            } else {
+                assertTrue(!accepted, "Regex rule beyond MAX_REGEX_RULES rejected");
+            }
+        }
+        assertEquals(Integer.valueOf(AdBlockManager.MAX_REGEX_RULES), Integer.valueOf(capRs.regexPatterns.size()),
+            "Regex count capped at MAX_REGEX_RULES");
+
+        // 7. UserscriptManager updates warm cache in-place on install / toggle / delete without triggering false sync
+        File usWs = File.createTempFile("acid_t1_us_", "_dir");
+        usWs.delete();
+        usWs.mkdirs();
+        try {
+            UserscriptManager mgr = new UserscriptManager(usWs);
+            assertEquals(Integer.valueOf(0), Integer.valueOf(mgr.getScripts().size()), "Initial cache warmed empty");
+            String srcA = "// ==UserScript==\n// @name A\n// @match https://a.test/*\n// ==/UserScript==\nconsole.log(1);\n";
+            assertEquals(null, mgr.installUserscript("a.user.js", srcA), "installUserscript succeeds");
+            List<UserscriptMeta> afterInstall = mgr.getScripts();
+            assertEquals(Integer.valueOf(1), Integer.valueOf(afterInstall.size()), "Warm cache updated on install");
+            assertTrue(afterInstall.get(0).enabled, "Installed script enabled");
+
+            final int[] syncCallbacks = new int[]{0};
+            mgr.syncFromDiskIfChangedAsync(new Runnable() {
+                @Override public void run() { syncCallbacks[0]++; }
+            });
+            Thread.sleep(150L);
+            assertEquals(Integer.valueOf(0), Integer.valueOf(syncCallbacks[0]),
+                "Fingerprint updated in-place after install so async sync finds no drift");
+
+            assertTrue(mgr.setScriptEnabled("a.user.js", false), "setScriptEnabled(false) succeeds");
+            assertTrue(!mgr.getScripts().get(0).enabled, "Warm cache reflects disabled state");
+            assertTrue(mgr.deleteUserscript("a.user.js"), "deleteUserscript succeeds");
+            assertEquals(Integer.valueOf(0), Integer.valueOf(mgr.getScripts().size()), "Warm cache reflects delete");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(usWs);
         }
     }
 }

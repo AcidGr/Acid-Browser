@@ -267,16 +267,20 @@ public class BookmarkRepository {
     }
 
     public boolean saveBookmarksToJsonFile(JSONArray cachedArr, long expectedRevision) {
-        File file = mBookmarksJsonFile;
-        if (file == null) return false;
-        JSONArray arr = cachedArr;
-        if (arr == null) {
-            arr = encodeBookmarksArray(loadBookmarksInternal(false));
-        }
         synchronized (mFileLock) {
-            file = mBookmarksJsonFile;
+            File file = mBookmarksJsonFile;
             if (file == null) return false;
-            if (expectedRevision > 0 && expectedRevision < mBookmarksRevision.get()) {
+            JSONArray arr = cachedArr;
+            long effectiveRevision = expectedRevision;
+            if (arr == null) {
+                List<BrowserDataStore.EntryItem> current;
+                synchronized (this) {
+                    current = loadBookmarksInternal(false);
+                    effectiveRevision = mBookmarksRevision.get();
+                }
+                arr = encodeBookmarksArray(current);
+            }
+            if (effectiveRevision > 0 && effectiveRevision < mBookmarksRevision.get()) {
                 return false;
             }
             try {
@@ -289,7 +293,7 @@ public class BookmarkRepository {
                 AcidIo.writeFileUtf8(file, formatted);
                 mLastSyncedJson = formatted.trim();
                 synchronized (this) {
-                    if (expectedRevision <= 0 || expectedRevision == mBookmarksRevision.get()) {
+                    if (effectiveRevision <= 0 || effectiveRevision == mBookmarksRevision.get()) {
                         prefs().edit().putBoolean(PREF_BOOKMARKS_PENDING_SYNC, false).apply();
                     }
                 }

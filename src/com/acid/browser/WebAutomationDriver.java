@@ -312,7 +312,7 @@ public class WebAutomationDriver {
      */
     private static final String INTERACTION_PROBE_JS =
         "(function(){\n" +
-        "  if (window.__acidHasClickListener || typeof WeakMap === 'undefined' || typeof Set === 'undefined' || typeof EventTarget === 'undefined') return;\n" +
+        "  if (window.__acidHasClickListener || typeof WeakMap === 'undefined' || typeof Map === 'undefined' || typeof EventTarget === 'undefined') return;\n" +
         "  var proto = EventTarget.prototype;\n" +
         "  if (!proto || typeof proto.addEventListener !== 'function') return;\n" +
         "  var origAdd = proto.addEventListener;\n" +
@@ -327,13 +327,52 @@ public class WebAutomationDriver {
         "    var capture = opts === true || !!(opts && typeof opts === 'object' && opts.capture);\n" +
         "    return !capture;\n" +
         "  }\n" +
+        "  function removeEntry(el, type, fn) {\n" +
+        "    var perType = el ? map.get(el) : null;\n" +
+        "    if (!perType || !perType[type]) return;\n" +
+        "    var meta = perType[type].get(fn);\n" +
+        "    if (!perType[type].delete(fn)) return;\n" +
+        "    if (meta) {\n" +
+        "      if (meta.onceCb && typeof origRem === 'function') {\n" +
+        "        try { origRem.call(el, type, meta.onceCb, { capture: false }); } catch (ignored) {}\n" +
+        "      }\n" +
+        "      if (meta.signal && meta.abortCb && typeof origRem === 'function') {\n" +
+        "        try { origRem.call(meta.signal, 'abort', meta.abortCb, { capture: false }); } catch (ignored) {}\n" +
+        "      }\n" +
+        "    }\n" +
+        "    if (perType[type].size === 0) delete perType[type];\n" +
+        "    if (Object.keys(perType).length === 0) map.delete(el);\n" +
+        "  }\n" +
         "  proto.addEventListener = function(type, fn, opts) {\n" +
         "    try {\n" +
         "      if (isTapType(type) && isTrackable(this, fn, opts)) {\n" +
+        "        var optObj = (opts && typeof opts === 'object') ? opts : null;\n" +
+        "        var sig = optObj && optObj.signal ? optObj.signal : null;\n" +
+        "        if (sig && sig.aborted) {\n" +
+        "          return origAdd.apply(this, arguments);\n" +
+        "        }\n" +
         "        var perType = map.get(this);\n" +
         "        if (!perType) { perType = Object.create(null); map.set(this, perType); }\n" +
-        "        if (!perType[type]) perType[type] = new Set();\n" +
-        "        perType[type].add(fn);\n" +
+        "        if (!perType[type]) perType[type] = new Map();\n" +
+        "        if (!perType[type].has(fn)) {\n" +
+        "          var self = this;\n" +
+        "          var meta = null;\n" +
+        "          if (optObj && optObj.once) {\n" +
+        "            var onceCb = function() { removeEntry(self, type, fn); };\n" +
+        "            meta = meta || {};\n" +
+        "            meta.onceCb = onceCb;\n" +
+        "            var onceOpts = sig ? { once: true, passive: true, signal: sig } : { once: true, passive: true };\n" +
+        "            origAdd.call(self, type, onceCb, onceOpts);\n" +
+        "          }\n" +
+        "          if (sig) {\n" +
+        "            var abortCb = function() { removeEntry(self, type, fn); };\n" +
+        "            meta = meta || {};\n" +
+        "            meta.signal = sig;\n" +
+        "            meta.abortCb = abortCb;\n" +
+        "            origAdd.call(sig, 'abort', abortCb, { once: true });\n" +
+        "          }\n" +
+        "          perType[type].set(fn, meta);\n" +
+        "        }\n" +
         "      }\n" +
         "    } catch (ignored) {}\n" +
         "    return origAdd.apply(this, arguments);\n" +
@@ -343,12 +382,7 @@ public class WebAutomationDriver {
         "      try {\n" +
         "        var capture = opts === true || !!(opts && typeof opts === 'object' && opts.capture);\n" +
         "        if (!capture && isTapType(type) && this && this.nodeType === 1) {\n" +
-        "          var perType = map.get(this);\n" +
-        "          if (perType && perType[type]) {\n" +
-        "            perType[type].delete(fn);\n" +
-        "            if (perType[type].size === 0) delete perType[type];\n" +
-        "            if (Object.keys(perType).length === 0) map.delete(this);\n" +
-        "          }\n" +
+        "          removeEntry(this, type, fn);\n" +
         "        }\n" +
         "      } catch (ignored) {}\n" +
         "      return origRem.apply(this, arguments);\n" +

@@ -180,7 +180,7 @@ public final class AcidDialogs {
     }
 
     public static Dialog chooseSingle(
-        Context ctx,
+        final Context ctx,
         boolean dark,
         String title,
         String[] items,
@@ -192,7 +192,7 @@ public final class AcidDialogs {
             .setSingleChoiceItems(items, checkedIndex, new AcidDialog.OnSingleChoiceListener() {
                 @Override
                 public void onItemSelected(Dialog dialog, int which) {
-                    dialog.dismiss();
+                    AcidDialog.safeDismiss(dialog, ctx);
                     if (callback != null) callback.onSelected(which);
                 }
             })

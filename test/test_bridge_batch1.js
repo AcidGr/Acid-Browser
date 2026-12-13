@@ -1642,4 +1642,106 @@ console.log('✓ Case 37: Non-semantic wrapper pruning drops duplicate shells wh
 }
 console.log('✓ Case 38: Empty anchor shells without label or valid href are dropped');
 
-console.log('\n[TestBridgeBatch1] All 38 Batch-1/Batch-2/Bridge-V2 JS regression checks PASSED!\n');
+// Case 39: INTERACTION_PROBE_JS cleans up { once: true } (even with stopImmediatePropagation), removeEventListener, and { signal } abort
+{
+    const driverJava = fs.readFileSync('src/com/acid/browser/WebAutomationDriver.java', 'utf8');
+    const probeMatch = driverJava.match(/private static final String INTERACTION_PROBE_JS =\s*([\s\S]*?);\n\n\s*static String getInteractionProbeJsForTest/);
+    assert.ok(probeMatch, 'Extracted INTERACTION_PROBE_JS literal from WebAutomationDriver.java');
+    const probeJs = eval(probeMatch[1]);
+
+    class MockEventTarget {
+        constructor() {
+            this.nodeType = 1;
+            this.tagName = 'DIV';
+            this._listeners = Object.create(null);
+        }
+        addEventListener(type, fn, opts) {
+            const capture = opts === true || !!(opts && typeof opts === 'object' && opts.capture);
+            const once = !!(opts && typeof opts === 'object' && opts.once);
+            const signal = (opts && typeof opts === 'object') ? opts.signal : null;
+            if (signal && signal.aborted) return;
+            const list = this._listeners[type] || (this._listeners[type] = []);
+            if (list.some(item => item.fn === fn && item.capture === capture)) return;
+            const rec = { fn, capture, once };
+            list.push(rec);
+            if (signal) {
+                signal.addEventListener('abort', () => this.removeEventListener(type, fn, opts), { once: true });
+            }
+        }
+        removeEventListener(type, fn, opts) {
+            const capture = opts === true || !!(opts && typeof opts === 'object' && opts.capture);
+            const list = this._listeners[type];
+            if (!list) return;
+            this._listeners[type] = list.filter(item => !(item.fn === fn && item.capture === capture));
+        }
+        dispatchEvent(evt) {
+            const list = (this._listeners[evt.type] || []).slice();
+            let stoppedImmediate = false;
+            evt.stopImmediatePropagation = () => { stoppedImmediate = true; };
+            for (const item of list) {
+                if (item.once) {
+                    this.removeEventListener(evt.type, item.fn, { capture: item.capture });
+                }
+                item.fn.call(this, evt);
+                if (stoppedImmediate) break;
+            }
+            return true;
+        }
+    }
+    class MockAbortController {
+        constructor() {
+            const sig = new MockEventTarget();
+            sig.aborted = false;
+            this.signal = sig;
+        }
+        abort() {
+            if (this.signal.aborted) return;
+            this.signal.aborted = true;
+            this.signal.dispatchEvent({ type: 'abort' });
+        }
+    }
+
+    const prevEventTarget = global.EventTarget;
+    const prevProbe = global.__acidHasClickListener;
+    global.EventTarget = MockEventTarget;
+    delete global.__acidHasClickListener;
+    try {
+        eval(probeJs);
+        assert.strictEqual(typeof global.__acidHasClickListener, 'function', 'INTERACTION_PROBE_JS defines __acidHasClickListener');
+
+        // 1. { once: true } clears after first dispatch even if fn calls stopImmediatePropagation()
+        const onceEl = new MockEventTarget();
+        let onceHits = 0;
+        onceEl.addEventListener('click', function (e) { onceHits++; e.stopImmediatePropagation(); }, { once: true });
+        assert.strictEqual(global.__acidHasClickListener(onceEl), true, '{ once: true } listener tracked before click');
+        onceEl.dispatchEvent({ type: 'click' });
+        assert.strictEqual(onceHits, 1, '{ once: true } listener invoked once');
+        assert.strictEqual(global.__acidHasClickListener(onceEl), false, '{ once: true } listener removed after dispatch');
+
+        // 2. Early removeEventListener on { once: true } cleans up
+        const earlyEl = new MockEventTarget();
+        const earlyFn = function () {};
+        earlyEl.addEventListener('touchend', earlyFn, { once: true });
+        assert.strictEqual(global.__acidHasClickListener(earlyEl), true);
+        earlyEl.removeEventListener('touchend', earlyFn);
+        assert.strictEqual(global.__acidHasClickListener(earlyEl), false, 'Early removeEventListener prunes { once: true } listener');
+
+        // 3. { signal } cleans up on abort() and ignores already-aborted signal
+        const ac = new MockAbortController();
+        const sigEl = new MockEventTarget();
+        sigEl.addEventListener('pointerup', function () {}, { signal: ac.signal });
+        assert.strictEqual(global.__acidHasClickListener(sigEl), true, '{ signal } listener tracked before abort');
+        ac.abort();
+        assert.strictEqual(global.__acidHasClickListener(sigEl), false, '{ signal } listener pruned on abort()');
+        sigEl.addEventListener('click', function () {}, { signal: ac.signal });
+        assert.strictEqual(global.__acidHasClickListener(sigEl), false, 'Already-aborted signal is not tracked');
+    } finally {
+        if (prevEventTarget === undefined) delete global.EventTarget;
+        else global.EventTarget = prevEventTarget;
+        if (prevProbe === undefined) delete global.__acidHasClickListener;
+        else global.__acidHasClickListener = prevProbe;
+    }
+}
+console.log('✓ Case 39: INTERACTION_PROBE_JS cleans up { once: true }, removeEventListener, and { signal } listeners');
+
+console.log('\n[TestBridgeBatch1] All 39 Batch-1/Batch-2/Bridge-V2 JS regression checks PASSED!\n');

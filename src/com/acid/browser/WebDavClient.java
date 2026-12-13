@@ -799,6 +799,8 @@ public final class WebDavClient {
     private static WebDavResponse readHttpResponse(BufferedInputStream in) throws IOException {
         int statusCode;
         Map<String, String> respHeaders;
+        final int maxInterimResponses = 5;
+        int interimCount = 0;
 
         while (true) {
             String headerBlock = readHeaderBlock(in);
@@ -821,6 +823,10 @@ public final class WebDavClient {
                 }
             }
             if (statusCode >= 100 && statusCode < 200) {
+                interimCount++;
+                if (interimCount > maxInterimResponses) {
+                    throw new IOException("Too many 1xx interim HTTP responses from WebDAV server");
+                }
                 // Skip interim 100-Continue headers and read final response
                 continue;
             }

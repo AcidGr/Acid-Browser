@@ -605,14 +605,32 @@ public final class NetscapeBookmarkCodec {
         return next <= ' ' || next == '>' || next == '/';
     }
 
+    private static boolean isNetscapeStructuralTagAt(String html, int index) {
+        return matchesTagPrefix(html, index, "/a")
+            || matchesTagPrefix(html, index, "/h3")
+            || matchesTagPrefix(html, index, "dt")
+            || matchesTagPrefix(html, index, "dl")
+            || matchesTagPrefix(html, index, "/dl")
+            || matchesTagPrefix(html, index, "h3")
+            || matchesTagPrefix(html, index, "a");
+    }
+
     private static int findTagEndQuoteAware(String html, int from) {
         int len = html.length();
         char quote = 0;
+        int firstFallbackGt = -1;
         for (int i = from; i < len; i++) {
             char c = html.charAt(i);
             if (quote != 0) {
                 if (c == quote) {
                     quote = 0;
+                    firstFallbackGt = -1;
+                } else if (c == '>' && firstFallbackGt < 0) {
+                    firstFallbackGt = i;
+                } else if (firstFallbackGt >= 0
+                        && (c == '\n' || c == '\r' || (c == '<' && isNetscapeStructuralTagAt(html, i)))) {
+                    // Unclosed quote already passed '>' and ran into a new line or structural tag.
+                    return firstFallbackGt;
                 }
             } else {
                 if (c == '"' || c == '\'') {
@@ -622,7 +640,7 @@ public final class NetscapeBookmarkCodec {
                 }
             }
         }
-        return -1;
+        return quote != 0 ? firstFallbackGt : -1;
     }
 
     private static int findClosingH3OrBoundary(String html, int from) {

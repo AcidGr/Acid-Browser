@@ -606,10 +606,17 @@ public final class FaviconManager {
         if (host.isEmpty()) return;
 
         final int startGen = mCacheGeneration.get();
+        int[] dims = computeScaledFaviconDims(icon.getWidth(), icon.getHeight(), MAX_FAVICON_DIM);
+        if (dims[0] <= 0 || dims[1] <= 0) return;
+
         Bitmap copy = null;
         try {
-            Bitmap.Config cfg = icon.getConfig() != null ? icon.getConfig() : Bitmap.Config.ARGB_8888;
-            copy = icon.copy(cfg, false);
+            if (dims[0] < icon.getWidth() || dims[1] < icon.getHeight()) {
+                copy = Bitmap.createScaledBitmap(icon, dims[0], dims[1], true);
+            } else {
+                Bitmap.Config cfg = icon.getConfig() != null ? icon.getConfig() : Bitmap.Config.ARGB_8888;
+                copy = icon.copy(cfg, false);
+            }
         } catch (Throwable ignored) {}
         if (copy == null || copy.isRecycled()) {
             return;
@@ -871,6 +878,23 @@ public final class FaviconManager {
         }
     }
 
+    static final int MAX_FAVICON_DIM = 192;
+
+    static int[] computeScaledFaviconDims(int width, int height, int maxEdge) {
+        if (width <= 0 || height <= 0 || maxEdge <= 0) {
+            return new int[]{0, 0};
+        }
+        int largest = Math.max(width, height);
+        if (largest <= maxEdge) {
+            return new int[]{width, height};
+        }
+        float scale = (float) maxEdge / (float) largest;
+        return new int[]{
+            Math.max(1, Math.round(width * scale)),
+            Math.max(1, Math.round(height * scale))
+        };
+    }
+
     public static Bitmap decodeFaviconBitmap(byte[] b) {
         if (b == null || b.length < 32 || isSvgFaviconBytes(b)) return null;
         try {
@@ -883,7 +907,7 @@ public final class FaviconManager {
             }
             int sampleSize = 1;
             int maxEdge = Math.max(boundsOpts.outWidth, boundsOpts.outHeight);
-            while (maxEdge / sampleSize > 192) {
+            while (maxEdge / sampleSize > MAX_FAVICON_DIM) {
                 sampleSize *= 2;
             }
             BitmapFactory.Options opts = new BitmapFactory.Options();

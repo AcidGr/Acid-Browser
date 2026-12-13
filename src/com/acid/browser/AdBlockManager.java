@@ -70,12 +70,15 @@ public class AdBlockManager {
         }
     }
 
+    static final int MAX_REGEX_RULES = 200;
+
     static final class RuleSet {
         final Set<String> blockedDomains = new HashSet<String>();
         final Set<String> whiteListDomains = new HashSet<String>();
         final Map<String, List<String>> domainBlockedPaths = new HashMap<String, List<String>>();
         final Map<String, List<String>> domainWhiteListPaths = new HashMap<String, List<String>>();
         final List<String> pathPatterns = new ArrayList<String>();
+        final List<String[]> wildcardPathPatterns = new ArrayList<String[]>();
         final List<java.util.regex.Pattern> regexPatterns = new ArrayList<java.util.regex.Pattern>();
         final Map<String, List<String>> domainElementHiding = new HashMap<String, List<String>>();
         final List<String> globalElementHiding = new ArrayList<String>();
@@ -519,7 +522,7 @@ public class AdBlockManager {
             if (line.endsWith("/")) {
                 String inner = line.substring(1, line.length() - 1);
                 if (looksLikeRegexPattern(inner)) {
-                    if (inner.length() > 256) {
+                    if (out.regexPatterns.size() >= MAX_REGEX_RULES || !isSafeRegexPattern(inner)) {
                         return false;
                     }
                     try {
@@ -534,9 +537,9 @@ public class AdBlockManager {
                 return false;
             }
             if (line.contains("*")) {
-                java.util.regex.Pattern wcPat = compileWildcardPathPattern(line);
-                if (wcPat != null) {
-                    out.regexPatterns.add(wcPat);
+                String[] segments = parseWildcardPathSegments(line);
+                if (segments != null) {
+                    out.wildcardPathPatterns.add(segments);
                     return true;
                 }
                 return false;
@@ -737,30 +740,154 @@ public class AdBlockManager {
         return false;
     }
 
-    private static java.util.regex.Pattern compileWildcardPathPattern(String rule) {
-        if (rule == null || rule.length() > 256) return null;
-        try {
-            StringBuilder regex = new StringBuilder();
-            StringBuilder literal = new StringBuilder();
-            for (int i = 0; i < rule.length(); i++) {
-                char c = rule.charAt(i);
-                if (c == '*') {
-                    if (literal.length() > 0) {
-                        regex.append(java.util.regex.Pattern.quote(literal.toString()));
-                        literal.setLength(0);
+    static boolean isSafeRegexPattern(String inner) {
+        if (inner == null || inner.isEmpty() || inner.length() > 256) return false;
+        final int maxParenDepth = 12;
+        boolean[] groupHasQuantifier = new boolean[maxParenDepth + 1];
+        int depth = 0;
+        boolean inClass = false;
+        // 0 = none, 1 = quantifier (*, +, {m,n}), 2 = optional/lazy '?'
+        int quantState = 0;
+        int len = inner.length();
+        for (int i = 0; i < len; i++) {
+            char c = inner.charAt(i);
+            if (c == '\\') {
+                if (i + 1 >= len) return false;
+                char next = inner.charAt(i + 1);
+                if (!inClass && next >= '1' && next <= '9') {
+                    return false; // Reject backreferences
+                }
+                i++;
+                quantState = 0;
+                continue;
+            }
+            if (inClass) {
+                if (c == ']') {
+                    inClass = false;
+                    quantState = 0;
+                }
+                continue;
+            }
+            if (c == '[') {
+                inClass = true;
+                quantState = 0;
+                continue;
+            }
+            if (c == '(') {
+                if (i + 1 < len && inner.charAt(i + 1) == '?') {
+                    if (i + 2 < len) {
+                        char q2 = inner.charAt(i + 2);
+                        if (q2 == '=' || q2 == '!') {
+                            return false; // Reject lookaheads
+                        }
+                        if (q2 == '<' && i + 3 < len) {
+                            char q3 = inner.charAt(i + 3);
+                            if (q3 == '=' || q3 == '!') {
+                                return false; // Reject lookbehinds
+                            }
+                        }
                     }
-                    regex.append(".*");
-                } else {
-                    literal.append(c);
+                    i++; // Skip '?' group prefix (e.g. (?:...) or (?i)) so it is not parsed as postfix '?'
+                }
+                depth++;
+                if (depth > maxParenDepth) return false;
+                groupHasQuantifier[depth] = false;
+                quantState = 0;
+                continue;
+            }
+            if (c == ')') {
+                if (depth == 0) return false;
+                boolean innerQuantified = groupHasQuantifier[depth];
+                depth--;
+                if (innerQuantified) {
+                    groupHasQuantifier[depth] = true;
+                }
+                if (i + 1 < len) {
+                    char next = inner.charAt(i + 1);
+                    if (innerQuantified && (next == '*' || next == '+' || next == '{')) {
+                        return false; // Reject nested quantifiers such as (a+)+ or ([a-z]+)*
+                    }
+                }
+                quantState = 0;
+                continue;
+            }
+            if (c == '*' || c == '+') {
+                if (quantState != 0) return false;
+                groupHasQuantifier[depth] = true;
+                quantState = 1;
+                continue;
+            }
+            if (c == '{') {
+                int close = inner.indexOf('}', i + 1);
+                if (close > i + 1) {
+                    boolean looksLikeBraceQuant = true;
+                    for (int k = i + 1; k < close; k++) {
+                        char kc = inner.charAt(k);
+                        if (!((kc >= '0' && kc <= '9') || kc == ',')) {
+                            looksLikeBraceQuant = false;
+                            break;
+                        }
+                    }
+                    if (looksLikeBraceQuant) {
+                        if (quantState != 0) return false;
+                        groupHasQuantifier[depth] = true;
+                        quantState = 1;
+                        i = close;
+                        continue;
+                    }
+                }
+                quantState = 0;
+                continue;
+            }
+            if (c == '?') {
+                if (quantState == 2) return false; // Reject stacked ?? / *??
+                quantState = 2;
+                continue;
+            }
+            quantState = 0;
+        }
+        return !inClass && depth == 0;
+    }
+
+    static String[] parseWildcardPathSegments(String rule) {
+        if (rule == null || rule.length() > 256) return null;
+        String lower = rule.toLowerCase(Locale.ROOT);
+        List<String> parts = new ArrayList<String>();
+        int start = 0;
+        for (int i = 0; i <= lower.length(); i++) {
+            if (i == lower.length() || lower.charAt(i) == '*') {
+                if (i > start) {
+                    parts.add(lower.substring(start, i));
+                }
+                start = i + 1;
+            }
+        }
+        if (parts.isEmpty()) return null;
+        boolean hasMeaningfulChar = false;
+        for (int i = 0; i < parts.size() && !hasMeaningfulChar; i++) {
+            String part = parts.get(i);
+            for (int j = 0; j < part.length(); j++) {
+                if (part.charAt(j) != '/') {
+                    hasMeaningfulChar = true;
+                    break;
                 }
             }
-            if (literal.length() > 0) {
-                regex.append(java.util.regex.Pattern.quote(literal.toString()));
-            }
-            return java.util.regex.Pattern.compile(regex.toString(), java.util.regex.Pattern.CASE_INSENSITIVE);
-        } catch (Exception ignored) {
-            return null;
         }
+        if (!hasMeaningfulChar) {
+            return null; // Avoid degenerate wildcards such as /* or /*/ matching every path
+        }
+        return parts.toArray(new String[parts.size()]);
+    }
+
+    static boolean matchesWildcardSegments(String text, String[] segments) {
+        if (text == null || segments == null || segments.length == 0) return false;
+        int pos = 0;
+        for (int i = 0; i < segments.length; i++) {
+            int found = text.indexOf(segments[i], pos);
+            if (found < 0) return false;
+            pos = found + segments[i].length();
+        }
+        return true;
     }
 
     private static boolean isAsciiLowerTwoLetters(String s) {
@@ -850,9 +977,10 @@ public class AdBlockManager {
             return true;
         }
 
-        // 4. Global URL path patterns & ABP regex patterns
+        // 4. Global URL path patterns, linear wildcard path rules & ABP regex patterns
         List<String> patterns = rules.pathPatterns;
-        if (!patterns.isEmpty()) {
+        List<String[]> wildcards = rules.wildcardPathPatterns;
+        if (!patterns.isEmpty() || !wildcards.isEmpty()) {
             if (uriAndPath[1] == null) {
                 if (uriAndPath[0] == null) {
                     uriAndPath[0] = uri.toString();
@@ -862,6 +990,11 @@ public class AdBlockManager {
             String pathAndQuery = uriAndPath[1];
             for (int i = 0; i < patterns.size(); i++) {
                 if (pathAndQuery.contains(patterns.get(i))) {
+                    return true;
+                }
+            }
+            for (int i = 0; i < wildcards.size(); i++) {
+                if (matchesWildcardSegments(pathAndQuery, wildcards.get(i))) {
                     return true;
                 }
             }

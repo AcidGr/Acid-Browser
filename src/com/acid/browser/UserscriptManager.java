@@ -63,6 +63,17 @@ public class UserscriptManager {
     private final List<UserscriptMeta> mScripts = new ArrayList<UserscriptMeta>();
     private boolean mCacheLoaded = false;
     private String mCacheDirFingerprint = "";
+    private long mCacheMutationGen = 0L;
+
+    private static final class DiskSnapshot {
+        final List<UserscriptMeta> scripts;
+        final String fingerprint;
+
+        DiskSnapshot(List<UserscriptMeta> scripts, String fingerprint) {
+            this.scripts = scripts;
+            this.fingerprint = fingerprint;
+        }
+    }
 
     public UserscriptManager(Context context) {
         mContext = context.getApplicationContext();
@@ -373,19 +384,95 @@ public class UserscriptManager {
     /** Drops the parsed cache so the next injection re-reads the directory. */
     public void invalidateCache() {
         synchronized (mScripts) {
+            mCacheMutationGen++;
             mCacheLoaded = false;
         }
     }
 
     /**
      * Reloads persistent {@code GM_*} storage and drops the parsed script cache so backup/sync
-     * restorations take effect immediately without restarting the browser.
+     * restorations take effect immediately without restarting the browser, pre-warming off-thread.
      */
     public void reloadFromDisk() {
         if (mStorage != null) {
             mStorage.load();
         }
         invalidateCache();
+        syncFromDiskIfChangedAsync(null);
+    }
+
+    private void upsertCachedScript(UserscriptMeta savedMeta) {
+        if (savedMeta == null) {
+            invalidateCache();
+            return;
+        }
+        mutateWarmCache(savedMeta.fileName, savedMeta);
+    }
+
+    private void removeCachedScript(String fileName) {
+        if (fileName == null || fileName.isEmpty()) {
+            invalidateCache();
+            return;
+        }
+        mutateWarmCache(fileName, null);
+    }
+
+    private void mutateWarmCache(String fileName, UserscriptMeta replacement) {
+        // Compute directory fingerprint before acquiring mScripts so no disk I/O runs under the monitor.
+        String updatedFp = computeDirFingerprint();
+        boolean warmNeeded;
+        synchronized (mScripts) {
+            mCacheMutationGen++;
+            if (mCacheLoaded) {
+                for (int i = mScripts.size() - 1; i >= 0; i--) {
+                    if (fileName.equals(mScripts.get(i).fileName)) {
+                        mScripts.remove(i);
+                    }
+                }
+                if (replacement != null) {
+                    mScripts.add(replacement);
+                    sortScripts(mScripts);
+                }
+                mCacheDirFingerprint = updatedFp;
+                warmNeeded = false;
+            } else {
+                warmNeeded = true;
+            }
+        }
+        if (warmNeeded) {
+            syncFromDiskIfChangedAsync(null);
+        }
+    }
+
+    private void applySnapshotLocked(DiskSnapshot snap) {
+        mScripts.clear();
+        mScripts.addAll(snap.scripts);
+        mCacheDirFingerprint = snap.fingerprint;
+        mCacheLoaded = true;
+    }
+
+    private static void sortScripts(List<UserscriptMeta> list) {
+        Collections.sort(list, new Comparator<UserscriptMeta>() {
+            @Override
+            public int compare(UserscriptMeta a, UserscriptMeta b) {
+                return a.fileName.compareTo(b.fileName);
+            }
+        });
+    }
+
+    private DiskSnapshot readScriptsFromDisk() {
+        List<UserscriptMeta> parsed = new ArrayList<UserscriptMeta>();
+        File[] files = mUserscriptsDir != null ? mUserscriptsDir.listFiles() : null;
+        if (files != null) {
+            for (File f : files) {
+                if (!f.isFile() || !f.getName().endsWith(".js")) continue;
+                String code = AcidIo.readFileUtf8OrEmpty(f, MAX_SCRIPT_BYTES);
+                if (code.isEmpty()) continue;
+                parsed.add(UserscriptMeta.parse(f.getName(), code));
+            }
+        }
+        sortScripts(parsed);
+        return new DiskSnapshot(parsed, buildDirFingerprint(files));
     }
 
     private static String buildDirFingerprint(File[] files) {
@@ -425,15 +512,27 @@ public class UserscriptManager {
             new AcidAsync.Task<Boolean>() {
                 @Override
                 public Boolean execute() {
-                    String currentFp = computeDirFingerprint();
-                    synchronized (mScripts) {
-                        if (mCacheLoaded && currentFp.equals(mCacheDirFingerprint)) {
-                            return Boolean.FALSE;
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        String currentFp = computeDirFingerprint();
+                        long startGen;
+                        synchronized (mScripts) {
+                            if (attempt == 0 && mCacheLoaded && currentFp.equals(mCacheDirFingerprint)) {
+                                return Boolean.FALSE;
+                            }
+                            startGen = mCacheMutationGen;
+                        }
+                        DiskSnapshot snap = readScriptsFromDisk();
+                        synchronized (mScripts) {
+                            if (mCacheMutationGen == startGen) {
+                                applySnapshotLocked(snap);
+                                return Boolean.TRUE;
+                            }
+                            if (mCacheLoaded) {
+                                return Boolean.FALSE;
+                            }
                         }
                     }
-                    invalidateCache();
-                    loadedScripts();
-                    return Boolean.TRUE;
+                    return Boolean.FALSE;
                 }
             },
             new AcidAsync.Callback<Boolean>() {
@@ -453,28 +552,25 @@ public class UserscriptManager {
     }
 
     private List<UserscriptMeta> loadedScripts() {
-        synchronized (mScripts) {
-            if (!mCacheLoaded) {
-                mScripts.clear();
-                File[] files = mUserscriptsDir != null ? mUserscriptsDir.listFiles() : null;
-                if (files != null) {
-                    for (File f : files) {
-                        if (!f.isFile() || !f.getName().endsWith(".js")) continue;
-                        String code = AcidIo.readFileUtf8OrEmpty(f, MAX_SCRIPT_BYTES);
-                        if (code.isEmpty()) continue;
-                        mScripts.add(UserscriptMeta.parse(f.getName(), code));
-                    }
+        int attempt = 0;
+        while (true) {
+            long startGen;
+            synchronized (mScripts) {
+                if (mCacheLoaded) {
+                    return new ArrayList<UserscriptMeta>(mScripts);
                 }
-                Collections.sort(mScripts, new Comparator<UserscriptMeta>() {
-                    @Override
-                    public int compare(UserscriptMeta a, UserscriptMeta b) {
-                        return a.fileName.compareTo(b.fileName);
-                    }
-                });
-                mCacheDirFingerprint = buildDirFingerprint(files);
-                mCacheLoaded = true;
+                startGen = mCacheMutationGen;
             }
-            return new ArrayList<UserscriptMeta>(mScripts);
+            DiskSnapshot snap = readScriptsFromDisk();
+            synchronized (mScripts) {
+                if (mCacheLoaded) {
+                    return new ArrayList<UserscriptMeta>(mScripts);
+                }
+                if (mCacheMutationGen == startGen || ++attempt >= 2) {
+                    applySnapshotLocked(snap);
+                    return new ArrayList<UserscriptMeta>(mScripts);
+                }
+            }
         }
     }
 
@@ -752,7 +848,10 @@ public class UserscriptManager {
             return "写入文件失败: " + f.getAbsolutePath();
         }
         mDepResolver.prefetchDependenciesAsync(meta, null);
-        invalidateCache();
+        UserscriptMeta cachedMeta = targetName.equals(meta.fileName)
+            ? meta
+            : UserscriptMeta.parse(targetName, content);
+        upsertCachedScript(cachedMeta);
         Log.i(TAG, "Installed " + targetName + " (" + meta.describeScope() + ")");
         return null;
     }
@@ -907,7 +1006,7 @@ public class UserscriptManager {
             boolean ok = f.delete();
             if (ok) {
                 mStorage.clear(f.getName());
-                invalidateCache();
+                removeCachedScript(f.getName());
             }
             return ok;
         }
@@ -922,7 +1021,9 @@ public class UserscriptManager {
 
         String newContent = setAcidEnabledDirective(content, enabled);
         boolean ok = AcidIo.writeFileUtf8Safe(f, newContent);
-        if (ok) invalidateCache();
+        if (ok) {
+            upsertCachedScript(UserscriptMeta.parse(f.getName(), newContent));
+        }
         return ok;
     }
 

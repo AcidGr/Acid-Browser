@@ -481,14 +481,25 @@ public final class AcidHttp {
     }
 
     public static void stripSensitiveHeaders(Map<String, String> headers) {
+        stripHeadersByLowerName(headers, "cookie", "authorization", "proxy-authorization");
+    }
+
+    private static void stripBodyHeaders(Map<String, String> headers) {
+        stripHeadersByLowerName(headers, "content-type", "content-length", "transfer-encoding");
+    }
+
+    private static void stripHeadersByLowerName(Map<String, String> headers, String... lowerNames) {
         if (headers == null || headers.isEmpty()) return;
         Iterator<String> it = headers.keySet().iterator();
         while (it.hasNext()) {
             String k = it.next();
             if (k == null) continue;
             String lower = k.trim().toLowerCase(Locale.ROOT);
-            if ("cookie".equals(lower) || "authorization".equals(lower) || "proxy-authorization".equals(lower)) {
-                it.remove();
+            for (String target : lowerNames) {
+                if (target.equals(lower)) {
+                    it.remove();
+                    break;
+                }
             }
         }
     }
@@ -857,7 +868,10 @@ public final class AcidHttp {
         RedirectListener listener
     ) throws IOException {
         String currentUrl = urlStr != null ? urlStr.trim() : "";
-        int limit = maxRedirects > 0 ? maxRedirects : MAX_REDIRECTS;
+        String currentMethod = (method != null && !method.isEmpty())
+            ? method.toUpperCase(Locale.ROOT)
+            : "GET";
+        int limit = maxRedirects >= 0 ? maxRedirects : MAX_REDIRECTS;
         RedirectCredentialPolicy policy = credentialPolicy != null ? credentialPolicy : SAME_ORIGIN_CREDENTIALS;
         Map<String, String> activeHeaders = headers != null ? new HashMap<String, String>(headers) : null;
 
@@ -872,7 +886,7 @@ public final class AcidHttp {
                 conn.setConnectTimeout(connectTimeoutMs);
                 conn.setReadTimeout(readTimeoutMs);
                 conn.setInstanceFollowRedirects(false); // Manual loop preserves cross-protocol HTTP->HTTPS & credential stripping
-                conn.setRequestMethod(method != null && !method.isEmpty() ? method : "GET");
+                conn.setRequestMethod(currentMethod);
                 conn.setRequestProperty("User-Agent", userAgent());
 
                 if (activeHeaders != null) {
@@ -890,6 +904,9 @@ public final class AcidHttp {
                     closingHandled = true;
                     if (listener != null) listener.onConnectionClosing(conn);
                     conn.disconnect();
+                    if (redirects >= limit) {
+                        throw new IOException("Too many redirects (exceeded " + limit + ")");
+                    }
                     if (loc == null || loc.trim().isEmpty()) {
                         throw new IOException("Redirect without Location header (HTTP " + code + ")");
                     }
@@ -897,6 +914,12 @@ public final class AcidHttp {
                     validateHttpProtocol(nextUrl);
                     if (activeHeaders != null && !policy.shouldRetainCredentials(u, nextUrl)) {
                         stripSensitiveHeaders(activeHeaders);
+                    }
+                    if ((code == HttpURLConnection.HTTP_SEE_OTHER && !"HEAD".equals(currentMethod))
+                        || ((code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP)
+                            && "POST".equals(currentMethod))) {
+                        currentMethod = "GET";
+                        stripBodyHeaders(activeHeaders);
                     }
                     currentUrl = nextUrl.toString();
                     continue;
