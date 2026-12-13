@@ -841,6 +841,9 @@ public class BrowserDataStore {
     public boolean isBashToolEnabled() { return get(AcidSettings.BASH_TOOL_ENABLED).booleanValue(); }
     public void setBashToolEnabled(boolean enabled) { set(AcidSettings.BASH_TOOL_ENABLED, Boolean.valueOf(enabled)); }
 
+    public boolean isSiteMediaCaptureEnabled() { return get(AcidSettings.SITE_MEDIA_CAPTURE_ENABLED).booleanValue(); }
+    public void setSiteMediaCaptureEnabled(boolean enabled) { set(AcidSettings.SITE_MEDIA_CAPTURE_ENABLED, Boolean.valueOf(enabled)); }
+
     public boolean isDoNotTrackEnabled() { return get(AcidSettings.DO_NOT_TRACK).booleanValue(); }
     public void setDoNotTrackEnabled(boolean enabled) { set(AcidSettings.DO_NOT_TRACK, Boolean.valueOf(enabled)); }
 

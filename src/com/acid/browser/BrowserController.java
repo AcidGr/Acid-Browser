@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.provider.MediaStore;
 import android.util.Log;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -21,6 +22,7 @@ import android.webkit.DownloadListener;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.MimeTypeMap;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
@@ -35,6 +37,7 @@ import android.widget.FrameLayout;
 import com.acid.browser.download.DownloadCoordinator;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -85,6 +88,13 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         void onFileChooserRequested(Intent intent, int requestCode);
         /** 可信主页请求打开浏览器原生面板。 */
         boolean onHomepagePanelRequested(String panel);
+        void onWebMediaPermissionConfirmRequested(int requestId, String origin, boolean wantsCamera, boolean wantsMic);
+        void onWebMediaPermissionDialogDismissRequested(int requestId);
+        void onFileChooserSourcePromptRequested(int promptId, boolean allowImageCapture, boolean allowVideoCapture);
+        void onFileChooserSourcePromptDismissRequested(int promptId);
+        boolean hasRuntimePermission(String permission);
+        void onRuntimePermissionsRequested(String[] permissions, int requestCode);
+        void onMediaPermissionNotice(String message);
     }
 
     public static class TabSession {
@@ -278,6 +288,12 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     private ValueCallback<Uri[]> mFileChooserCallback = null;
     private boolean mFileChooserAllowMultiple = false;
     private int mFileChooserTabId = -1;
+    private WebChromeClient.FileChooserParams mFileChooserParams = null;
+    private int mFileChooserPromptId = 0;
+    private int mNextFileChooserPromptId = 0;
+    private File mPendingCameraOutputFile = null;
+    private Uri mPendingCameraOutputUri = null;
+    private final WebMediaPermissionCoordinator mMediaPermissionCoordinator;
     private BrowserDataStore mDataStore = null;
     private boolean mApplyingHotReload = false;
     private static final long TAB_SESSION_SAVE_DEBOUNCE_MS = 350L;
@@ -353,6 +369,55 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         AdBlockManager.init(context, getWorkspaceDir(), mDataStore);
         mAutomationDriver = new WebAutomationDriver(context, this);
         mDownloadCoordinator = new DownloadCoordinator(context, mDataStore);
+        mMediaPermissionCoordinator = new WebMediaPermissionCoordinator(new WebMediaPermissionCoordinator.Host() {
+            @Override
+            public void showWebPermissionConfirm(int requestId, String originDisplay, boolean wantsCamera, boolean wantsMic) {
+                if (mListener != null) {
+                    mListener.onWebMediaPermissionConfirmRequested(requestId, originDisplay, wantsCamera, wantsMic);
+                } else {
+                    mMediaPermissionCoordinator.onUserConfirmDecision(requestId, false);
+                }
+            }
+
+            @Override
+            public void dismissWebPermissionConfirm(int requestId) {
+                if (mListener != null) {
+                    mListener.onWebMediaPermissionDialogDismissRequested(requestId);
+                }
+            }
+
+            @Override
+            public boolean hasAndroidPermission(String permission) {
+                return mListener != null && mListener.hasRuntimePermission(permission);
+            }
+
+            @Override
+            public void requestAndroidPermissions(String[] permissions, int requestCode) {
+                if (mListener != null) {
+                    mListener.onRuntimePermissionsRequested(permissions, requestCode);
+                } else {
+                    mMediaPermissionCoordinator.onRuntimePermissionsResult(requestCode, new String[0], new int[0]);
+                }
+            }
+
+            @Override
+            public void onBeforeGrantWebPermission(int tabId) {
+                allowMediaAutoplayForTab(tabId);
+            }
+
+            @Override
+            public void showUserNotice(String message) {
+                if (mListener != null) {
+                    mListener.onMediaPermissionNotice(message);
+                }
+            }
+
+            @Override
+            public void emitLog(String message) {
+                BrowserController.this.emitLog(message);
+            }
+        });
+        AcidFileProvider.purgeStaleCameraCaptureFiles(mContext, 30L * 60L * 1000L);
         bindDataStoreSideEffects(mDataStore);
 
         if (mOverlayView != null) {
@@ -593,6 +658,12 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         if (isCustomViewShowing()) {
             hideCustomView();
         }
+        if (mActiveTab != null && mActiveTab.id != tabId) {
+            mMediaPermissionCoordinator.cancelForTab(mActiveTab.id, "tab-switched");
+            if (mFileChooserTabId == mActiveTab.id && mFileChooserPromptId > 0) {
+                cancelPendingFileChooser("tab-switched");
+            }
+        }
 
         captureActiveTabSnapshot();
 
@@ -757,6 +828,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         if (mFileChooserTabId == tabId) {
             cancelPendingFileChooser("tab-closed");
         }
+        mMediaPermissionCoordinator.cancelForTab(tabId, "tab-closed");
         mUploadManager.cancelForTab(tabId, "tab-closed");
         mAutomationDriver.onTabClosed(tabId);
         if (mAgentBoundTabId == tabId) {
@@ -837,6 +909,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                     continue; // Preserve and protect the active agent-driven tab
                 }
                 mUploadManager.cancelForTab(t.id, "tab-closed");
+                mMediaPermissionCoordinator.cancelForTab(t.id, "tab-closed");
                 mAutomationDriver.onTabClosed(t.id);
                 destroyTab(t);
             }
@@ -1221,6 +1294,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         s.setSupportZoom(true);
         s.setBuiltInZoomControls(true);
         s.setDisplayZoomControls(false);
+        s.setMediaPlaybackRequiresUserGesture(true);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(!mIncognitoMode);
@@ -1405,9 +1479,13 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 tab.lastHistoryUrl = "";
                 tab.lastHistoryTitle = "";
                 tab.desktopViewportAppliedForNav = false;
+                try {
+                    view.getSettings().setMediaPlaybackRequiresUserGesture(true);
+                } catch (Throwable ignored) {}
                 if (mFileChooserTabId == tab.id) {
                     cancelPendingFileChooser("navigated");
                 }
+                mMediaPermissionCoordinator.cancelForTab(tab.id, "navigated");
                 mUploadManager.cancelForTab(tab.id, "navigated");
                 // Install the phase bootstrap first; it reports document-start / end / idle
                 // back to us when the page really reaches them.
@@ -1629,6 +1707,21 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
                 return handleFileChooserRequest(view, filePathCallback, fileChooserParams);
+            }
+
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                boolean isActive = (mActiveTab != null && mActiveTab.id == tab.id);
+                boolean agentDriven = isSourceTabActivelyDrivenByAgent(tab.id);
+                boolean policyEnabled = (mDataStore == null || mDataStore.isSiteMediaCaptureEnabled());
+                mMediaPermissionCoordinator.handleWebPermissionRequest(
+                    tab.id, isActive, agentDriven, policyEnabled, request
+                );
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                mMediaPermissionCoordinator.onWebPermissionRequestCanceled(request);
             }
         });
 
@@ -2558,6 +2651,7 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 t.webView.clearCache(true);
             }
         }
+        AcidFileProvider.purgeStaleCameraCaptureFiles(mContext, 0L);
     }
 
     public void clearAllHistory() {
@@ -2723,6 +2817,10 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
     public void setControlMode(int mode, String reason) {
         mTakeoverReason = (reason != null) ? reason : "";
         mOverlayView.setControlMode(mode);
+        if (mode == AgentOverlayView.MODE_AGENT) {
+            mMediaPermissionCoordinator.cancelAll("agent-mode");
+            cancelPendingFileChooser("agent-mode");
+        }
         syncAllTabWebViewPolicies();
         if (mListener != null) {
             mListener.onModeChanged(isDesktopMode(), mode, mSomEnabled);
@@ -2927,12 +3025,68 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         mFileChooserCallback = callback;
         mFileChooserAllowMultiple = allowMultiple;
         mFileChooserTabId = tabId;
+        mFileChooserParams = params;
 
+        String[] acceptTypes = (params != null) ? params.getAcceptTypes() : null;
+        List<String> mimes = AcidFileProvider.normalizeFileChooserAcceptTypes(acceptTypes, null);
+        boolean captureEnabled = (params != null && params.isCaptureEnabled());
+        boolean policyEnabled = (mDataStore == null || mDataStore.isSiteMediaCaptureEnabled());
+
+        WebMediaPermissionCoordinator.FileChooserCapturePlan plan =
+            WebMediaPermissionCoordinator.classifyFileChooserCapture(captureEnabled, mimes, policyEnabled);
+
+        if (plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.DIRECT_IMAGE_CAPTURE) {
+            startCameraCaptureFlow(tabId, false, params);
+            return true;
+        }
+        if (plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.DIRECT_VIDEO_CAPTURE) {
+            startCameraCaptureFlow(tabId, true, params);
+            return true;
+        }
+        if (plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_IMAGE_OR_FILE
+            || plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_VIDEO_OR_FILE
+            || plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_IMAGE_VIDEO_OR_FILE) {
+            if (mListener != null) {
+                boolean allowImage = (plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_IMAGE_OR_FILE
+                    || plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_IMAGE_VIDEO_OR_FILE);
+                boolean allowVideo = (plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_VIDEO_OR_FILE
+                    || plan == WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_IMAGE_VIDEO_OR_FILE);
+                mFileChooserPromptId = ++mNextFileChooserPromptId;
+                emitLog("[FILE_CHOOSER] 网页请求媒体文件 -> 询问拍照或选文件");
+                mListener.onFileChooserSourcePromptRequested(mFileChooserPromptId, allowImage, allowVideo);
+                return true;
+            }
+        }
+
+        launchDocumentPicker(params);
+        return true;
+    }
+
+    public void onFileChooserSourceSelected(int promptId, int choice) {
+        if (promptId != mFileChooserPromptId || mFileChooserCallback == null) return;
+        mFileChooserPromptId = 0;
+        if (choice == WebMediaPermissionCoordinator.FILE_SOURCE_CANCEL) {
+            cancelPendingFileChooser("user-cancelled");
+            return;
+        }
+        if (choice == WebMediaPermissionCoordinator.FILE_SOURCE_IMAGE_CAPTURE) {
+            startCameraCaptureFlow(mFileChooserTabId, false, mFileChooserParams);
+            return;
+        }
+        if (choice == WebMediaPermissionCoordinator.FILE_SOURCE_VIDEO_CAPTURE) {
+            startCameraCaptureFlow(mFileChooserTabId, true, mFileChooserParams);
+            return;
+        }
+        launchDocumentPicker(mFileChooserParams);
+    }
+
+    private void launchDocumentPicker(WebChromeClient.FileChooserParams params) {
+        if (mFileChooserCallback == null) return;
         Intent intent = buildFileChooserIntent(params);
         emitLog("[FILE_CHOOSER] 网页请求选择文件 -> 打开系统文件选择器");
         if (mListener == null) {
             cancelPendingFileChooser("no-listener");
-            return true;
+            return;
         }
         try {
             mListener.onFileChooserRequested(intent, REQUEST_CODE_FILE_CHOOSER);
@@ -2940,7 +3094,86 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
             Log.w(TAG, "Failed to launch file chooser", e);
             cancelPendingFileChooser("launch-failed");
         }
-        return true;
+    }
+
+    private void startCameraCaptureFlow(
+        final int tabId,
+        final boolean isVideo,
+        final WebChromeClient.FileChooserParams params
+    ) {
+        String[] perms = isVideo
+            ? new String[]{ android.Manifest.permission.CAMERA, android.Manifest.permission.RECORD_AUDIO }
+            : new String[]{ android.Manifest.permission.CAMERA };
+        mMediaPermissionCoordinator.requestCapturePermissions(
+            tabId,
+            perms,
+            new Runnable() {
+                @Override
+                public void run() {
+                    if (mFileChooserCallback == null || mFileChooserTabId != tabId) return;
+                    File outFile = AcidFileProvider.createCameraCaptureTempFile(mContext, isVideo ? "mp4" : "jpg");
+                    Uri outUri = AcidFileProvider.getCameraCaptureUri(outFile);
+                    if (outFile == null || outUri == null) {
+                        AcidFileProvider.deleteCameraCaptureFileQuietly(outFile);
+                        if (mListener != null) {
+                            mListener.onMediaPermissionNotice("无法创建临时拍照文件，已切换为文件选择");
+                        }
+                        launchDocumentPicker(params);
+                        return;
+                    }
+                    AcidFileProvider.deleteCameraCaptureFileQuietly(mPendingCameraOutputFile);
+                    mPendingCameraOutputFile = outFile;
+                    mPendingCameraOutputUri = outUri;
+
+                    Intent captureIntent = new Intent(
+                        isVideo ? MediaStore.ACTION_VIDEO_CAPTURE : MediaStore.ACTION_IMAGE_CAPTURE
+                    );
+                    captureIntent.putExtra(MediaStore.EXTRA_OUTPUT, outUri);
+                    captureIntent.setClipData(ClipData.newRawUri("", outUri));
+                    captureIntent.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    );
+                    emitLog("[FILE_CHOOSER] 启动系统相机进行" + (isVideo ? "录像" : "拍照"));
+                    if (mListener == null) {
+                        cancelPendingFileChooser("no-listener");
+                        return;
+                    }
+                    try {
+                        mListener.onFileChooserRequested(captureIntent, REQUEST_CODE_FILE_CHOOSER);
+                    } catch (Exception e) {
+                        Log.w(TAG, "Failed to launch camera capture intent", e);
+                        onCameraCaptureLaunchFailed(REQUEST_CODE_FILE_CHOOSER);
+                    }
+                }
+            },
+            new Runnable() {
+                @Override
+                public void run() {
+                    if (mFileChooserCallback == null || mFileChooserTabId != tabId) return;
+                    emitLog("[FILE_CHOOSER] 相机权限被拒绝，回退系统文件选择器");
+                    if (mListener != null) {
+                        mListener.onMediaPermissionNotice("未授予相机权限，已切换为文件选择");
+                    }
+                    launchDocumentPicker(params);
+                }
+            }
+        );
+    }
+
+    public void onCameraCaptureLaunchFailed(int requestCode) {
+        if (requestCode != REQUEST_CODE_FILE_CHOOSER) return;
+        if (mFileChooserCallback != null) {
+            AcidFileProvider.deleteCameraCaptureFileQuietly(mPendingCameraOutputFile);
+            mPendingCameraOutputFile = null;
+            mPendingCameraOutputUri = null;
+            emitLog("[FILE_CHOOSER] 未找到相机应用，回退系统文件选择器");
+            if (mListener != null) {
+                mListener.onMediaPermissionNotice("没有找到可用的相机应用，已切换为文件选择");
+            }
+            launchDocumentPicker(mFileChooserParams);
+            return;
+        }
+        onFileChooserResult(requestCode, android.app.Activity.RESULT_CANCELED, null);
     }
 
     /** 宿主 Activity 在 onActivityResult 里把结果交回来。 */
@@ -2948,14 +3181,37 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         if (requestCode != REQUEST_CODE_FILE_CHOOSER) return;
         ValueCallback<Uri[]> callback = mFileChooserCallback;
         boolean allowMultiple = mFileChooserAllowMultiple;
+        File pendingCamFile = mPendingCameraOutputFile;
+        Uri pendingCamUri = mPendingCameraOutputUri;
         mFileChooserCallback = null;
         mFileChooserAllowMultiple = false;
         mFileChooserTabId = -1;
-        if (callback == null) return;
+        mFileChooserParams = null;
+        mFileChooserPromptId = 0;
+        mPendingCameraOutputFile = null;
+        mPendingCameraOutputUri = null;
+        if (callback == null) {
+            AcidFileProvider.deleteCameraCaptureFileQuietly(pendingCamFile);
+            return;
+        }
 
         Uri[] picked = null;
         if (resultCode == android.app.Activity.RESULT_OK) {
             picked = extractChosenUris(data, allowMultiple);
+            if (picked != null && picked.length > 0) {
+                AcidFileProvider.deleteCameraCaptureFileQuietly(pendingCamFile);
+            } else if (pendingCamFile != null && pendingCamUri != null) {
+                if (pendingCamFile.exists() && pendingCamFile.length() > 0L) {
+                    picked = new Uri[] { pendingCamUri };
+                } else {
+                    picked = writeThumbnailFallbackToCaptureFile(data, pendingCamFile, pendingCamUri);
+                    if (picked == null) {
+                        AcidFileProvider.deleteCameraCaptureFileQuietly(pendingCamFile);
+                    }
+                }
+            }
+        } else {
+            AcidFileProvider.deleteCameraCaptureFileQuietly(pendingCamFile);
         }
         emitLog("[FILE_CHOOSER] 回传 " + (picked == null ? 0 : picked.length) + " 个文件给网页");
         try {
@@ -2965,17 +3221,72 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         }
     }
 
+    private Uri[] writeThumbnailFallbackToCaptureFile(Intent data, File targetFile, Uri targetUri) {
+        if (data == null || data.getExtras() == null || targetFile == null || targetUri == null) {
+            return null;
+        }
+        Object extra = data.getExtras().get("data");
+        if (!(extra instanceof Bitmap)) return null;
+        Bitmap bmp = (Bitmap) extra;
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(targetFile);
+            if (bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos)) {
+                fos.flush();
+                if (targetFile.exists() && targetFile.length() > 0L) {
+                    return new Uri[] { targetUri };
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
     /** 收尾未决请求（页面被关、Activity 销毁、被新请求顶替时）。 */
     public void cancelPendingFileChooser(String reason) {
         ValueCallback<Uri[]> callback = mFileChooserCallback;
+        int promptId = mFileChooserPromptId;
+        File pendingCamFile = mPendingCameraOutputFile;
         mFileChooserCallback = null;
         mFileChooserAllowMultiple = false;
         mFileChooserTabId = -1;
+        mFileChooserParams = null;
+        mFileChooserPromptId = 0;
+        mPendingCameraOutputFile = null;
+        mPendingCameraOutputUri = null;
+        if (promptId > 0 && mListener != null) {
+            mListener.onFileChooserSourcePromptDismissRequested(promptId);
+        }
+        mMediaPermissionCoordinator.cancelPendingCapture(reason);
+        AcidFileProvider.deleteCameraCaptureFileQuietly(pendingCamFile);
         if (callback == null) return;
         try {
             callback.onReceiveValue(null);
         } catch (Exception ignored) {}
         emitLog("[FILE_CHOOSER] 取消未决请求: " + reason);
+    }
+
+    public void onWebMediaPermissionConfirmResult(int requestId, boolean approved) {
+        mMediaPermissionCoordinator.onUserConfirmDecision(requestId, approved);
+    }
+
+    public void onRuntimePermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        mMediaPermissionCoordinator.onRuntimePermissionsResult(requestCode, permissions, grantResults);
+    }
+
+    private void allowMediaAutoplayForTab(int tabId) {
+        for (TabSession t : mTabs) {
+            if (t != null && t.id == tabId && t.webView != null) {
+                try {
+                    t.webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                } catch (Throwable ignored) {}
+                break;
+            }
+        }
     }
 
     private Uri[] extractChosenUris(Intent data, boolean allowMultiple) {
@@ -3030,7 +3341,9 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         flushTabSessionNow();
         mSuppressTabSessionPersistence = true;
         mWindowPixelCopyCapturer = null;
+        mMediaPermissionCoordinator.cancelAll("destroy");
         cancelPendingFileChooser("destroy");
+        AcidFileProvider.purgeStaleCameraCaptureFiles(mContext, 5L * 60L * 1000L);
         mUploadManager.cancelAll("destroy");
         mAutomationDriver.onAllTabsDestroyed();
         if (isCustomViewShowing()) {

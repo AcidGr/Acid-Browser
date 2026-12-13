@@ -434,6 +434,11 @@ public final class AcidSettings {
         "bash_tool_enabled", null, true, "允许使用 bash 工具", false, false
     ));
 
+    // Security-sensitive flag: persisted locally in SharedPreferences only (not exported to settings.json)
+    public static final BoolKey SITE_MEDIA_CAPTURE_ENABLED = register(new BoolKey(
+        "site_media_capture_enabled", null, true, "允许网页使用摄像头与麦克风", false, false
+    ));
+
     public static final BoolKey CLEAR_ON_EXIT = register(new BoolKey(
         "clear_on_exit", "clear_on_exit", false, "退出时自动清理", true, false
     ));

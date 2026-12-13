@@ -13,6 +13,9 @@ import android.webkit.MimeTypeMap;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.security.SecureRandom;
+import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * Lightweight ContentProvider that exposes files in the public Download directory
@@ -24,6 +27,12 @@ public class AcidFileProvider extends ContentProvider {
     public static final String BUCKET_PUBLIC = "public";
     public static final String BUCKET_EXT_PRIVATE = "ext_private";
     public static final String BUCKET_INT_PRIVATE = "int_private";
+    public static final String BUCKET_CAMERA_CACHE = "camera_capture";
+
+    private static final Pattern CAMERA_CAPTURE_NAME_PATTERN = Pattern.compile(
+        "^capture_[0-9]{1,20}_[a-f0-9]{8,16}\\.(jpg|mp4)$"
+    );
+    private static final SecureRandom CAMERA_RANDOM = new SecureRandom();
 
     public static Uri getUriForFile(File file) {
         if (file == null) return null;
@@ -65,6 +74,16 @@ public class AcidFileProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+        String bucket = uri != null ? extractBucketFromPath(uri.getPath()) : null;
+        if (BUCKET_CAMERA_CACHE.equals(bucket)) {
+            String m = (mode == null || mode.isEmpty()) ? "r" : mode;
+            if (!"r".equals(m) && !"w".equals(m) && !"wt".equals(m) && !"rw".equals(m) && !"rwt".equals(m)) {
+                throw new SecurityException("AcidFileProvider camera_capture rejects unsupported mode: " + mode);
+            }
+            boolean writable = !"r".equals(m);
+            File targetFile = resolveSafeCameraCacheFile(getContext(), uri.getLastPathSegment(), writable);
+            return ParcelFileDescriptor.open(targetFile, ParcelFileDescriptor.parseMode(m));
+        }
         if (mode != null && !"r".equals(mode)) {
             throw new SecurityException("AcidFileProvider only supports read-only access (requested mode: " + mode + ")");
         }
@@ -99,13 +118,137 @@ public class AcidFileProvider extends ContentProvider {
         int slash = clean.indexOf('/');
         if (slash <= 0 || slash >= clean.length() - 1) return null;
         String first = clean.substring(0, slash);
-        if (BUCKET_PUBLIC.equals(first) || BUCKET_EXT_PRIVATE.equals(first) || BUCKET_INT_PRIVATE.equals(first)) {
+        if (BUCKET_PUBLIC.equals(first)
+            || BUCKET_EXT_PRIVATE.equals(first)
+            || BUCKET_INT_PRIVATE.equals(first)
+            || BUCKET_CAMERA_CACHE.equals(first)) {
             return first;
         }
         return null;
     }
 
+    /**
+     * Validates a temporary camera capture filename strictly against path traversal and
+     * arbitrary file naming inside {@link #BUCKET_CAMERA_CACHE}.
+     */
+    public static boolean isValidCameraCaptureFileName(String fileName) {
+        if (fileName == null) return false;
+        if (fileName.indexOf('/') >= 0 || fileName.indexOf('\\') >= 0 || fileName.contains("..")) {
+            return false;
+        }
+        return CAMERA_CAPTURE_NAME_PATTERN.matcher(fileName).matches();
+    }
+
+    static File resolveSafeCameraCacheFile(Context ctx, String fileName, boolean allowMissing) throws FileNotFoundException {
+        File cacheDir = (ctx != null) ? ctx.getCacheDir() : null;
+        return resolveSafeCameraCacheFileInDir(cacheDir, fileName, allowMissing);
+    }
+
+    static File resolveSafeCameraCacheFileInDir(File cacheBaseDir, String fileName, boolean allowMissing) throws FileNotFoundException {
+        if (!isValidCameraCaptureFileName(fileName)) {
+            throw new FileNotFoundException("Invalid camera capture filename: " + fileName);
+        }
+        if (cacheBaseDir == null) {
+            throw new FileNotFoundException("Missing cache base directory");
+        }
+        File cameraDir = new File(cacheBaseDir, BUCKET_CAMERA_CACHE);
+        if (allowMissing && !cameraDir.exists()) {
+            cameraDir.mkdirs();
+        }
+        File targetFile = resolveAndVerifyBoundary(cameraDir, fileName);
+        if (targetFile == null) {
+            throw new FileNotFoundException("Camera capture path escaped boundary: " + fileName);
+        }
+        if (!allowMissing && !targetFile.exists()) {
+            throw new FileNotFoundException("Camera capture file not found: " + fileName);
+        }
+        return targetFile;
+    }
+
+    /**
+     * Allocates an isolated empty temp file inside {@code cacheDir/camera_capture/} for a single
+     * {@code MediaStore.ACTION_IMAGE_CAPTURE} or {@code ACTION_VIDEO_CAPTURE} request.
+     */
+    public static File createCameraCaptureTempFile(Context ctx, String extension) {
+        if (ctx == null || ctx.getCacheDir() == null) return null;
+        String normExt = extension != null ? extension.trim().toLowerCase(Locale.ROOT) : "jpg";
+        if (!"jpg".equals(normExt) && !"mp4".equals(normExt)) {
+            normExt = "jpg";
+        }
+        File cameraDir = new File(ctx.getCacheDir(), BUCKET_CAMERA_CACHE);
+        if (!cameraDir.exists() && !cameraDir.mkdirs() && !cameraDir.exists()) {
+            return null;
+        }
+        byte[] rnd = new byte[6];
+        CAMERA_RANDOM.nextBytes(rnd);
+        StringBuilder hex = new StringBuilder(12);
+        for (int i = 0; i < rnd.length; i++) {
+            int b = rnd[i] & 0xFF;
+            if (b < 0x10) hex.append('0');
+            hex.append(Integer.toHexString(b));
+        }
+        String fileName = "capture_" + System.currentTimeMillis() + "_" + hex.toString() + "." + normExt;
+        try {
+            File target = resolveSafeCameraCacheFileInDir(ctx.getCacheDir(), fileName, true);
+            if (!target.exists() && !target.createNewFile()) {
+                return null;
+            }
+            return target;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static Uri getCameraCaptureUri(File file) {
+        if (file == null || !isValidCameraCaptureFileName(file.getName())) return null;
+        return new Uri.Builder()
+            .scheme("content")
+            .authority(AUTHORITY)
+            .appendPath(BUCKET_CAMERA_CACHE)
+            .appendPath(file.getName())
+            .build();
+    }
+
+    public static void deleteCameraCaptureFileQuietly(File file) {
+        if (file == null) return;
+        try {
+            if (file.exists() && file.isFile()) {
+                file.delete();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static int purgeStaleCameraCaptureFiles(Context ctx, long maxAgeMs) {
+        if (ctx == null || ctx.getCacheDir() == null) return 0;
+        return purgeStaleCameraCaptureFilesInDir(ctx.getCacheDir(), System.currentTimeMillis(), maxAgeMs);
+    }
+
+    static int purgeStaleCameraCaptureFilesInDir(File cacheBaseDir, long nowMs, long maxAgeMs) {
+        if (cacheBaseDir == null) return 0;
+        File cameraDir = new File(cacheBaseDir, BUCKET_CAMERA_CACHE);
+        if (!cameraDir.exists() || !cameraDir.isDirectory()) return 0;
+        File[] children = cameraDir.listFiles();
+        if (children == null || children.length == 0) return 0;
+        int deleted = 0;
+        for (int i = 0; i < children.length; i++) {
+            File f = children[i];
+            if (f == null || !f.isFile()) continue;
+            if (!isValidCameraCaptureFileName(f.getName())) continue;
+            if (maxAgeMs <= 0L || (nowMs - f.lastModified()) >= maxAgeMs) {
+                try {
+                    if (f.delete()) {
+                        deleted++;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return deleted;
+    }
+
     static File resolveSafeFileInBucket(Context ctx, String bucket, String fileName) throws FileNotFoundException {
+        if (BUCKET_CAMERA_CACHE.equals(bucket)) {
+            return resolveSafeCameraCacheFile(ctx, fileName, false);
+        }
         if (fileName == null || fileName.trim().isEmpty() || ".".equals(fileName) || "..".equals(fileName)) {
             throw new FileNotFoundException("Invalid filename: " + fileName);
         }

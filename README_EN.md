@@ -152,7 +152,7 @@ Review the following design boundaries and risks before relying on the Agent, us
 
 ## Permissions
 
-The app declares only 5 standard permissions and requires no Root, Accessibility Service, or System Overlay permission:
+The app declares only 8 standard permissions and requires no Root, Accessibility Service, or System Overlay permission (camera and microphone permissions are requested strictly on demand upon user action, never at startup or silently in the background, and are always auto-denied during Agent automation):
 
 | Permission | Purpose |
 | :--- | :--- |
@@ -161,6 +161,9 @@ The app declares only 5 standard permissions and requires no Root, Accessibility
 | `READ_EXTERNAL_STORAGE` | Reading downloaded files and importing backups |
 | `WRITE_EXTERNAL_STORAGE` | Saving downloads and exporting backups |
 | `REQUEST_INSTALL_PACKAGES` | Installing APKs from Downloads or the update prompt |
+| `CAMERA` | On-demand web camera capture (face verification / QR scanning) and camera file upload (per-origin prompt, globally toggleable in Settings) |
+| `RECORD_AUDIO` | On-demand web microphone capture (voice liveness checks) and video capture upload |
+| `MODIFY_AUDIO_SETTINGS` | Audio routing support for live `WebView` media capture |
 
 ---
 

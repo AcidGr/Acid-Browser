@@ -521,6 +521,16 @@ public final class AcidLocale {
         if (s.startsWith("来源: ")) {
             return "Source: " + s.substring(4);
         }
+        if (s.startsWith("网站 ") && s.contains(" 请求使用")) {
+            String out = s.startsWith("网站 当前网页 ")
+                ? ("This site" + s.substring("网站 当前网页".length()))
+                : ("Site " + s.substring("网站 ".length()));
+            return out.replace(" 请求使用摄像头和麦克风", " wants to use your camera and microphone")
+                      .replace(" 请求使用摄像头", " wants to use your camera")
+                      .replace(" 请求使用麦克风", " wants to use your microphone")
+                      .replace("。\n\n仅本次访问有效，可在「设置 → 隐私与高级」中关闭。",
+                               ".\n\nAllowed for this visit only. You can disable this in Settings → Privacy & Advanced.");
+        }
         String rmDlName = extractBetween(s, "确定移除下载记录「", "」吗？");
         if (rmDlName != null) {
             return "Remove download record \"" + rmDlName + "\"?";
@@ -1579,5 +1589,24 @@ public final class AcidLocale {
             "Currently exposed: browser, read, write, edit (bash disabled in Settings)");
         EN_MAP.put("关闭此选项前，请确保你清楚其含义：关闭后外部 MCP 客户端将可调用 read、write、edit，具备读写沙盒配置/脚本的能力（bash 已在浏览器设置中关闭）。建议同时保持 Token 认证开启。",
             "Make sure you understand the impact before turning this off: external MCP clients will gain access to read, write, and edit, allowing them to read/write sandbox configs or scripts (bash is disabled in Browser Settings). Keeping Token Auth enabled is strongly recommended.");
+
+        // Web Camera & Microphone Permissions
+        EN_MAP.put("允许网页使用摄像头与麦克风", "Allow Camera & Microphone for Sites");
+        EN_MAP.put("已允许网页按需请求摄像头与麦克风", "Sites can now request camera & mic on demand");
+        EN_MAP.put("已禁止网页访问摄像头与麦克风", "Camera & mic access blocked for all sites");
+        EN_MAP.put("允许使用摄像头和麦克风？", "Allow Camera & Microphone?");
+        EN_MAP.put("允许使用摄像头？", "Allow Camera?");
+        EN_MAP.put("允许使用麦克风？", "Allow Microphone?");
+        EN_MAP.put("允许", "Allow");
+        EN_MAP.put("拒绝", "Deny");
+        EN_MAP.put("选择上传方式", "Choose Upload Source");
+        EN_MAP.put("拍照", "Take Photo");
+        EN_MAP.put("录像", "Record Video");
+        EN_MAP.put("从相册或文件选择", "Choose from Gallery or Files");
+        EN_MAP.put("部分权限未授予，已仅开启已允许的设备", "Some permissions were denied; enabled granted devices only");
+        EN_MAP.put("未授予系统摄像头或麦克风权限", "System camera or microphone permission was denied");
+        EN_MAP.put("未授予相机权限，已切换为文件选择", "Camera permission denied; switched to file picker");
+        EN_MAP.put("没有找到可用的相机应用，已切换为文件选择", "No camera app found; switched to file picker");
+        EN_MAP.put("无法创建临时拍照文件，已切换为文件选择", "Could not create temp capture file; switched to file picker");
     }
 }

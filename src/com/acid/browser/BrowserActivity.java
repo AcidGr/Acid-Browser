@@ -12,6 +12,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
@@ -121,6 +122,10 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
     private boolean mIsFullscreenMode = false;
     private FrameLayout mBtnExitFullscreen;
     private boolean mSyncingHotReload = false;
+    private android.app.Dialog mActiveMediaPermDialog = null;
+    private int mActiveMediaPermDialogId = 0;
+    private android.app.Dialog mActiveFileSourceDialog = null;
+    private int mActiveFileSourceDialogId = 0;
     private boolean mUrlBarFocused = false;
     private boolean mAgentInputFocused = false;
     private TextView mInAppToastView;
@@ -2399,10 +2404,13 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
     }
 
     /**
-     * 网页 <input type="file"> 落到这里：拉起系统文件选择器（SAF），结果在 onActivityResult 交回 controller。
+     * 网页 <input type="file"> 落到这里：拉起系统文件选择器或相机拍照，结果在 onActivityResult 交回 controller。
      */
     @Override
     public void onFileChooserRequested(final Intent intent, final int requestCode) {
+        final boolean isCameraCapture = intent != null
+            && (MediaStore.ACTION_IMAGE_CAPTURE.equals(intent.getAction())
+                || MediaStore.ACTION_VIDEO_CAPTURE.equals(intent.getAction()));
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -2410,10 +2418,215 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
                     startActivityForResult(intent, requestCode);
                 } catch (Exception e) {
                     Log.w(TAG, "No activity can handle the file chooser intent", e);
+                    if (isCameraCapture && mController != null) {
+                        mController.onCameraCaptureLaunchFailed(requestCode);
+                        return;
+                    }
                     AcidFeedback.warn(BrowserActivity.this, "没有找到可用的文件选择器");
                     if (mController != null) {
                         mController.onFileChooserResult(requestCode, RESULT_CANCELED, null);
                     }
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onWebMediaPermissionConfirmRequested(
+        final int requestId,
+        final String origin,
+        final boolean wantsCamera,
+        final boolean wantsMic
+    ) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (mActiveMediaPermDialog != null) {
+                    try { mActiveMediaPermDialog.dismiss(); } catch (Exception ignored) {}
+                    mActiveMediaPermDialog = null;
+                    mActiveMediaPermDialogId = 0;
+                }
+                String deviceLabel = WebMediaPermissionCoordinator.describeDevices(wantsCamera, wantsMic);
+                String title = "允许使用" + deviceLabel + "？";
+                String safeOrigin = (origin != null && !origin.isEmpty()) ? origin : "当前网页";
+                String msg = "网站 " + safeOrigin + " 请求使用" + deviceLabel
+                    + "。\n\n仅本次访问有效，可在「设置 → 隐私与高级」中关闭。";
+
+                final boolean[] settled = new boolean[]{false};
+                mActiveMediaPermDialogId = requestId;
+                mActiveMediaPermDialog = new AcidDialog(BrowserActivity.this, mIsDarkMode)
+                    .setTitle(title)
+                    .setMessage(msg)
+                    .setPositiveButton("允许", new AcidDialog.OnActionListener() {
+                        @Override
+                        public boolean onAction(android.app.Dialog dialog) {
+                            if (!settled[0]) {
+                                settled[0] = true;
+                                if (mActiveMediaPermDialogId == requestId) {
+                                    mActiveMediaPermDialog = null;
+                                    mActiveMediaPermDialogId = 0;
+                                }
+                                if (mController != null) {
+                                    mController.onWebMediaPermissionConfirmResult(requestId, true);
+                                }
+                            }
+                            return true;
+                        }
+                    })
+                    .setNegativeButton("拒绝", null)
+                    .setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                        @Override
+                        public void onDismiss(android.content.DialogInterface d) {
+                            if (mActiveMediaPermDialogId == requestId) {
+                                mActiveMediaPermDialog = null;
+                                mActiveMediaPermDialogId = 0;
+                            }
+                            if (!settled[0]) {
+                                settled[0] = true;
+                                if (mController != null) {
+                                    mController.onWebMediaPermissionConfirmResult(requestId, false);
+                                }
+                            }
+                        }
+                    })
+                    .show();
+            }
+        });
+    }
+
+    @Override
+    public void onWebMediaPermissionDialogDismissRequested(final int requestId) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (mActiveMediaPermDialog != null && mActiveMediaPermDialogId == requestId) {
+                    android.app.Dialog d = mActiveMediaPermDialog;
+                    mActiveMediaPermDialog = null;
+                    mActiveMediaPermDialogId = 0;
+                    try { d.dismiss(); } catch (Exception ignored) {}
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onFileChooserSourcePromptRequested(
+        final int promptId,
+        final boolean allowImageCapture,
+        final boolean allowVideoCapture
+    ) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (mActiveFileSourceDialog != null) {
+                    try { mActiveFileSourceDialog.dismiss(); } catch (Exception ignored) {}
+                    mActiveFileSourceDialog = null;
+                    mActiveFileSourceDialogId = 0;
+                }
+                final java.util.List<String> labels = new java.util.ArrayList<String>(3);
+                final java.util.List<Integer> actions = new java.util.ArrayList<Integer>(3);
+                if (allowImageCapture) {
+                    labels.add("拍照");
+                    actions.add(Integer.valueOf(WebMediaPermissionCoordinator.FILE_SOURCE_IMAGE_CAPTURE));
+                }
+                if (allowVideoCapture) {
+                    labels.add("录像");
+                    actions.add(Integer.valueOf(WebMediaPermissionCoordinator.FILE_SOURCE_VIDEO_CAPTURE));
+                }
+                labels.add("从相册或文件选择");
+                actions.add(Integer.valueOf(WebMediaPermissionCoordinator.FILE_SOURCE_DOCUMENT));
+
+                final boolean[] settled = new boolean[]{false};
+                mActiveFileSourceDialogId = promptId;
+                mActiveFileSourceDialog = new AcidDialog(BrowserActivity.this, mIsDarkMode)
+                    .setTitle("选择上传方式")
+                    .setSingleChoiceItems(
+                        labels.toArray(new String[labels.size()]),
+                        -1,
+                        new AcidDialog.OnSingleChoiceListener() {
+                            @Override
+                            public void onItemSelected(android.app.Dialog dialog, int which) {
+                                if (!settled[0]) {
+                                    settled[0] = true;
+                                    if (mActiveFileSourceDialogId == promptId) {
+                                        mActiveFileSourceDialog = null;
+                                        mActiveFileSourceDialogId = 0;
+                                    }
+                                    dialog.dismiss();
+                                    if (mController != null && which >= 0 && which < actions.size()) {
+                                        mController.onFileChooserSourceSelected(promptId, actions.get(which).intValue());
+                                    }
+                                }
+                            }
+                        }
+                    )
+                    .setNegativeButton("取消", null)
+                    .setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                        @Override
+                        public void onDismiss(android.content.DialogInterface d) {
+                            if (mActiveFileSourceDialogId == promptId) {
+                                mActiveFileSourceDialog = null;
+                                mActiveFileSourceDialogId = 0;
+                            }
+                            if (!settled[0]) {
+                                settled[0] = true;
+                                if (mController != null) {
+                                    mController.onFileChooserSourceSelected(
+                                        promptId, WebMediaPermissionCoordinator.FILE_SOURCE_CANCEL
+                                    );
+                                }
+                            }
+                        }
+                    })
+                    .show();
+            }
+        });
+    }
+
+    @Override
+    public void onFileChooserSourcePromptDismissRequested(final int promptId) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (mActiveFileSourceDialog != null && mActiveFileSourceDialogId == promptId) {
+                    android.app.Dialog d = mActiveFileSourceDialog;
+                    mActiveFileSourceDialog = null;
+                    mActiveFileSourceDialogId = 0;
+                    try { d.dismiss(); } catch (Exception ignored) {}
+                }
+            }
+        });
+    }
+
+    @Override
+    public boolean hasRuntimePermission(String permission) {
+        if (permission == null || permission.isEmpty()) return false;
+        return checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    @Override
+    public void onRuntimePermissionsRequested(final String[] permissions, final int requestCode) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || isDestroyed() || permissions == null || permissions.length == 0) {
+                    if (mController != null) {
+                        mController.onRuntimePermissionsResult(requestCode, new String[0], new int[0]);
+                    }
+                    return;
+                }
+                requestPermissions(permissions, requestCode);
+            }
+        });
+    }
+
+    @Override
+    public void onMediaPermissionNotice(final String message) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (message != null && !message.isEmpty()) {
+                    AcidFeedback.warn(BrowserActivity.this, message);
                 }
             }
         });
@@ -2494,6 +2707,15 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == WebMediaPermissionCoordinator.REQUEST_CODE_MEDIA_PERMISSION && mController != null) {
+            mController.onRuntimePermissionsResult(requestCode, permissions, grantResults);
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
     }
 
     private BrowserBackupManager.WorkspaceTarget createBackupWorkspaceTarget() {

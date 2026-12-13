@@ -312,6 +312,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testAgentTabTargetLostRecoveryAndOverlayLock(); }
         });
 
+        // 48. Web Media Permissions & Camera Capture
+        run("48. Web Media Permissions & Camera Capture: Origin/Resource Policy, State Machine, Local Security Setting & FileProvider Cache Isolation", new TestCase() {
+            @Override public void execute() throws Exception { testWebMediaPermissionsAndCameraCapture(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -8897,5 +8902,381 @@ public final class TestRunner {
             "Chrome lock restores immediately after recovery rebind");
         assertTrue(AgentOverlayView.shouldDrawHudOverlay(AgentOverlayView.MODE_AGENT, false, true, false, true, false),
             "HUD overlay restores lock card immediately after recovery rebind");
+    }
+
+    // =========================================================================
+    // 48. Web Media Permissions & Camera Capture
+    // =========================================================================
+
+    private static final class FakeWebPermTarget implements WebMediaPermissionCoordinator.WebPermissionTarget {
+        final String origin;
+        final String[] resources;
+        int grantCount = 0;
+        int denyCount = 0;
+        String[] grantedResources = null;
+
+        FakeWebPermTarget(String origin, String... resources) {
+            this.origin = origin;
+            this.resources = resources;
+        }
+
+        @Override public String getOriginString() { return origin; }
+        @Override public String[] getResources() { return resources; }
+        @Override public void grant(String[] res) { grantCount++; grantedResources = res; }
+        @Override public void deny() { denyCount++; }
+        @Override public Object rawToken() { return this; }
+    }
+
+    private static final class FakeMediaHost implements WebMediaPermissionCoordinator.Host {
+        final Set<String> grantedPerms = new HashSet<String>();
+        final List<Integer> confirmReqIds = new ArrayList<Integer>();
+        final List<String> confirmOrigins = new ArrayList<String>();
+        final List<Integer> dismissedIds = new ArrayList<Integer>();
+        final List<String[]> requestedPermBatches = new ArrayList<String[]>();
+        final List<Integer> beforeGrantTabIds = new ArrayList<Integer>();
+        final List<String> notices = new ArrayList<String>();
+        int lastRequestCode = -1;
+
+        @Override
+        public void showWebPermissionConfirm(int requestId, String originDisplay, boolean wantsCamera, boolean wantsMic) {
+            confirmReqIds.add(Integer.valueOf(requestId));
+            confirmOrigins.add(originDisplay);
+        }
+
+        @Override
+        public void dismissWebPermissionConfirm(int requestId) {
+            dismissedIds.add(Integer.valueOf(requestId));
+        }
+
+        @Override
+        public boolean hasAndroidPermission(String permission) {
+            return grantedPerms.contains(permission);
+        }
+
+        @Override
+        public void requestAndroidPermissions(String[] permissions, int requestCode) {
+            requestedPermBatches.add(permissions);
+            lastRequestCode = requestCode;
+        }
+
+        @Override
+        public void onBeforeGrantWebPermission(int tabId) {
+            beforeGrantTabIds.add(Integer.valueOf(tabId));
+        }
+
+        @Override
+        public void showUserNotice(String message) {
+            notices.add(message);
+        }
+
+        @Override
+        public void emitLog(String message) {}
+    }
+
+    private static void testWebMediaPermissionsAndCameraCapture() throws Exception {
+        // 1. Local security-sensitive setting: default true, not exported to settings.json, immune to JSON reload/restore
+        assertTrue(!AcidSettings.SITE_MEDIA_CAPTURE_ENABLED.exportToJson,
+            "SITE_MEDIA_CAPTURE_ENABLED must never export to settings.json");
+        File tmpDir = new File(System.getProperty("java.io.tmpdir"),
+            "acid_media_perm_test_" + System.currentTimeMillis());
+        tmpDir.mkdirs();
+        try {
+            InMemoryPrefs primary = new InMemoryPrefs();
+            InMemoryPrefs legacy = new InMemoryPrefs();
+            File settingsFile = new File(tmpDir, "settings.json");
+            BrowserDataStore ds = new BrowserDataStore(primary, legacy, settingsFile);
+            assertTrue(ds.isSiteMediaCaptureEnabled(), "Default site media capture policy is ask-enabled (true)");
+
+            JSONObject exported = ds.exportToJson();
+            assertTrue(!exported.has("site_media_capture_enabled"),
+                "exportToJson must omit security-sensitive site_media_capture_enabled");
+
+            ds.setSiteMediaCaptureEnabled(false);
+            assertTrue(!ds.isSiteMediaCaptureEnabled(), "Local toggle persists false in SharedPreferences");
+
+            // Malicious settings.json cannot re-enable camera/mic access
+            AcidIo.writeFileUtf8Safe(settingsFile, "{\"site_media_capture_enabled\": true, \"do_not_track\": true}");
+            ds.reloadFromJsonFile(true);
+            assertTrue(!ds.isSiteMediaCaptureEnabled(),
+                "settings.json reload must not overwrite local SITE_MEDIA_CAPTURE_ENABLED");
+            assertTrue(ds.isDoNotTrackEnabled(), "Exported settings still reload normally");
+
+            JSONObject backupJson = new JSONObject("{\"site_media_capture_enabled\": true}");
+            ds.applyRestoredSettingsJson(backupJson, true);
+            assertTrue(!ds.isSiteMediaCaptureEnabled(),
+                "Backup restore must not overwrite local SITE_MEDIA_CAPTURE_ENABLED");
+
+            // 2. Origin & resource & file chooser classification pure policies
+            assertTrue(WebMediaPermissionCoordinator.isSecureMediaOrigin("https://verify.example.com:8443/"),
+                "HTTPS origin allowed");
+            assertTrue(WebMediaPermissionCoordinator.isSecureMediaOrigin("http://localhost:3000/"),
+                "http://localhost allowed");
+            assertTrue(WebMediaPermissionCoordinator.isSecureMediaOrigin("http://127.0.0.1:8080/"),
+                "http://127.0.0.1 allowed");
+            assertTrue(WebMediaPermissionCoordinator.isSecureMediaOrigin("http://[::1]:8080/"),
+                "http://[::1] allowed");
+            assertTrue(!WebMediaPermissionCoordinator.isSecureMediaOrigin("http://example.com/"),
+                "Plain HTTP non-loopback origin rejected");
+            assertTrue(!WebMediaPermissionCoordinator.isSecureMediaOrigin("file:///sdcard/a.html"),
+                "file:// origin rejected");
+
+            String cleanedOrigin = WebMediaPermissionCoordinator.formatOriginForDisplay(
+                "https://\u202Eevil.example.com:8443/path?x=1");
+            assertEquals("https://evil.example.com:8443", cleanedOrigin,
+                "Origin display strips bidi controls and path/query");
+
+            String[] filteredRes = WebMediaPermissionCoordinator.filterSupportedWebResources(new String[]{
+                android.webkit.PermissionRequest.RESOURCE_MIDI_SYSEX,
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE,
+                android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE,
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE,
+                android.webkit.PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+            });
+            assertEquals(2, Integer.valueOf(filteredRes.length), "Only unique VIDEO + AUDIO capture retained");
+            assertEquals(android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE, filteredRes[0], "Video preserved");
+            assertEquals(android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE, filteredRes[1], "Audio preserved");
+
+            String[] reqPerms = WebMediaPermissionCoordinator.requiredAndroidPermissionsForResources(filteredRes);
+            assertEquals(2, Integer.valueOf(reqPerms.length), "Maps to CAMERA and RECORD_AUDIO");
+            assertEquals(android.Manifest.permission.CAMERA, reqPerms[0], "CAMERA mapped");
+            assertEquals(android.Manifest.permission.RECORD_AUDIO, reqPerms[1], "RECORD_AUDIO mapped");
+
+            String[] partialGranted = WebMediaPermissionCoordinator.filterGrantedWebResources(
+                filteredRes, true, false);
+            assertEquals(1, Integer.valueOf(partialGranted.length), "Partial grant filters down to video only");
+            assertEquals(android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE, partialGranted[0], "Video retained");
+
+            assertEquals(WebMediaPermissionCoordinator.FileChooserCapturePlan.FILE_ONLY,
+                WebMediaPermissionCoordinator.classifyFileChooserCapture(
+                    true, Collections.singletonList("image/jpeg"), false),
+                "Policy disabled forces FILE_ONLY even when capture=true");
+            assertEquals(WebMediaPermissionCoordinator.FileChooserCapturePlan.DIRECT_IMAGE_CAPTURE,
+                WebMediaPermissionCoordinator.classifyFileChooserCapture(
+                    true, Collections.singletonList("image/jpeg"), true),
+                "capture=true + image/* -> DIRECT_IMAGE_CAPTURE");
+            assertEquals(WebMediaPermissionCoordinator.FileChooserCapturePlan.DIRECT_VIDEO_CAPTURE,
+                WebMediaPermissionCoordinator.classifyFileChooserCapture(
+                    true, Collections.singletonList("video/mp4"), true),
+                "capture=true + video/* -> DIRECT_VIDEO_CAPTURE");
+            assertEquals(WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_IMAGE_OR_FILE,
+                WebMediaPermissionCoordinator.classifyFileChooserCapture(
+                    false, Collections.singletonList("image/*"), true),
+                "capture=false + image/* -> ASK_IMAGE_OR_FILE");
+            assertEquals(WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_VIDEO_OR_FILE,
+                WebMediaPermissionCoordinator.classifyFileChooserCapture(
+                    false, Collections.singletonList("video/*"), true),
+                "capture=false + video/* -> ASK_VIDEO_OR_FILE");
+            assertEquals(WebMediaPermissionCoordinator.FileChooserCapturePlan.ASK_IMAGE_VIDEO_OR_FILE,
+                WebMediaPermissionCoordinator.classifyFileChooserCapture(
+                    false, Arrays.asList("image/*", "video/*"), true),
+                "capture=false + image+video -> ASK_IMAGE_VIDEO_OR_FILE");
+            assertEquals(WebMediaPermissionCoordinator.FileChooserCapturePlan.FILE_ONLY,
+                WebMediaPermissionCoordinator.classifyFileChooserCapture(
+                    false, Arrays.asList("image/*", "application/pdf"), true),
+                "Mixed image + pdf -> FILE_ONLY");
+
+            // 3. Coordinator state machine tests
+            FakeMediaHost host = new FakeMediaHost();
+            WebMediaPermissionCoordinator coord = new WebMediaPermissionCoordinator(host);
+
+            // Agent mode -> auto-deny, zero dialogs
+            FakeWebPermTarget tAgent = new FakeWebPermTarget("https://kyc.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(1, true, true, true, tAgent);
+            assertEquals(1, Integer.valueOf(tAgent.denyCount), "Agent mode auto-denies");
+            assertTrue(host.confirmReqIds.isEmpty(), "Agent mode shows zero confirm dialogs");
+
+            // Background tab -> auto-deny
+            FakeWebPermTarget tBg = new FakeWebPermTarget("https://kyc.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(2, false, false, true, tBg);
+            assertEquals(1, Integer.valueOf(tBg.denyCount), "Background tab auto-denies");
+
+            // Policy disabled -> auto-deny
+            FakeWebPermTarget tPolicyOff = new FakeWebPermTarget("https://kyc.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(1, true, false, false, tPolicyOff);
+            assertEquals(1, Integer.valueOf(tPolicyOff.denyCount), "Disabled local policy auto-denies");
+
+            // Insecure origin -> auto-deny
+            FakeWebPermTarget tInsecure = new FakeWebPermTarget("http://kyc.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(1, true, false, true, tInsecure);
+            assertEquals(1, Integer.valueOf(tInsecure.denyCount), "Insecure HTTP origin auto-denies");
+
+            // User rejects confirm dialog -> deny once, no runtime permission requested
+            FakeWebPermTarget tReject = new FakeWebPermTarget("https://kyc.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(1, true, false, true, tReject);
+            assertEquals(1, Integer.valueOf(host.confirmReqIds.size()), "Confirm dialog shown");
+            int rejReqId = host.confirmReqIds.get(0).intValue();
+            coord.onUserConfirmDecision(rejReqId, false);
+            coord.onUserConfirmDecision(rejReqId, true); // stale duplicate ignored
+            assertEquals(1, Integer.valueOf(tReject.denyCount), "User rejection settles deny once");
+            assertEquals(0, Integer.valueOf(tReject.grantCount), "Rejected request never grants");
+            assertTrue(host.requestedPermBatches.isEmpty(), "Rejected request never asks OS runtime perms");
+
+            // User accepts & runtime perms already granted -> grants immediately
+            host.grantedPerms.add(android.Manifest.permission.CAMERA);
+            FakeWebPermTarget tFastGrant = new FakeWebPermTarget("https://qr.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(3, true, false, true, tFastGrant);
+            int fastId = host.confirmReqIds.get(host.confirmReqIds.size() - 1).intValue();
+            coord.onUserConfirmDecision(fastId, true);
+            assertEquals(1, Integer.valueOf(tFastGrant.grantCount), "Already-granted OS perm grants immediately");
+            assertEquals(1, Integer.valueOf(host.beforeGrantTabIds.size()), "onBeforeGrantWebPermission invoked");
+            assertEquals(Integer.valueOf(3), host.beforeGrantTabIds.get(0), "Autoplay prepared on tab 3");
+
+            // User accepts & missing perms -> requests missing -> partial grant (camera yes, mic no)
+            host.grantedPerms.clear();
+            FakeWebPermTarget tPartial = new FakeWebPermTarget("https://live.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE,
+                android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE);
+            coord.handleWebPermissionTarget(4, true, false, true, tPartial);
+            int partId = host.confirmReqIds.get(host.confirmReqIds.size() - 1).intValue();
+            coord.onUserConfirmDecision(partId, true);
+            assertEquals(1, Integer.valueOf(host.requestedPermBatches.size()), "Requests missing OS perms");
+            coord.onRuntimePermissionsResult(
+                WebMediaPermissionCoordinator.REQUEST_CODE_MEDIA_PERMISSION,
+                new String[]{ android.Manifest.permission.CAMERA, android.Manifest.permission.RECORD_AUDIO },
+                new int[]{ android.content.pm.PackageManager.PERMISSION_GRANTED,
+                           android.content.pm.PackageManager.PERMISSION_DENIED }
+            );
+            assertEquals(1, Integer.valueOf(tPartial.grantCount), "Partial OS grant still grants allowed subset");
+            assertEquals(1, Integer.valueOf(tPartial.grantedResources.length), "Only CAMERA resource granted");
+            assertEquals(android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE, tPartial.grantedResources[0],
+                "Granted VIDEO_CAPTURE only");
+            assertTrue(!host.notices.isEmpty(), "Partial grant notifies user");
+
+            // Full OS denial -> denies web request
+            host.grantedPerms.clear();
+            FakeWebPermTarget tFullDeny = new FakeWebPermTarget("https://live2.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(5, true, false, true, tFullDeny);
+            int fdId = host.confirmReqIds.get(host.confirmReqIds.size() - 1).intValue();
+            coord.onUserConfirmDecision(fdId, true);
+            coord.onRuntimePermissionsResult(
+                WebMediaPermissionCoordinator.REQUEST_CODE_MEDIA_PERMISSION,
+                new String[]{ android.Manifest.permission.CAMERA },
+                new int[]{ android.content.pm.PackageManager.PERMISSION_DENIED }
+            );
+            assertEquals(1, Integer.valueOf(tFullDeny.denyCount), "Full OS denial settles web deny");
+
+            // Supersede + cancelForTab + onWebPermissionTargetCanceled
+            FakeWebPermTarget tOld = new FakeWebPermTarget("https://old.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(6, true, false, true, tOld);
+            int oldId = host.confirmReqIds.get(host.confirmReqIds.size() - 1).intValue();
+            FakeWebPermTarget tNew = new FakeWebPermTarget("https://new.example.com",
+                android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+            coord.handleWebPermissionTarget(6, true, false, true, tNew);
+            assertEquals(1, Integer.valueOf(tOld.denyCount), "Superseded old request is denied");
+            assertTrue(host.dismissedIds.contains(Integer.valueOf(oldId)), "Superseded dialog dismissed");
+            coord.onWebPermissionTargetCanceled(tNew);
+            assertEquals(0, Integer.valueOf(tNew.denyCount), "WebView-canceled target does not re-call deny()");
+            int newId = host.confirmReqIds.get(host.confirmReqIds.size() - 1).intValue();
+            assertTrue(host.dismissedIds.contains(Integer.valueOf(newId)), "Canceled target dismisses dialog");
+            coord.onUserConfirmDecision(newId, true); // stale confirm ignored
+            assertEquals(0, Integer.valueOf(tNew.grantCount), "Stale confirm after cancel is ignored");
+
+            // Capture runtime permission flow (grant + deny + cancelForTab)
+            final int[] capCounts = new int[]{0, 0};
+            coord.requestCapturePermissions(7, new String[]{ android.Manifest.permission.CAMERA },
+                new Runnable() { @Override public void run() { capCounts[0]++; } },
+                new Runnable() { @Override public void run() { capCounts[1]++; } });
+            coord.onRuntimePermissionsResult(
+                WebMediaPermissionCoordinator.REQUEST_CODE_MEDIA_PERMISSION,
+                new String[]{ android.Manifest.permission.CAMERA },
+                new int[]{ android.content.pm.PackageManager.PERMISSION_GRANTED }
+            );
+            assertEquals(1, Integer.valueOf(capCounts[0]), "Capture permission callback invokes onGranted");
+            assertEquals(0, Integer.valueOf(capCounts[1]), "Capture permission onDenied not called");
+
+            coord.requestCapturePermissions(8, new String[]{ android.Manifest.permission.CAMERA },
+                new Runnable() { @Override public void run() { capCounts[0]++; } },
+                new Runnable() { @Override public void run() { capCounts[1]++; } });
+            coord.cancelForTab(8, "tab-closed");
+            coord.onRuntimePermissionsResult(
+                WebMediaPermissionCoordinator.REQUEST_CODE_MEDIA_PERMISSION,
+                new String[]{ android.Manifest.permission.CAMERA },
+                new int[]{ android.content.pm.PackageManager.PERMISSION_GRANTED }
+            );
+            assertEquals(1, Integer.valueOf(capCounts[0]), "Canceled tab capture callback ignores late OS result");
+
+            coord.requestCapturePermissions(9, new String[]{ android.Manifest.permission.CAMERA },
+                new Runnable() { @Override public void run() { capCounts[0]++; } },
+                new Runnable() { @Override public void run() { capCounts[1]++; } });
+            coord.cancelPendingCapture("superseded");
+            coord.onRuntimePermissionsResult(
+                WebMediaPermissionCoordinator.REQUEST_CODE_MEDIA_PERMISSION,
+                new String[]{ android.Manifest.permission.CAMERA },
+                new int[]{ android.content.pm.PackageManager.PERMISSION_GRANTED }
+            );
+            assertEquals(1, Integer.valueOf(capCounts[0]), "cancelPendingCapture ignores late OS result");
+
+            // Localization for media permission prompt (explicit origin + fallback)
+            AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_EN);
+            try {
+                String trOrigin = AcidLocale.tr(
+                    "网站 https://kyc.example.com 请求使用摄像头和麦克风。\n\n仅本次访问有效，可在「设置 → 隐私与高级」中关闭。");
+                assertEquals(
+                    "Site https://kyc.example.com wants to use your camera and microphone.\n\nAllowed for this visit only. You can disable this in Settings → Privacy & Advanced.",
+                    trOrigin,
+                    "Media permission prompt translates origin cleanly");
+                String trFallback = AcidLocale.tr(
+                    "网站 当前网页 请求使用摄像头。\n\n仅本次访问有效，可在「设置 → 隐私与高级」中关闭。");
+                assertEquals(
+                    "This site wants to use your camera.\n\nAllowed for this visit only. You can disable this in Settings → Privacy & Advanced.",
+                    trFallback,
+                    "Media permission prompt translates fallback origin cleanly");
+            } finally {
+                AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
+            }
+
+            // 4. AcidFileProvider camera_capture isolation & purge
+            assertTrue(AcidFileProvider.isValidCameraCaptureFileName("capture_1700000000000_abcdef012345.jpg"),
+                "Valid .jpg camera capture filename accepted");
+            assertTrue(AcidFileProvider.isValidCameraCaptureFileName("capture_123_0123abcd.mp4"),
+                "Valid .mp4 camera capture filename accepted");
+            assertTrue(!AcidFileProvider.isValidCameraCaptureFileName("../capture_1_0123abcd.jpg"),
+                "Traversal camera filename rejected");
+            assertTrue(!AcidFileProvider.isValidCameraCaptureFileName("capture_1_0123abcd.png"),
+                "Non-jpg/mp4 extension rejected");
+            assertTrue(!AcidFileProvider.isValidCameraCaptureFileName("evil.jpg"),
+                "Arbitrary filename rejected");
+
+            Uri camUri = AcidFileProvider.getCameraCaptureUri(
+                new File(tmpDir, "capture_1700000000000_abcdef012345.jpg"));
+            assertTrue(camUri != null, "Camera capture URI created");
+            assertEquals(AcidFileProvider.BUCKET_CAMERA_CACHE,
+                AcidFileProvider.extractBucketFromPath(camUri.getPath()),
+                "Camera capture URI encodes BUCKET_CAMERA_CACHE");
+            assertTrue(!AcidFileProvider.isSafeFileChooserUri(null, camUri),
+                "isSafeFileChooserUri MUST continue rejecting own FileProvider URIs");
+
+            File cacheBase = new File(tmpDir, "cache_base");
+            File resolvedCam = AcidFileProvider.resolveSafeCameraCacheFileInDir(
+                cacheBase, "capture_1700000000000_abcdef012345.jpg", true);
+            assertTrue(resolvedCam != null && resolvedCam.getParentFile().getName().equals(AcidFileProvider.BUCKET_CAMERA_CACHE),
+                "Camera cache file confined inside camera_capture directory");
+
+            File camDir = new File(cacheBase, AcidFileProvider.BUCKET_CAMERA_CACHE);
+            File stale = new File(camDir, "capture_100_abcdef01.jpg");
+            File fresh = new File(camDir, "capture_200_abcdef02.jpg");
+            File unrelated = new File(camDir, "keep_me.txt");
+            AcidIo.writeFileUtf8Safe(stale, "old");
+            AcidIo.writeFileUtf8Safe(fresh, "new");
+            AcidIo.writeFileUtf8Safe(unrelated, "other");
+            long nowMs = 1_000_000L;
+            stale.setLastModified(nowMs - 60_000L);
+            fresh.setLastModified(nowMs - 1_000L);
+            int purged = AcidFileProvider.purgeStaleCameraCaptureFilesInDir(cacheBase, nowMs, 30_000L);
+            assertEquals(1, Integer.valueOf(purged), "Only expired capture file purged");
+            assertTrue(!stale.exists(), "Expired capture file deleted");
+            assertTrue(fresh.exists(), "Fresh capture file preserved");
+            assertTrue(unrelated.exists(), "Unrelated file untouched by capture purge");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(tmpDir);
+        }
     }
 }

@@ -389,6 +389,12 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
                                 if (mListener != null) mListener.onBlockImagesChanged(isChecked);
                             }
                         }
+                    ),
+                    AcidWidgets.switchRow(
+                        ctx, mIsDarkMode, AcidIcons.ICON_CAMERA, accent,
+                        AcidSettings.SITE_MEDIA_CAPTURE_ENABLED, mDataStore,
+                        "已允许网页按需请求摄像头与麦克风",
+                        "已禁止网页访问摄像头与麦克风"
                     )
                 ));
 

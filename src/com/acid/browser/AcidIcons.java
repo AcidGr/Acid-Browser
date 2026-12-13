@@ -76,6 +76,7 @@ public class AcidIcons {
     public static final int ICON_FULLSCREEN_EXIT = 50;// fullscreen collapse corners
     public static final int ICON_TEXT_SIZE = 51;      // typographic "TT" text size icon
     public static final int ICON_THEME_AUTO = 52;     // half-shaded contrast circle (follow system theme)
+    public static final int ICON_CAMERA = 53;         // camera body with lens circle
 
     /**
      * Parses a subset of SVG path data ("M x y L x y H x V y C x1 y1 x2 y2 x y Z")
@@ -572,6 +573,15 @@ public class AcidIcons {
                     "M 12 12 L 20.3 12 " +
                     "M 12 16.5 L 17.5 16.5"
                 ));
+                break;
+
+            case ICON_CAMERA:
+                // Camera body with raised viewfinder shoulder + center lens circle
+                p.addPath(parseSvgPath(
+                    "M 4 8 H 7.5 L 9.2 5.5 H 14.8 L 16.5 8 H 20 " +
+                    "L 21 9 V 18.5 L 20 19.5 H 4 L 3 18.5 V 9 Z"
+                ));
+                p.addCircle(12f, 13.5f, 3.2f, Path.Direction.CW);
                 break;
 
 
