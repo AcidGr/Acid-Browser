@@ -45,19 +45,13 @@ public class UserscriptManager {
     private final java.util.Map<WebView, UserscriptNativeBridge> mBridges =
         java.util.Collections.synchronizedMap(new java.util.WeakHashMap<WebView, UserscriptNativeBridge>());
     /**
-     * Per-process seed used to derive a distinct bridge token for every script.
+     * Per-process seed used to derive per-navigation, per-script bridge tokens.
      *
-     * <p>Previously this WAS the token, shared by every script. Since
-     * {@link UserscriptShaper#shape} embeds the token inside the same closure as the script
-     * body, any installed script could read {@code _secret} and then impersonate another
-     * script by passing that script's id — defeating {@code @grant} isolation entirely
-     * (e.g. a script with no grant could borrow another script's {@code GM_xmlhttpRequest}
-     * and make credentialed cross-origin requests).
-     *
-     * <p>Tokens are now derived per script id, so a token is only ever valid for the script
-     * it was minted for.
+     * <p>Combined with each {@link UserscriptNativeBridge}'s per-navigation nonce and the target
+     * {@code scriptId} via SHA-256, so a bridge token is scoped to one script on one navigation
+     * and never carries over across navigations or authorizes other scripts.
      */
-    private final String mSecretSeed = newSecret();
+    private final String mSecretSeed = UserscriptNativeBridge.generateRandomHex(16);
     private UserscriptNativeBridge.Host mHost;
     private final UserscriptDependencyResolver mDepResolver;
     private String mBridgeJs = "";
@@ -146,6 +140,25 @@ public class UserscriptManager {
         return false;
     }
 
+    public static boolean isHttpOrHttpsUrl(String url) {
+        if (url == null) return false;
+        String lower = url.trim().toLowerCase(java.util.Locale.ROOT);
+        return lower.startsWith("http://") || lower.startsWith("https://");
+    }
+
+    /**
+     * Rotates the per-navigation bridge nonce and value-change keys, then installs the phase
+     * bootstrap at the start of a real navigation.
+     */
+    public void onPageStarted(WebView wv, String url) {
+        if (wv == null) return;
+        UserscriptNativeBridge existing = mBridges.get(wv);
+        if (existing != null) {
+            existing.onNewNavigation();
+        }
+        injectBootstrap(wv, url);
+    }
+
     /**
      * Installs the phase bootstrap (and the Tampermonkey facade on script sites) as early as
      * the WebView allows. Safe to call more than once per navigation; the JS is guarded.
@@ -157,7 +170,7 @@ public class UserscriptManager {
         if (existing != null) {
             existing.setAllowIsInstalledProbe(scriptSite);
         }
-        if (url.startsWith("about:") || url.startsWith("data:") || url.startsWith("file://")) return;
+        if (!isHttpOrHttpsUrl(url)) return;
         attachToWebView(wv);
         UserscriptNativeBridge bridge = mBridges.get(wv);
         if (bridge != null) {
@@ -200,54 +213,31 @@ public class UserscriptManager {
         }
     }
 
-    private static String newSecret() {
-        byte[] b = new byte[16];
-        new java.security.SecureRandom().nextBytes(b);
-        StringBuilder sb = new StringBuilder();
-        for (byte x : b) sb.append(String.format("%02x", x & 0xff));
-        return sb.toString();
+    private String secretFor(UserscriptNativeBridge bridge, String scriptId) {
+        String nonce = bridge != null ? bridge.getNavNonce() : "";
+        return deriveScriptSecret(mSecretSeed, nonce, scriptId);
     }
 
     /**
-     * Bridge token for one script, derived from the per-process seed.
+     * Derives a per-navigation, per-script bridge token from the process seed and navigation nonce.
      *
-     * <p>Derivation (rather than a stored field) keeps the token stable across
-     * {@link #invalidateCache()} reloads: every script is re-parsed from disk on install,
-     * delete, or enable-toggle, and a freshly generated random token would invalidate the
-     * tokens already living inside pages that are still open. Deriving from an immutable
-     * seed means the token for a given script id never changes until the process restarts.
-     *
-     * @param scriptId the script's file name, as used by {@code ScriptResolver}
-     * @return a 32-hex-char token unique to this script id
+     * <p>The {@code 0x00} separator prevents ambiguity between concatenated parts.
      */
-    public String secretFor(String scriptId) {
-        return deriveScriptSecret(mSecretSeed, scriptId);
-    }
-
-    /**
-     * Derives one script's bridge token from the process seed. Pure and static so the
-     * derivation contract can be tested without an Android {@code Context}.
-     *
-     * <p>The {@code 0x00} separator prevents ambiguity between seed/id concatenations.
-     *
-     * @param seed     per-process random seed
-     * @param scriptId the script's file name; {@code null} is treated as the empty id
-     * @return 32 lowercase hex chars, deterministic for a given seed and id
-     */
-    public static String deriveScriptSecret(String seed, String scriptId) {
-        String id = scriptId != null ? scriptId : "";
-        String base = seed != null ? seed : "";
+    public static String deriveScriptSecret(String seed, String navNonce, String scriptId) {
         try {
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
-            md.update(base.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            md.update((byte) 0);
-            md.update(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            String[] parts = { seed, navNonce, scriptId };
+            for (int p = 0; p < parts.length; p++) {
+                if (p > 0) md.update((byte) 0);
+                String part = parts[p] != null ? parts[p] : "";
+                md.update(part.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
             byte[] digest = md.digest();
             StringBuilder sb = new StringBuilder(32);
             for (int i = 0; i < 16; i++) sb.append(String.format("%02x", digest[i] & 0xff));
             return sb.toString();
         } catch (Exception e) {
-            Log.w(TAG, "Failed to derive a bridge token for " + id, e);
+            Log.w(TAG, "Failed to derive a bridge token", e);
             return "";
         }
     }
@@ -297,18 +287,19 @@ public class UserscriptManager {
             @Override
             public void run() {
                 for (UserscriptNativeBridge b : all) {
+                    String vcKey = b.getValueChangeKey(scriptId);
+                    if (!UserscriptShaper.isValidValueChangeKey(vcKey)) continue;
                     WebView wv = b.getWebView();
                     if (wv == null) continue;
                     String wvUrl = null;
                     try {
                         wvUrl = wv.getUrl();
                     } catch (Exception ignored) {}
-                    if (wvUrl == null || !targetMeta.appliesTo(wvUrl)) {
+                    if (!isHttpOrHttpsUrl(wvUrl) || !targetMeta.appliesTo(wvUrl)) {
                         continue;
                     }
-                    String js = "try{var f=window.__acid_gm_vc&&window.__acid_gm_vc["
-                        + JSONObject.quote(scriptId) + "];if(f)f(" + JSONObject.quote(name) + ","
-                        + oldJs + "," + newJs + "," + (b != origin) + ");}catch(e){}";
+                    String js = UserscriptShaper.buildValueChangeDispatchJs(vcKey, name, oldJs, newJs, b != origin);
+                    if (js.isEmpty()) continue;
                     try {
                         wv.evaluateJavascript(js, null);
                     } catch (Exception ignored) {}
@@ -329,10 +320,11 @@ public class UserscriptManager {
             UserscriptNativeBridge bridge = mBridges.get(wv);
             if (bridge == null) {
                 bridge = new UserscriptNativeBridge(mContext, mStorage, mHttpHandler, null);
+                final UserscriptNativeBridge finalBridge = bridge;
                 bridge.setTokenProvider(new UserscriptNativeBridge.TokenProvider() {
                     @Override
                     public String tokenFor(String scriptId) {
-                        return secretFor(scriptId);
+                        return secretFor(finalBridge, scriptId);
                     }
                 });
                 configureBridge(bridge);
@@ -502,7 +494,7 @@ public class UserscriptManager {
      *              constants. Scripts declared for other phases are skipped.
      */
     public void injectRuntimeAndUserscripts(WebView wv, String url, String runAt) {
-        if (wv == null) return;
+        if (wv == null || !isHttpOrHttpsUrl(url)) return;
         try {
             for (UserscriptMeta meta : loadedScripts()) {
                 if (!meta.enabled) continue;
@@ -527,7 +519,7 @@ public class UserscriptManager {
         } catch (Exception e) {
             Log.w(TAG, "Could not read the current URL before running " + meta.fileName, e);
         }
-        if (!meta.appliesTo(url)) {
+        if (!isHttpOrHttpsUrl(url) || !meta.appliesTo(url)) {
             Log.i(TAG, "Script " + meta.fileName + " does not apply to " + url);
             return false;
         }
@@ -611,7 +603,18 @@ public class UserscriptManager {
     }
 
     private void evaluate(WebView wv, UserscriptMeta meta, List<String> requires) {
-        String shapedJs = UserscriptShaper.shape(meta, requires, secretFor(meta.fileName));
+        UserscriptNativeBridge bridge = mBridges.get(wv);
+        if (bridge == null) return;
+        String secret = secretFor(bridge, meta.fileName);
+        String vcKey = "";
+        if (meta.isGranted("GM_addValueChangeListener")) {
+            vcKey = bridge.getValueChangeKey(meta.fileName);
+            if (vcKey == null) {
+                vcKey = bridge.putValueChangeKeyIfAbsent(
+                    meta.fileName, UserscriptShaper.generateValueChangeCallbackKey());
+            }
+        }
+        String shapedJs = UserscriptShaper.shape(meta, requires, secret, vcKey);
         try {
             wv.evaluateJavascript(shapedJs, null);
         } catch (Exception e) {

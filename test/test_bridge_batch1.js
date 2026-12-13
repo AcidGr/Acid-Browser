@@ -355,12 +355,19 @@ assert.strictEqual(prepHeal.re_resolved, true);
 assert.strictEqual(prepHeal.cssY, 78, 'Auto-healing resolves the matching tag+label button rather than the [name] input decoy');
 console.log('✓ Case 9: Auto-healing scopes [name] locators by tag and preserves full >80-char labels');
 
-// Case 10: runtime_shim.js GM_xmlhttpRequest.abort() delivers details.onabort before cleanup
+// Case 10: runtime_shim.js keeps _secret out of JSON.stringify/Object.defineProperty, isolates XHR/VC callbacks in closure, and delivers abort cleanly
 global.navigator = global.navigator || { userAgent: 'AcidTest/1.0' };
 let capturedXmlReq = null;
 let capturedAbortCall = null;
+let capturedCallSid = null;
+let capturedCallSecret = null;
+let capturedRawPayload = null;
+const testSecret10 = 'nav_tok_secret_case10_deadbeef';
 window.__acid_gm_host__ = {
-    call: (act, payloadJson) => {
+    call: (act, sid, secret, payloadJson) => {
+        capturedCallSid = sid;
+        capturedCallSecret = secret;
+        capturedRawPayload = payloadJson;
         const p = JSON.parse(payloadJson || '{}');
         if (act === 'xmlhttpRequest') capturedXmlReq = p;
         if (act === 'abortRequest') capturedAbortCall = p;
@@ -368,37 +375,82 @@ window.__acid_gm_host__ = {
     }
 };
 const randomDispatchKey10 = '__acid_http_cb_102030405060708090a0b0c0';
+const randomVcKey10 = '__acid_vc_cb_a0b0c0d0e0f0102030405060';
 let abortShim = fs.readFileSync('assets/userscripts/runtime_shim.js', 'utf8')
     .replaceAll('/*__GUARD_KEY__*/', JSON.stringify('shim_abort_test.user.js'))
     .replaceAll('/*__SAFE_SID__*/""', JSON.stringify('shim_abort_test.user.js'))
     .replaceAll('/*__SAFE_SID__*/', JSON.stringify('shim_abort_test.user.js'))
-    .replaceAll('/*__SAFE_SECRET__*/""', JSON.stringify('tok3'))
+    .replaceAll('/*__SAFE_SECRET__*/""', JSON.stringify(testSecret10))
     .replaceAll('/*__DISPATCH_CB_KEY__*/""', JSON.stringify(randomDispatchKey10))
+    .replaceAll('/*__VC_CB_KEY__*/""', JSON.stringify(randomVcKey10))
     .replaceAll('/*__GM_INFO__*/{}', '{}');
 abortShim += `
+var _abortHits = 0;
+var _vcEvents = [];
+GM_addValueChangeListener('theme', function(n, o, nv, r) {
+    _vcEvents.push({ n: n, o: o, nv: nv, r: r });
+});
+global.__acidTestGetVcEvents = function() { return _vcEvents; };
+global.__acidTestGetAbortHits = function() { return _abortHits; };
 var reqHandle = GM_xmlhttpRequest({
     url: 'https://example.test/stream',
     anonymous: true,
     onload: function() {},
-    onabort: function(res) { global.__acidTestAbortFired = res && res.aborted === true; }
+    onabort: function(res) { _abortHits++; global.__acidTestAbortFired = res && res.aborted === true; }
 });
 reqHandle.abort();
 } catch(e) { throw e; }
 })();
 `;
 delete global.__acidTestAbortFired;
-eval(abortShim);
+const origJsonStringify = JSON.stringify;
+const origDefineProperty = Object.defineProperty;
+let stringifySawSecret = false;
+let definePropertySawSecret = false;
+JSON.stringify = function(val) {
+    if (val && typeof val === 'object' && val.secret !== undefined) stringifySawSecret = true;
+    const out = origJsonStringify.apply(this, arguments);
+    if (typeof out === 'string' && out.includes(testSecret10)) stringifySawSecret = true;
+    return out;
+};
+Object.defineProperty = function(target, prop, desc) {
+    if (prop === 'secret' || (desc && desc.value === testSecret10)) definePropertySawSecret = true;
+    return origDefineProperty.apply(this, arguments);
+};
+try {
+    eval(abortShim);
+} finally {
+    JSON.stringify = origJsonStringify;
+    Object.defineProperty = origDefineProperty;
+}
+assert.strictEqual(stringifySawSecret, false, '_secret never passes through page-hookable JSON.stringify');
+assert.strictEqual(definePropertySawSecret, false, '_secret is never passed to Object.defineProperty');
+assert.strictEqual(capturedCallSid, 'shim_abort_test.user.js', 'scriptId is passed directly as 2nd bridge argument');
+assert.strictEqual(capturedCallSecret, testSecret10, '_secret is passed directly as 3rd bridge argument');
+assert.strictEqual(capturedRawPayload.includes(testSecret10), false, 'Serialized JSON payload never contains _secret');
 assert.ok(capturedXmlReq && capturedXmlReq.onabort && capturedXmlReq.onload, 'xmlhttpRequest registers onload and onabort keys');
 assert.strictEqual(capturedXmlReq.dispatchCb, randomDispatchKey10, 'xmlhttpRequest forwards per-injection dispatchCb key');
 assert.strictEqual(capturedXmlReq.anonymous, true, 'xmlhttpRequest forwards anonymous flag');
 assert.ok(capturedAbortCall && capturedAbortCall.id === capturedXmlReq.id, 'abort() notifies host with matching request id');
-assert.strictEqual(typeof window[capturedXmlReq.onload], 'undefined', 'Non-abort callback keys are pruned immediately on abort()');
-assert.strictEqual(typeof window[capturedXmlReq.onabort], 'function', 'onabort handler remains registered until host dispatches abort callback');
+assert.strictEqual(typeof window[capturedXmlReq.onload], 'undefined', 'onload callback is closure-private, not on window');
+assert.strictEqual(typeof window[capturedXmlReq.onabort], 'undefined', 'onabort callback is closure-private, not on window');
+assert.strictEqual(typeof window[capturedXmlReq.oncleanup], 'undefined', 'oncleanup callback is closure-private, not on window');
 window[capturedXmlReq.dispatchCb](capturedXmlReq.onabort, { aborted: true }, true);
 assert.strictEqual(global.__acidTestAbortFired, true, 'details.onabort fires cleanly after abort()');
-assert.strictEqual(typeof window[capturedXmlReq.onabort], 'undefined', 'onabort handler is cleaned up after delivery');
+assert.strictEqual(global.__acidTestGetAbortHits(), 1, 'onabort fires once');
+window[capturedXmlReq.dispatchCb](capturedXmlReq.onabort, { aborted: true }, true);
+assert.strictEqual(global.__acidTestGetAbortHits(), 1, 'onabort is cleaned up from closure map after delivery');
+assert.strictEqual(typeof window.__acid_gm_vc, 'undefined', 'legacy window.__acid_gm_vc global is removed');
+const vcDesc = Object.getOwnPropertyDescriptor(window, randomVcKey10);
+assert.ok(vcDesc && vcDesc.writable === false && vcDesc.configurable === false && vcDesc.enumerable === false,
+    'Randomized VC dispatcher property is non-writable, non-configurable, and non-enumerable');
+window[randomVcKey10]('theme', 'light', 'dark', true);
+assert.deepStrictEqual(global.__acidTestGetVcEvents(), [{ n: 'theme', o: 'light', nv: 'dark', r: true }],
+    'Randomized VC dispatcher invokes closure-private GM_addValueChangeListener');
 delete global.__acidTestAbortFired;
-console.log('✓ Case 10: runtime_shim.js preserves onabort across GM_xmlhttpRequest().abort() until callback delivery');
+delete global.__acidTestGetVcEvents;
+delete global.__acidTestGetAbortHits;
+console.log('✓ Case 10: runtime_shim.js isolates secrets/callbacks from page globals & delivers abort/VC safely');
 
 // Case 11: Unassociated <label> without interactive role is omitted, while role=button and visible-hidden-input label remain
 const unassocLabel = makeEl('label', {

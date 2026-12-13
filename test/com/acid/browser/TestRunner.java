@@ -317,6 +317,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testWebMediaPermissionsAndCameraCapture(); }
         });
 
+        // 49. Userscript Bridge Parameterized Token, Per-Navigation Rotation & Closure Isolation
+        run("49. Userscript Bridge Hardening: Direct-Arg Auth, Fail-Closed Empty Token, Nav Nonce Rotation & Randomized VC Dispatch", new TestCase() {
+            @Override public void execute() throws Exception { testUserscriptBridgeHardening(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -839,8 +844,8 @@ public final class TestRunner {
 
             // C. SHA-256 Script Token Derivation (Tokens must be unique per script ID)
             String seed = "test_seed_123456";
-            String tokenA = UserscriptManager.deriveScriptSecret(seed, "script_a.user.js");
-            String tokenB = UserscriptManager.deriveScriptSecret(seed, "script_b.user.js");
+            String tokenA = UserscriptManager.deriveScriptSecret(seed, "", "script_a.user.js");
+            String tokenB = UserscriptManager.deriveScriptSecret(seed, "", "script_b.user.js");
             assertTrue(tokenA != null && tokenA.length() == 32, "tokenA length is 32 hex chars");
             assertTrue(tokenB != null && tokenB.length() == 32, "tokenB length is 32 hex chars");
             assertTrue(!tokenA.equals(tokenB), "Distinct script IDs must produce distinct tokens");
@@ -857,11 +862,11 @@ public final class TestRunner {
             }, null, null, null);
 
             // Attempting ungranted GM_setValue should be denied
-            String ungrantedCall = bridge.call("setValue", "{\"secret\":\"" + tokenA + "\",\"scriptId\":\"granted.user.js\",\"name\":\"k\",\"value\":\"v\"}");
+            String ungrantedCall = bridge.call("setValue", "granted.user.js", tokenA, "{\"name\":\"k\",\"value\":\"v\"}");
             assertEquals("", ungrantedCall, "Ungranted API call must return empty string and be rejected");
 
             // Attempting call with invalid secret token should be denied
-            String badTokenCall = bridge.call("getValue", "{\"secret\":\"bad_token\",\"scriptId\":\"granted.user.js\",\"name\":\"k\"}");
+            String badTokenCall = bridge.call("getValue", "granted.user.js", "bad_token", "{\"name\":\"k\"}");
             assertEquals("", badTokenCall, "Invalid secret token call must be rejected");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(tmpDir);
@@ -1349,7 +1354,7 @@ public final class TestRunner {
         assertTrue(!tabMeta.isGranted("GM_xmlhttpRequest"), "Tab-indented @grant none must deny GM_xmlhttpRequest");
         List<String> reqDeps = new ArrayList<String>();
         reqDeps.add("const LIB_CONST = 42;");
-        String shapedNoGrant = UserscriptShaper.shape(tabMeta, reqDeps, "super_secret_token_999");
+        String shapedNoGrant = UserscriptShaper.shape(tabMeta, reqDeps, "super_secret_token_999", null);
         assertTrue(!shapedNoGrant.contains("super_secret_token_999"), "@grant none script must not embed native bridge secret in JS closure");
         assertTrue(shapedNoGrant.contains("const LIB_CONST = 42;\n;\n"), "@require dependency injected in function scope without inner try{} block");
 
@@ -1559,7 +1564,7 @@ public final class TestRunner {
         UserscriptMeta unwrapGrantedMeta = UserscriptMeta.parse("unwrap_granted.user.js",
             "// ==UserScript==\n// @name UnwrapGrant\n// @match https://example.com/*\n"
             + "// @unwrap\n// @grant GM_setValue\n// ==/UserScript==\nwindow.testVar = 1;");
-        String shapedSandboxed = UserscriptShaper.shape(unwrapGrantedMeta, null, "secret_tok_abc");
+        String shapedSandboxed = UserscriptShaper.shape(unwrapGrantedMeta, null, "secret_tok_abc", null);
         assertTrue(!shapedSandboxed.contains("Script Body (@unwrap: page scope)"),
             "@unwrap with native bridge grant must NOT run unwrapped in page scope");
         assertTrue(shapedSandboxed.contains("(function(window, unsafeWindow, GM, GM_info"),
@@ -1568,7 +1573,7 @@ public final class TestRunner {
         UserscriptMeta unwrapNoneMeta = UserscriptMeta.parse("unwrap_none.user.js",
             "// ==UserScript==\n// @name UnwrapNone\n// @match https://example.com/*\n"
             + "// @unwrap\n// @grant none\n// ==/UserScript==\nwindow.testVar = 2;");
-        String shapedUnwrap = UserscriptShaper.shape(unwrapNoneMeta, null, "secret_tok_abc");
+        String shapedUnwrap = UserscriptShaper.shape(unwrapNoneMeta, null, "secret_tok_abc", null);
         assertTrue(shapedUnwrap.contains("Script Body (@unwrap: page scope)"),
             "@unwrap with @grant none continues using page scope");
         assertTrue(!shapedUnwrap.contains("secret_tok_abc"),
@@ -2198,7 +2203,8 @@ public final class TestRunner {
         String shapedUnwrap = UserscriptShaper.shape(
             unwrapNoGrant,
             Arrays.asList("window.__acidUnwrapReq = (window.__acidUnwrapReq || 0) + 1;"),
-            "unwrap_secret_tok"
+            "unwrap_secret_tok",
+            null
         );
         assertTrue(!shapedUnwrap.contains("unwrap_secret_tok"), "@unwrap without @grant must not embed native secret");
         assertTrue(shapedUnwrap.contains("window.__acidInjectedUserscripts"), "@unwrap output includes re-entrance guard");
@@ -2647,7 +2653,7 @@ public final class TestRunner {
             "// ==UserScript==\n// @name UnwrapCss\n// @unwrap\n// @grant GM_addStyle\n// ==/UserScript==\nGM_addStyle('body{}');"
         );
         assertTrue(unwrapCssMeta.isGranted("GM_addStyle"), "@grant GM_addStyle parsed cleanly");
-        String shapedCssUnwrap = UserscriptShaper.shape(unwrapCssMeta, null, "native_sec_token");
+        String shapedCssUnwrap = UserscriptShaper.shape(unwrapCssMeta, null, "native_sec_token", null);
         assertTrue(shapedCssUnwrap.contains("GM_addStyle"),
             "@unwrap with shim-only GM_addStyle keeps shim wrapper so GM_addStyle exists");
         assertTrue(!shapedCssUnwrap.contains("native_sec_token"),
@@ -3160,7 +3166,7 @@ public final class TestRunner {
         us3Dir.mkdirs();
         try {
             UserscriptStorage st3 = new UserscriptStorage(us3Dir);
-            String tok3 = UserscriptManager.deriveScriptSecret("seed3", "script_c.user.js");
+            String tok3 = UserscriptManager.deriveScriptSecret("seed3", "", "script_c.user.js");
             UserscriptMeta logMeta = UserscriptMeta.parse("log_only.user.js",
                 "// ==UserScript==\n// @name l\n// @match *://*/*\n// @grant GM_log\n// ==/UserScript==\n");
             UserscriptNativeBridge br3 = new UserscriptNativeBridge(null, st3, null, tok3);
@@ -3181,21 +3187,18 @@ public final class TestRunner {
                 }
             }, null, probeHost, null);
 
-            String logGrantedRes = br3.call("log",
-                "{\"secret\":\"" + tok3 + "\",\"scriptId\":\"log_only.user.js\",\"text\":\"hello\"}");
+            String logGrantedRes = br3.call("log", "log_only.user.js", tok3, "{\"text\":\"hello\"}");
             assertEquals("true", logGrantedRes, "Granted GM_log call succeeds with \"true\"");
 
             // isInstalled denied when probe gate is false even when resolver and host exist
             br3.setAllowIsInstalledProbe(false);
-            String probeBlocked = br3.call("isInstalled",
-                "{\"secret\":\"" + tok3 + "\",\"scriptId\":\"log_only.user.js\",\"name\":\"l\"}");
+            String probeBlocked = br3.call("isInstalled", "log_only.user.js", tok3, "{\"name\":\"l\"}");
             assertEquals("", probeBlocked, "isInstalled probe denied with empty string on non-script-site page");
             assertEquals(Integer.valueOf(0), Integer.valueOf(hostProbeCalls[0]),
                 "Host.isScriptInstalled is not invoked when probe gate is closed");
 
             br3.setAllowIsInstalledProbe(true);
-            String probeAllowed = br3.call("isInstalled",
-                "{\"secret\":\"" + tok3 + "\",\"scriptId\":\"log_only.user.js\",\"name\":\"l\"}");
+            String probeAllowed = br3.call("isInstalled", "log_only.user.js", tok3, "{\"name\":\"l\"}");
             assertEquals("{\"value\":true}", probeAllowed,
                 "isInstalled probe delegates to Host when allowed on script-store site");
             assertEquals(Integer.valueOf(1), Integer.valueOf(hostProbeCalls[0]),
@@ -8701,7 +8704,7 @@ public final class TestRunner {
         assertTrue(!noGrantMeta.isGranted("GM_openInTab"), "Omitted @grant denies GM_openInTab");
         assertTrue(!noGrantMeta.isGranted("GM_log"), "Omitted @grant denies GM_log");
 
-        String shapedDefault = UserscriptShaper.shape(noGrantMeta, null, "secret_tok_999");
+        String shapedDefault = UserscriptShaper.shape(noGrantMeta, null, "secret_tok_999", null);
         assertTrue(!shapedDefault.contains("secret_tok_999"), "Omitted @grant never embeds native bridge secret");
         assertTrue(!shapedDefault.contains("__acid_http_cb_"), "Omitted @grant does not emit HTTP dispatcher key");
 
@@ -8710,8 +8713,8 @@ public final class TestRunner {
             "// ==UserScript==\n// @name XhrScript\n// @match https://app.example/*\n"
             + "// @grant GM_xmlhttpRequest\n// @connect api.example.com\n// ==/UserScript==\nGM_xmlhttpRequest({});");
         assertTrue(xhrMeta.isGranted("GM_xmlhttpRequest"), "Explicit @grant GM_xmlhttpRequest granted");
-        String shapedXhr1 = UserscriptShaper.shape(xhrMeta, null, "xhr_secret_123");
-        String shapedXhr2 = UserscriptShaper.shape(xhrMeta, null, "xhr_secret_123");
+        String shapedXhr1 = UserscriptShaper.shape(xhrMeta, null, "xhr_secret_123", null);
+        String shapedXhr2 = UserscriptShaper.shape(xhrMeta, null, "xhr_secret_123", null);
         assertTrue(shapedXhr1.contains("xhr_secret_123"), "Explicit native grant embeds script secret");
         int k1Idx = shapedXhr1.indexOf("__acid_http_cb_");
         int k2Idx = shapedXhr2.indexOf("__acid_http_cb_");
@@ -9275,6 +9278,112 @@ public final class TestRunner {
             assertTrue(!stale.exists(), "Expired capture file deleted");
             assertTrue(fresh.exists(), "Fresh capture file preserved");
             assertTrue(unrelated.exists(), "Unrelated file untouched by capture purge");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(tmpDir);
+        }
+    }
+
+    private static void testUserscriptBridgeHardening() throws Exception {
+        File tmpDir = File.createTempFile("acid_us_hard_", "_dir");
+        tmpDir.delete();
+        tmpDir.mkdirs();
+        try {
+            UserscriptStorage storage = new UserscriptStorage(tmpDir);
+            final UserscriptMeta grantedMeta = UserscriptMeta.parse("sec.user.js",
+                "// ==UserScript==\n// @name SecTest\n// @match https://app.example/*\n"
+                + "// @grant GM_getValue\n// @grant GM_setValue\n// @grant GM_addValueChangeListener\n"
+                + "// ==/UserScript==\nconsole.log(1);");
+
+            final String seed = "nav_seed_xyz";
+            final UserscriptNativeBridge bridge = new UserscriptNativeBridge(null, storage, null, null);
+            bridge.setTokenProvider(new UserscriptNativeBridge.TokenProvider() {
+                @Override
+                public String tokenFor(String scriptId) {
+                    return UserscriptManager.deriveScriptSecret(seed, bridge.getNavNonce(), scriptId);
+                }
+            });
+            bridge.configure(new UserscriptNativeBridge.ScriptResolver() {
+                @Override
+                public UserscriptMeta findScript(String scriptId) {
+                    return "sec.user.js".equals(scriptId) ? grantedMeta : null;
+                }
+            }, null, null, null);
+
+            String nav1Tok = UserscriptManager.deriveScriptSecret(seed, bridge.getNavNonce(), "sec.user.js");
+            assertEquals("true", bridge.call("setValue", "sec.user.js", nav1Tok, "{\"name\":\"k\",\"value\":\"v1\"}"),
+                "Valid 4-arg direct token call succeeds");
+
+            // JSON-embedded secret/scriptId must NEVER authenticate (zero dual-read)
+            assertEquals("", bridge.call("getValue", "", "",
+                "{\"secret\":\"" + nav1Tok + "\",\"scriptId\":\"sec.user.js\",\"name\":\"k\"}"),
+                "Credentials embedded in jsonArgs alone must be rejected");
+
+            // Rotation invalidates previous navigation's token and clears VC keys
+            String vc1 = bridge.putValueChangeKeyIfAbsent(
+                "sec.user.js", UserscriptShaper.generateValueChangeCallbackKey());
+            assertTrue(UserscriptShaper.isValidValueChangeKey(vc1), "Generated VC callback key is valid");
+            bridge.onNewNavigation();
+            assertEquals(null, bridge.getValueChangeKey("sec.user.js"),
+                "onNewNavigation clears previous value-change callback keys");
+            assertEquals("", bridge.call("getValue", "sec.user.js", nav1Tok, "{\"name\":\"k\"}"),
+                "Previous navigation token is rejected after onNewNavigation()");
+            String nav2Tok = UserscriptManager.deriveScriptSecret(seed, bridge.getNavNonce(), "sec.user.js");
+            assertTrue(!nav1Tok.equals(nav2Tok), "Navigation rotation produces a distinct token");
+            assertTrue(bridge.call("getValue", "sec.user.js", nav2Tok, "{\"name\":\"k\"}").contains("\"v1\""),
+                "Fresh navigation token succeeds");
+
+            // Null / empty TokenProvider output must fail closed even when caller sends ""
+            UserscriptNativeBridge failClosedBridge = new UserscriptNativeBridge(null, storage, null, null);
+            failClosedBridge.setTokenProvider(new UserscriptNativeBridge.TokenProvider() {
+                @Override public String tokenFor(String scriptId) { return null; }
+            });
+            failClosedBridge.configure(new UserscriptNativeBridge.ScriptResolver() {
+                @Override public UserscriptMeta findScript(String scriptId) { return grantedMeta; }
+            }, null, null, null);
+            assertEquals("", failClosedBridge.call("getValue", "sec.user.js", "", "{\"name\":\"k\"}"),
+                "Null TokenProvider token fails closed against empty secret");
+
+            failClosedBridge.setTokenProvider(new UserscriptNativeBridge.TokenProvider() {
+                @Override public String tokenFor(String scriptId) { return ""; }
+            });
+            assertEquals("", failClosedBridge.call("getValue", "sec.user.js", "", "{\"name\":\"k\"}"),
+                "Empty TokenProvider token fails closed against empty secret");
+
+            // UserscriptShaper VC key embedding & legacy __acid_gm_vc removal
+            String shapedVc = UserscriptShaper.shape(grantedMeta, null, nav2Tok, vc1);
+            assertTrue(shapedVc.contains(vc1), "Granted GM_addValueChangeListener embeds randomized VC key");
+            assertTrue(!shapedVc.contains("__acid_gm_vc"), "Shaped script never references legacy __acid_gm_vc");
+
+            String shapedOrphanVc = UserscriptShaper.shape(grantedMeta, null, nav2Tok, null);
+            assertTrue(!shapedOrphanVc.contains("__acid_vc_cb_"),
+                "Null vcCallbackKey never mints an orphaned VC key unknown to native");
+
+            UserscriptMeta noVcMeta = UserscriptMeta.parse("novc.user.js",
+                "// ==UserScript==\n// @name NoVc\n// @match https://app.example/*\n// @grant GM_getValue\n// ==/UserScript==\n;");
+            String shapedNoVc = UserscriptShaper.shape(noVcMeta, null, nav2Tok, null);
+            assertTrue(!shapedNoVc.contains("__acid_vc_cb_"), "Script without GM_addValueChangeListener gets no VC key");
+
+            // Value-change dispatch JS builder escaping & fail-closed validation
+            assertEquals("", UserscriptShaper.buildValueChangeDispatchJs("bad_key", "k", "\"a\"", "\"b\"", true),
+                "Invalid VC key returns empty dispatch JS");
+            String vcJs = UserscriptShaper.buildValueChangeDispatchJs(
+                vc1, "k\u2028", "\"old\u2029\"", "\"new\"", true);
+            assertTrue(vcJs.contains(vc1) && vcJs.contains("\\u2028") && vcJs.contains("\\u2029"),
+                "Valid VC dispatch JS targets randomized key and escapes U+2028/U+2029");
+
+            // UserscriptHttpHandler.buildCallbackDispatchJs has no legacy window[name] fallback
+            assertEquals("", UserscriptHttpHandler.buildCallbackDispatchJs("", "_acid_xhr_1_onload", "{}", true),
+                "Empty dispatchKey returns empty JS (no window[cbName] fallback)");
+            assertEquals("", UserscriptHttpHandler.buildCallbackDispatchJs("bad_dispatch", "_acid_xhr_1_onload", "{}", true),
+                "Invalid dispatchKey returns empty JS");
+
+            // HTTP/HTTPS scheme guard
+            assertTrue(UserscriptManager.isHttpOrHttpsUrl("https://example.com/a"), "https accepted");
+            assertTrue(UserscriptManager.isHttpOrHttpsUrl("  HTTP://example.com/a "), "uppercase http accepted");
+            assertTrue(!UserscriptManager.isHttpOrHttpsUrl("file:///etc/passwd"), "file:// rejected");
+            assertTrue(!UserscriptManager.isHttpOrHttpsUrl("data:text/html,hi"), "data: rejected");
+            assertTrue(!UserscriptManager.isHttpOrHttpsUrl("about:blank"), "about: rejected");
+            assertTrue(!UserscriptManager.isHttpOrHttpsUrl("javascript:alert(1)"), "javascript: rejected");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(tmpDir);
         }

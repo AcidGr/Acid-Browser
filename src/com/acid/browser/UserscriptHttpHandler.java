@@ -12,6 +12,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.Charset;
@@ -38,24 +39,33 @@ public class UserscriptHttpHandler {
         new java.util.concurrent.ConcurrentHashMap<String, Inflight>();
 
     private static final class Inflight {
+        final WeakReference<WebView> webViewRef;
+        final String scriptId;
         volatile boolean aborted = false;
         volatile JSONObject details;
         volatile String origin;
         volatile HttpURLConnection conn;
         volatile AcidAsync.Handle handle;
+
+        Inflight(WebView webView, String scriptId, JSONObject details) {
+            this.webViewRef = webView != null ? new WeakReference<WebView>(webView) : null;
+            this.scriptId = scriptId != null ? scriptId : "";
+            this.details = details;
+        }
     }
 
-    public void executeRequest(final WebView webView, final JSONObject details) {
-        executeRequest(webView, details, null);
+    private static String inflightKey(WebView webView, String scriptId, String reqId) {
+        return System.identityHashCode(webView) + "\0" + (scriptId != null ? scriptId : "") + "\0" + reqId;
     }
 
-    public void executeRequest(final WebView webView, final JSONObject details, final UserscriptMeta meta) {
+    public void executeRequest(final WebView webView, final String scriptId, final JSONObject details, final UserscriptMeta meta) {
         if (webView == null || details == null) return;
 
         final String reqId = details.optString("id", "");
-        final Inflight flight = new Inflight();
-        flight.details = details;
-        if (!reqId.isEmpty()) mInflight.put(reqId, flight);
+        final String ownerId = scriptId != null ? scriptId : "";
+        final String key = reqId.isEmpty() ? "" : inflightKey(webView, ownerId, reqId);
+        final Inflight flight = new Inflight(webView, ownerId, details);
+        if (!key.isEmpty()) mInflight.put(key, flight);
 
         mMainHandler.post(new Runnable() {
             @Override
@@ -63,11 +73,11 @@ public class UserscriptHttpHandler {
                 final String origin = extractOrigin(safeGetUrl(webView));
                 flight.origin = origin;
                 if (flight.aborted) {
-                    if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
+                    if (!key.isEmpty()) mInflight.remove(key, flight);
                     return;
                 }
                 if (origin == null) {
-                    if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
+                    if (!key.isEmpty()) mInflight.remove(key, flight);
                     Log.w(TAG, "Skipping GM_xmlhttpRequest: unavailable or non-HTTP(S) page origin");
                     JSONObject errObj = new JSONObject();
                     try {
@@ -92,7 +102,7 @@ public class UserscriptHttpHandler {
                 }, new AcidAsync.Callback<JSONObject>() {
                     @Override
                     public void onSuccess(JSONObject responseObj) {
-                        if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
+                        if (!key.isEmpty()) mInflight.remove(key, flight);
                         if (flight.aborted) return;
                         dispatchCallback(webView, details, responseObj, "onreadystatechange", origin);
                         dispatchCallback(webView, details, responseObj, "onload", origin);
@@ -100,7 +110,7 @@ public class UserscriptHttpHandler {
 
                     @Override
                     public void onError(Exception error) {
-                        if (!reqId.isEmpty()) mInflight.remove(reqId, flight);
+                        if (!key.isEmpty()) mInflight.remove(key, flight);
                         if (flight.aborted) return;
                         boolean timedOut = error instanceof java.net.SocketTimeoutException;
                         Log.w(TAG, "GM_xmlhttpRequest " + (timedOut ? "timed out" : "failed"), error);
@@ -120,10 +130,15 @@ public class UserscriptHttpHandler {
     }
 
     /** Cancels a request started by {@link #executeRequest}; the script's onabort fires. */
-    public void abort(final WebView webView, String reqId) {
-        if (reqId == null || reqId.isEmpty()) return;
-        final Inflight flight = mInflight.remove(reqId);
-        if (flight == null) return;
+    public void abort(final WebView webView, final String scriptId, String reqId) {
+        if (webView == null || reqId == null || reqId.isEmpty()) return;
+        String ownerId = scriptId != null ? scriptId : "";
+        String key = inflightKey(webView, ownerId, reqId);
+        final Inflight flight = mInflight.get(key);
+        if (flight == null || flight.webViewRef == null || flight.webViewRef.get() != webView
+            || !ownerId.equals(flight.scriptId) || !mInflight.remove(key, flight)) {
+            return;
+        }
         flight.aborted = true;
         try {
             if (flight.handle != null) flight.handle.cancel();
@@ -152,7 +167,7 @@ public class UserscriptHttpHandler {
     }
 
     JSONObject executeRequestForTest(JSONObject details, AcidHttp.UrlValidator validator) throws Exception {
-        return doHttpRequest(details, new Inflight(), null, null, validator);
+        return doHttpRequest(details, new Inflight(null, "", details), null, null, validator);
     }
 
     JSONObject executeRequestForTest(
@@ -161,7 +176,7 @@ public class UserscriptHttpHandler {
         String pageOrigin,
         AcidHttp.UrlValidator validator
     ) throws Exception {
-        return doHttpRequest(details, new Inflight(), meta, pageOrigin, validator);
+        return doHttpRequest(details, new Inflight(null, "", details), meta, pageOrigin, validator);
     }
 
     private JSONObject doHttpRequest(
@@ -477,8 +492,13 @@ public class UserscriptHttpHandler {
         final String event,
         final Inflight flight
     ) {
-        if (flight == null) return;
-        dispatchCallback(webView, details, responseObj, event, flight.origin);
+        if (webView == null || details == null || responseObj == null || flight == null) return;
+        mMainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                dispatchCallbackOnMain(webView, details, responseObj, event, flight.origin, true);
+            }
+        });
     }
 
     private void dispatchCallbackOnMain(
@@ -518,24 +538,16 @@ public class UserscriptHttpHandler {
         try {
             String dispatchKey = details.optString("dispatchCb", "");
             String js = buildCallbackDispatchJs(dispatchKey, cbName, payloadJson, last);
-            webView.evaluateJavascript(js, null);
+            if (!js.isEmpty()) {
+                webView.evaluateJavascript(js, null);
+            }
         } catch (Exception e) {
             Log.w(TAG, "Failed to dispatch userscript HTTP callback", e);
         }
     }
 
     static boolean isValidDispatchKey(String key) {
-        if (key == null) return false;
-        final String prefix = "__acid_http_cb_";
-        if (!key.startsWith(prefix)) return false;
-        int suffixLen = key.length() - prefix.length();
-        if (suffixLen < 16 || suffixLen > 64) return false;
-        for (int i = prefix.length(); i < key.length(); i++) {
-            char c = key.charAt(i);
-            boolean isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-            if (!isHex) return false;
-        }
-        return true;
+        return UserscriptShaper.isValidRandomCallbackKey(key, UserscriptShaper.HTTP_CB_PREFIX);
     }
 
     static String buildCallbackDispatchJs(
@@ -544,20 +556,14 @@ public class UserscriptHttpHandler {
         String payloadJson,
         boolean last
     ) {
-        String name = JSONObject.quote(cbName != null ? cbName : "");
-        String safePayload = (payloadJson != null ? payloadJson : "{}")
-            .replace("\u2028", "\\u2028")
-            .replace("\u2029", "\\u2029");
-        if (isValidDispatchKey(dispatchKey)) {
-            String quotedDispatch = JSONObject.quote(dispatchKey);
-            return "try{var _d=window[" + quotedDispatch + "];if(typeof _d==='function'){_d("
-                + name + "," + safePayload + "," + last + ");}else{var _f=window["
-                + name + "];if(typeof _f==='function'){" + (last ? "delete window[" + name + "];" : "")
-                + "_f(" + safePayload + ");}}}catch(e){console.error('[AcidUserscriptHttpCallbackError]',e);}";
+        if (!isValidDispatchKey(dispatchKey)) {
+            return "";
         }
-        return "try{var _f=window[" + name + "];if(typeof _f==='function'){"
-            + (last ? "delete window[" + name + "];" : "")
-            + "_f(" + safePayload + ");}}catch(e){console.error('[AcidUserscriptHttpCallbackError]',e);}";
+        String name = JSONObject.quote(cbName != null ? cbName : "");
+        String safePayload = UserscriptShaper.escapeJsLineSeparators(payloadJson != null ? payloadJson : "{}");
+        String quotedDispatch = JSONObject.quote(dispatchKey);
+        return "try{var _d=window[" + quotedDispatch + "];if(typeof _d==='function'){_d("
+            + name + "," + safePayload + "," + last + ");}}catch(e){console.error('[AcidUserscriptHttpCallbackError]',e);}";
     }
 
     private static String safeGetUrl(WebView webView) {

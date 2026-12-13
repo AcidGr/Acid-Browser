@@ -12,7 +12,7 @@
   function installed(name, ns) {
     if (!host || !host.call) return false;
     try {
-      var r = JSON.parse(host.call('isInstalled', _safeStr({
+      var r = JSON.parse(host.call('isInstalled', '', '', _safeStr({
         name: String(name || ''), namespace: String(ns || '') })));
       return !!(r && r.value);
     } catch(e) { return false; }

@@ -1487,9 +1487,8 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
                 }
                 mMediaPermissionCoordinator.cancelForTab(tab.id, "navigated");
                 mUploadManager.cancelForTab(tab.id, "navigated");
-                // Install the phase bootstrap first; it reports document-start / end / idle
-                // back to us when the page really reaches them.
-                mUserscriptManager.injectBootstrap(view, url);
+                // Rotate per-navigation userscript tokens/keys and install the phase bootstrap.
+                mUserscriptManager.onPageStarted(view, url);
                 AdBlockManager.getInstance(mContext).injectElementHidingCss(view, url);
                 if (mDataStore != null && mDataStore.isDoNotTrackEnabled()) {
                     view.evaluateJavascript("try{Object.defineProperty(navigator,'doNotTrack',{get:function(){return'1';},configurable:true,enumerable:true});}catch(e){}", null);

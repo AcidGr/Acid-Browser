@@ -63,6 +63,7 @@ public class UserscriptHostBridge implements UserscriptNativeBridge.Host {
                 } catch (Exception e) {
                     return;
                 }
+                if (!UserscriptManager.isHttpOrHttpsUrl(url)) return;
                 mManager.injectPhase(wv, url, phase);
             }
         });

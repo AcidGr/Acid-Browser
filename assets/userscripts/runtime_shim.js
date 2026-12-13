@@ -21,15 +21,24 @@ try {
   var _secret = /*__SAFE_SECRET__*/"";
   var _sid = /*__SAFE_SID__*/"";
   var _dispatchKey = /*__DISPATCH_CB_KEY__*/"";
-  var _stringify = JSON.stringify.bind(JSON), _parse = JSON.parse.bind(JSON);
+  var _vcKey = /*__VC_CB_KEY__*/"";
+  var _stringify = JSON.stringify, _parse = JSON.parse;
   var _defProp = Object.defineProperty;
+  var _getOwnDesc = Object.getOwnPropertyDescriptor;
+  var _create = Object.create;
+  var _lockWindowFn = function(key, fn) {
+    if (!key) return;
+    try {
+      if (!_getOwnDesc(window, key)) {
+        _defProp(window, key, {
+          value: fn, writable: false, configurable: false, enumerable: false
+        });
+      }
+    } catch(e) {}
+  };
   var _callHost = function(act, obj) {
     if (!_host || !_host.call) return '';
-    obj = obj || {};
-    _defProp(obj, 'toJSON', { value: undefined, enumerable: false, configurable: true, writable: true });
-    _defProp(obj, 'secret', { value: _secret, enumerable: true, configurable: true, writable: true });
-    _defProp(obj, 'scriptId', { value: _sid, enumerable: true, configurable: true, writable: true });
-    try { return _host.call(act, _stringify(obj)); } catch(e){ return ''; }
+    try { return _host.call(act, _sid, _secret, obj ? _stringify(obj) : '{}'); } catch(e){ return ''; }
   };
   var _val = function(res, def) {
     if (!res) return def;
@@ -51,19 +60,19 @@ try {
   var GM_deleteValues = function(keys) { if (keys && keys.length) for (var i = 0; i < keys.length; i++) GM_deleteValue(keys[i]); };
 
   // ---- value change listeners ----
-  var _listeners = {}, _lid = 0;
+  var _listeners = _create(null), _lid = 0;
   var GM_addValueChangeListener = function(name, cb) {
     if (typeof cb !== 'function') return 0;
     var id = ++_lid; _listeners[id] = { name: String(name), cb: cb }; return id;
   };
   var GM_removeValueChangeListener = function(id) { delete _listeners[id]; };
-  window.__acid_gm_vc = window.__acid_gm_vc || {};
-  window.__acid_gm_vc[_sid] = function(name, oldV, newV, remote) {
+  var _dispatchVc = function(name, oldV, newV, remote) {
     for (var id in _listeners) {
       var l = _listeners[id];
       if (l.name === name) { try { l.cb(name, oldV, newV, !!remote); } catch(e){ console.error(e); } }
     }
   };
+  _lockWindowFn(_vcKey, _dispatchVc);
 
   // ---- DOM ----
   var GM_addStyle = function(css) {
@@ -118,6 +127,7 @@ try {
   var GM_info = /*__GM_INFO__*/{};
 
   // ---- network ----
+  var _xhrCbs = _create(null);
   var GM_xmlhttpRequest = function(details) {
     if (!details || !details.url) return { abort: function(){} };
     var id = '_acid_xhr_' + _acidRand(10);
@@ -132,8 +142,8 @@ try {
         try { clearTimeout(cleanTimer); } catch(e){}
         cleanTimer = null;
       }
-      names.forEach(function(n) { try { delete window[id + '_' + n]; } catch(e){} });
-      try { delete window[cleanKey]; } catch(e){}
+      for (var ni = 0; ni < names.length; ni++) { delete _xhrCbs[id + '_' + names[ni]]; }
+      delete _xhrCbs[cleanKey];
     };
     var req = {
       id: id, url: String(details.url),
@@ -159,13 +169,13 @@ try {
       if (typeof fn === 'function') {
         hasCallback = true;
         var key = id + '_' + n;
-        window[key] = function(r) {
+        _xhrCbs[key] = function(r) {
           try { if (r) r.context = details.context; fn(r); } catch(e){ console.error(e); }
           finally {
             if (n === 'onreadystatechange') {
               if (r && r.readyState === 4) {
                 if (typeof details.onload === 'function') {
-                  try { delete window[key]; } catch(e){}
+                  delete _xhrCbs[key];
                 } else {
                   _clean();
                 }
@@ -179,7 +189,7 @@ try {
       }
     });
     if (hasCallback) {
-      window[cleanKey] = _clean;
+      _xhrCbs[cleanKey] = _clean;
       req.oncleanup = cleanKey;
     }
     _callHost('xmlhttpRequest', req);
@@ -189,9 +199,9 @@ try {
           _clean();
         } else {
           // Keep onabort registered so host-dispatched abort reaches details.onabort before cleanup.
-          names.forEach(function(n) {
-            if (n !== 'onabort') { try { delete window[id + '_' + n]; } catch(e){} }
-          });
+          for (var ni = 0; ni < names.length; ni++) {
+            if (names[ni] !== 'onabort') { delete _xhrCbs[id + '_' + names[ni]]; }
+          }
           if (!cleaned && !cleanTimer) {
             cleanTimer = setTimeout(_clean, 1500);
           }
@@ -237,29 +247,16 @@ try {
           obj.response = obj.responseText;
         }
       }
-      var fn = window[name];
+      var fn = _xhrCbs[name];
       if (typeof fn === 'function') {
         if (last) {
-          delete window[name];
+          delete _xhrCbs[name];
         }
         fn(obj);
       }
     } catch(e) { console.error('[AcidUserscriptHttpCallbackError]', e); }
   };
-  if (_dispatchKey) {
-    try {
-      var _dDesc = Object.getOwnPropertyDescriptor(window, _dispatchKey);
-      if (!_dDesc || _dDesc.configurable) {
-        _defProp(window, _dispatchKey, {
-          value: _dispatchHttpCb, writable: false, configurable: false, enumerable: false
-        });
-      } else if (_dDesc.writable) {
-        window[_dispatchKey] = _dispatchHttpCb;
-      }
-    } catch(e) {
-      try { window[_dispatchKey] = _dispatchHttpCb; } catch(e2){}
-    }
-  }
+  _lockWindowFn(_dispatchKey, _dispatchHttpCb);
 
   // ---- GM.* promise API (filtered by @grant) ----
   var _rawGrants = (GM_info && GM_info.script && Array.isArray(GM_info.script.grant)) ? GM_info.script.grant : [];

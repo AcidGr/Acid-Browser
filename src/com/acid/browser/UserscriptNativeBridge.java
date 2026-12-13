@@ -11,7 +11,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Native bridge object exposed to WebView JavaScript context as {@code __acid_gm_host__}.
@@ -22,14 +26,27 @@ import java.util.List;
  * <p>One instance exists per WebView: HTTP callbacks must return to the tab that issued the
  * request, which a single shared instance could not guarantee.
  *
- * <p>Security: every call must carry the per-process {@code secret} that only the injected
- * userscript closure knows, and the target script must hold the {@code @grant} for the API.
- * A page's own JavaScript can see this object but cannot get past either check.
+ * <p>Security: callers pass {@code (action, scriptId, secret, jsonArgs)} directly to
+ * {@link #call(String, String, String, String)} without serializing credentials through
+ * page-hookable {@code JSON.stringify}, and tokens plus value-change callback keys are scoped
+ * per navigation via {@link #onNewNavigation()}.
  */
 public class UserscriptNativeBridge {
 
     private static final String TAG = "AcidUserscriptBridge";
     public static final String JS_INTERFACE_NAME = "__acid_gm_host__";
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    static String generateRandomHex(int byteCount) {
+        byte[] bytes = new byte[byteCount];
+        RANDOM.nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(byteCount * 2);
+        for (byte b : bytes) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
 
     /** Looks up an installed script by id (its file name). */
     public interface ScriptResolver {
@@ -63,6 +80,8 @@ public class UserscriptNativeBridge {
     private ValueChangeSink mValueSink;
     private WeakReference<WebView> mWebViewRef;
     private volatile boolean mAllowIsInstalledProbe = false;
+    private volatile String mNavNonce = generateRandomHex(16);
+    private final ConcurrentHashMap<String, String> mValueChangeKeys = new ConcurrentHashMap<String, String>();
 
     public UserscriptNativeBridge(
         Context context,
@@ -99,7 +118,7 @@ public class UserscriptNativeBridge {
      *
      * @return the expected token, or {@code null} when no token is enforced at all
      */
-    private String expectedTokenFor(String scriptId, UserscriptMeta meta) {
+    private String expectedTokenFor(String scriptId) {
         if (mTokenProvider != null) {
             // An unknown script id has no token, so a call naming one can never authenticate.
             // Returning null here would mean "no check"; return an unmatchable value instead.
@@ -130,6 +149,34 @@ public class UserscriptNativeBridge {
         mAllowIsInstalledProbe = allow;
     }
 
+    public void onNewNavigation() {
+        mNavNonce = generateRandomHex(16);
+        mValueChangeKeys.clear();
+    }
+
+    public String getNavNonce() {
+        return mNavNonce;
+    }
+
+    public String putValueChangeKeyIfAbsent(String scriptId, String vcKey) {
+        if (scriptId == null || scriptId.isEmpty() || vcKey == null || vcKey.isEmpty()) return "";
+        String prev = mValueChangeKeys.putIfAbsent(scriptId, vcKey);
+        return prev != null ? prev : vcKey;
+    }
+
+    public String getValueChangeKey(String scriptId) {
+        if (scriptId == null || scriptId.isEmpty()) return null;
+        return mValueChangeKeys.get(scriptId);
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null) return false;
+        return MessageDigest.isEqual(
+            a.getBytes(StandardCharsets.UTF_8),
+            b.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
     public WebView getWebView() {
         return mWebViewRef != null ? mWebViewRef.get() : null;
     }
@@ -154,7 +201,7 @@ public class UserscriptNativeBridge {
     }
 
     @JavascriptInterface
-    public String call(String action, String jsonArgs) {
+    public String call(String action, String scriptId, String secret, String jsonArgs) {
         if (action == null) return "";
         try {
             JSONObject args = jsonArgs != null && !jsonArgs.isEmpty()
@@ -163,17 +210,16 @@ public class UserscriptNativeBridge {
 
             boolean isPublicAction = "requestInjection".equals(action) || "isInstalled".equals(action);
 
-            String scriptId = args.optString("scriptId", "default");
-            UserscriptMeta meta = (mResolver != null) ? mResolver.findScript(scriptId) : null;
+            String resolvedScriptId = (scriptId != null && !scriptId.isEmpty()) ? scriptId : "default";
+            String providedSecret = secret != null ? secret : "";
+            UserscriptMeta meta = (mResolver != null) ? mResolver.findScript(resolvedScriptId) : null;
 
-            // Token check runs against the token minted for THIS script id, never a shared one.
-            // Checking before resolving the id (the previous order) let any script that could
-            // read its own embedded token impersonate a more privileged script by passing that
-            // script's id, since every script used to share a single process-wide token.
+            // Token check runs against the token minted for THIS script id and navigation,
+            // passed directly as a parameter without serializing through JSON.stringify.
             if (!isPublicAction) {
-                String expected = expectedTokenFor(scriptId, meta);
-                if (expected != null && !expected.equals(args.optString("secret", ""))) {
-                    Log.w(TAG, "Rejected bridge call '" + action + "': bad or missing token for " + scriptId);
+                String expected = expectedTokenFor(resolvedScriptId);
+                if (expected != null && (expected.isEmpty() || !constantTimeEquals(expected, providedSecret))) {
+                    Log.w(TAG, "Rejected bridge call '" + action + "': bad or missing token for " + resolvedScriptId);
                     return "";
                 }
             }
@@ -181,7 +227,7 @@ public class UserscriptNativeBridge {
             String[] needed = grantsFor(action);
             if (needed.length > 0) {
                 if (mResolver != null && (meta == null || !meta.isGranted(needed))) {
-                    Log.w(TAG, "Rejected '" + action + "' for " + scriptId + ": unregistered script or missing @grant");
+                    Log.w(TAG, "Rejected '" + action + "' for " + resolvedScriptId + ": unregistered script or missing @grant");
                     return "";
                 }
             }
@@ -190,10 +236,10 @@ public class UserscriptNativeBridge {
                 String name = args.optString("name", "");
                 Object value = args.opt("value");
                 if (!name.isEmpty() && mStorage != null) {
-                    Object old = mStorage.getValue(scriptId, name, null);
-                    mStorage.setValue(scriptId, name, value, true);
+                    Object old = mStorage.getValue(resolvedScriptId, name, null);
+                    mStorage.setValue(resolvedScriptId, name, value, true);
                     if (mValueSink != null) {
-                        mValueSink.onValueChanged(this, scriptId, name, old, value);
+                        mValueSink.onValueChanged(this, resolvedScriptId, name, old, value);
                     }
                 }
                 return "true";
@@ -203,7 +249,7 @@ public class UserscriptNativeBridge {
                 String name = args.optString("name", "");
                 Object defaultValue = args.has("defaultValue") ? args.opt("defaultValue") : null;
                 if (!name.isEmpty() && mStorage != null) {
-                    Object val = mStorage.getValue(scriptId, name, defaultValue);
+                    Object val = mStorage.getValue(resolvedScriptId, name, defaultValue);
                     JSONObject res = new JSONObject();
                     res.put("value", val == null ? JSONObject.NULL : val);
                     return res.toString();
@@ -214,10 +260,10 @@ public class UserscriptNativeBridge {
             if ("deleteValue".equals(action)) {
                 String name = args.optString("name", "");
                 if (!name.isEmpty() && mStorage != null) {
-                    Object old = mStorage.getValue(scriptId, name, null);
-                    boolean ok = mStorage.deleteValue(scriptId, name, true);
+                    Object old = mStorage.getValue(resolvedScriptId, name, null);
+                    boolean ok = mStorage.deleteValue(resolvedScriptId, name, true);
                     if (ok && mValueSink != null) {
-                        mValueSink.onValueChanged(this, scriptId, name, old, null);
+                        mValueSink.onValueChanged(this, resolvedScriptId, name, old, null);
                     }
                     return ok ? "true" : "false";
                 }
@@ -227,7 +273,7 @@ public class UserscriptNativeBridge {
             if ("listValues".equals(action)) {
                 JSONArray arr = new JSONArray();
                 if (mStorage != null) {
-                    List<String> list = mStorage.listValues(scriptId);
+                    List<String> list = mStorage.listValues(resolvedScriptId);
                     for (String k : list) {
                         arr.put(k);
                     }
@@ -257,7 +303,7 @@ public class UserscriptNativeBridge {
             if ("xmlhttpRequest".equals(action)) {
                 WebView wv = getWebView();
                 if (wv != null && mHttpHandler != null) {
-                    mHttpHandler.executeRequest(wv, args, meta);
+                    mHttpHandler.executeRequest(wv, resolvedScriptId, args, meta);
                     return "true";
                 }
                 return "false";
@@ -265,7 +311,7 @@ public class UserscriptNativeBridge {
 
             if ("abortRequest".equals(action)) {
                 if (mHttpHandler != null) {
-                    mHttpHandler.abort(getWebView(), args.optString("id", ""));
+                    mHttpHandler.abort(getWebView(), resolvedScriptId, args.optString("id", ""));
                 }
                 return "true";
             }

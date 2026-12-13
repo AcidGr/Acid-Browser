@@ -21,19 +21,59 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class UserscriptShaper {
 
+    static final String HTTP_CB_PREFIX = "__acid_http_cb_";
+    static final String VC_CB_PREFIX = "__acid_vc_cb_";
+
     private static final Map<String, String> sTemplateCache = new ConcurrentHashMap<String, String>();
     private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
     private static Context sContext;
 
-    static String generateDispatchCallbackKey() {
-        byte[] bytes = new byte[12];
+    private static String generateRandomHex(int byteCount) {
+        byte[] bytes = new byte[byteCount];
         RANDOM.nextBytes(bytes);
-        StringBuilder sb = new StringBuilder("__acid_http_cb_");
+        StringBuilder sb = new StringBuilder(byteCount * 2);
         for (byte b : bytes) {
             sb.append(Character.forDigit((b >> 4) & 0xF, 16));
             sb.append(Character.forDigit(b & 0xF, 16));
         }
         return sb.toString();
+    }
+
+    static String generateDispatchCallbackKey() {
+        return HTTP_CB_PREFIX + generateRandomHex(12);
+    }
+
+    static String generateValueChangeCallbackKey() {
+        return VC_CB_PREFIX + generateRandomHex(12);
+    }
+
+    static boolean isValidRandomCallbackKey(String key, String prefix) {
+        if (key == null || prefix == null || !key.startsWith(prefix)) return false;
+        int suffixLen = key.length() - prefix.length();
+        if (suffixLen < 16 || suffixLen > 64) return false;
+        for (int i = prefix.length(); i < key.length(); i++) {
+            char c = key.charAt(i);
+            boolean isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!isHex) return false;
+        }
+        return true;
+    }
+
+    static boolean isValidValueChangeKey(String key) {
+        return isValidRandomCallbackKey(key, VC_CB_PREFIX);
+    }
+
+    static String escapeJsLineSeparators(String s) {
+        return s == null ? "" : s.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+    }
+
+    static String buildValueChangeDispatchJs(String vcKey, String name, String oldJs, String newJs, boolean remote) {
+        if (!isValidValueChangeKey(vcKey)) return "";
+        String safeName = escapeJsLineSeparators(JSONObject.quote(name != null ? name : ""));
+        String safeOld = escapeJsLineSeparators(oldJs != null ? oldJs : "undefined");
+        String safeNew = escapeJsLineSeparators(newJs != null ? newJs : "undefined");
+        return "try{var _vc=window[" + JSONObject.quote(vcKey) + "];if(typeof _vc==='function'){_vc("
+            + safeName + "," + safeOld + "," + safeNew + "," + remote + ");}}catch(e){}";
     }
 
     /**
@@ -57,11 +97,12 @@ public class UserscriptShaper {
     /**
      * Builds executable JavaScript code ready for {@code WebView.evaluateJavascript}.
      *
-     * @param meta     userscript metadata and body
-     * @param requires list of pre-fetched dependency script sources
-     * @param secret   bridge token the native side expects on every call; may be null
+     * @param meta          userscript metadata and body
+     * @param requires      list of pre-fetched dependency script sources
+     * @param secret        bridge token the native side expects on every call; may be null
+     * @param vcCallbackKey per-navigation randomized value-change callback key, or null
      */
-    public static String shape(UserscriptMeta meta, List<String> requires, String secret) {
+    public static String shape(UserscriptMeta meta, List<String> requires, String secret, String vcCallbackKey) {
         if (meta == null || meta.body == null || meta.body.trim().isEmpty()) {
             return "";
         }
@@ -94,6 +135,9 @@ public class UserscriptShaper {
         } catch (Exception ignored) {}
         String gmInfoJson = gmInfo.toString();
         String dispatchCbKey = meta.isGranted("GM_xmlhttpRequest") ? generateDispatchCallbackKey() : "";
+        String effectiveVcKey = (meta.isGranted("GM_addValueChangeListener") && isValidValueChangeKey(vcCallbackKey))
+            ? vcCallbackKey
+            : "";
 
         String template = getTemplate("userscripts/runtime_shim.js");
         String shimHeader = template
@@ -102,6 +146,7 @@ public class UserscriptShaper {
             .replace("/*__SAFE_SID__*/", safeScriptId)
             .replace("/*__SAFE_SECRET__*/\"\"", safeSecret)
             .replace("/*__DISPATCH_CB_KEY__*/\"\"", JSONObject.quote(dispatchCbKey))
+            .replace("/*__VC_CB_KEY__*/\"\"", JSONObject.quote(effectiveVcKey))
             .replace("/*__GM_INFO__*/{}", gmInfoJson);
 
         if (meta.unwrap && !hasAnyShimApiGrant(meta)) {
