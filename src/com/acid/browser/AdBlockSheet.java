@@ -32,6 +32,8 @@ public class AdBlockSheet extends AcidBottomSheetView {
 
     private String mDraftSubUrl = null;
     private String mDraftCustomRules = null;
+    private AcidAsync.Handle mLoadCustomRulesHandle = null;
+    private int mLoadCustomGen = 0;
 
     public AdBlockSheet(Context context, AdBlockManager manager, OnAdBlockStateChangeListener listener) {
         super(context);
@@ -40,8 +42,29 @@ public class AdBlockSheet extends AcidBottomSheetView {
         setRootPage(buildAdBlockPage());
     }
 
+    private void cancelCustomRulesLoad() {
+        mLoadCustomGen++;
+        if (mLoadCustomRulesHandle != null) {
+            mLoadCustomRulesHandle.cancel();
+            mLoadCustomRulesHandle = null;
+        }
+    }
+
+    @Override
+    public void dismiss() {
+        cancelCustomRulesLoad();
+        super.dismiss();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelCustomRulesLoad();
+        super.onDetachedFromWindow();
+    }
+
     @Override
     protected void onResetToRootPage() {
+        cancelCustomRulesLoad();
         mDraftSubUrl = null;
         mDraftCustomRules = null;
         setRootPage(buildAdBlockPage());
@@ -233,21 +256,56 @@ public class AdBlockSheet extends AcidBottomSheetView {
                 LinearLayout customCard = AcidWidgets.contentCard(ctx, mIsDarkMode);
                 customCard.addView(AcidWidgets.fieldLabel(ctx, mIsDarkMode, "规则列表（支持 ||domain^ 与 ##selector）"));
 
-                String initialCustom = mDraftCustomRules != null ? mDraftCustomRules : mManager.getCustomRulesText();
+                String cachedCustom = mManager.getCachedCustomRulesText();
+                String initialCustom = mDraftCustomRules != null
+                    ? mDraftCustomRules
+                    : (cachedCustom != null ? cachedCustom : "");
                 final EditText etCustom = AcidWidgets.codeEditorField(
                     ctx, mIsDarkMode,
                     initialCustom,
                     "||ads.example.com^\nexample.com##.banner",
                     5
                 );
+                final boolean[] suppressDraftListener = new boolean[] { false };
                 etCustom.addTextChangedListener(new TextWatcher() {
                     @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
                     @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
                     @Override public void afterTextChanged(Editable s) {
+                        if (suppressDraftListener[0]) return;
                         mDraftCustomRules = s != null ? s.toString() : "";
                     }
                 });
                 customCard.addView(etCustom);
+
+                if (mDraftCustomRules == null) {
+                    cancelCustomRulesLoad();
+                    final int expectedGen = mLoadCustomGen;
+                    mLoadCustomRulesHandle = mManager.loadCustomRulesTextAsync(new AcidAsync.Callback<String>() {
+                        @Override
+                        public void onSuccess(String loaded) {
+                            if (expectedGen != mLoadCustomGen) return;
+                            mLoadCustomRulesHandle = null;
+                            if (!isAttachedToWindow() || !isShowing() || mDraftCustomRules != null) return;
+                            String safeLoaded = loaded != null ? loaded : "";
+                            String current = etCustom.getText() != null ? etCustom.getText().toString() : "";
+                            if (!safeLoaded.equals(current)) {
+                                suppressDraftListener[0] = true;
+                                try {
+                                    etCustom.setText(safeLoaded);
+                                } finally {
+                                    suppressDraftListener[0] = false;
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onError(Exception error) {
+                            if (expectedGen == mLoadCustomGen) {
+                                mLoadCustomRulesHandle = null;
+                            }
+                        }
+                    });
+                }
 
                 TextView btnSaveCustom = AcidWidgets.primaryButton(ctx, mIsDarkMode, "保存规则", accentColor, new OnClickListener() {
                     @Override
@@ -275,6 +333,11 @@ public class AdBlockSheet extends AcidBottomSheetView {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ));
                 container.addView(customCard);
+            }
+        }).withOnPause(new Runnable() {
+            @Override
+            public void run() {
+                cancelCustomRulesLoad();
             }
         });
     }

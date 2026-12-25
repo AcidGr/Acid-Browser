@@ -644,6 +644,19 @@ public class AcidModelStore {
         );
     }
 
+    private void saveSelectionToPrefsLocked() {
+        if (mStorageCorrupted) {
+            Log.e(TAG, "Refusing to save model selection while stored data is unreadable");
+            return;
+        }
+        openModelPrefs()
+            .edit()
+            .putString(KEY_SELECTED_PROVIDER, mSelectedProviderId)
+            .putString(KEY_SELECTED_MODEL, mSelectedModelId)
+            .putString(KEY_SELECTED_EFFORT, mSelectedEffort)
+            .apply();
+    }
+
     public synchronized void selectModel(String providerId, String modelId, String reasoningEffort) {
         ConfiguredProvider p = getProvider(providerId);
         if (p != null && p.findModel(modelId) != null) {
@@ -652,14 +665,14 @@ public class AcidModelStore {
             if (reasoningEffort != null && !reasoningEffort.isEmpty()) {
                 mSelectedEffort = reasoningEffort;
             }
-            saveToPrefs();
+            saveSelectionToPrefsLocked();
         }
     }
 
     public synchronized void setReasoningEffort(String reasoningEffort) {
         if (reasoningEffort != null && !reasoningEffort.isEmpty()) {
             mSelectedEffort = reasoningEffort;
-            saveToPrefs();
+            saveSelectionToPrefsLocked();
         }
     }
 

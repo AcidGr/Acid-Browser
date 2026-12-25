@@ -31,7 +31,22 @@ public class SkillSheet extends AcidBottomSheetView {
 
     private final SkillManager mManager;
     private final SkillManager.OnSkillsChangedListener mSkillsListener;
-    private boolean mSuppressRefreshOnToggle = false;
+    private final java.util.concurrent.atomic.AtomicInteger mSuppressExternalRefreshCount =
+        new java.util.concurrent.atomic.AtomicInteger(0);
+    private AcidAsync.Handle mListSyncHandle = null;
+    private AcidAsync.Handle mDetailLoadHandle = null;
+    private AcidAsync.Handle mImportHandle = null;
+    private int mDetailLoadGen = 0;
+
+    private static final class SkillDetailPayload {
+        final String content;
+        final List<Long> companionSizes;
+
+        SkillDetailPayload(String content, List<Long> companionSizes) {
+            this.content = content != null ? content : "";
+            this.companionSizes = companionSizes;
+        }
+    }
 
     public SkillSheet(Context context, SkillManager manager) {
         super(context);
@@ -39,11 +54,11 @@ public class SkillSheet extends AcidBottomSheetView {
         mSkillsListener = new SkillManager.OnSkillsChangedListener() {
             @Override
             public void onSkillsChanged() {
-                if (mSuppressRefreshOnToggle) return;
+                if (mSuppressExternalRefreshCount.get() > 0) return;
                 post(new Runnable() {
                     @Override
                     public void run() {
-                        if (mSuppressRefreshOnToggle) return;
+                        if (mSuppressExternalRefreshCount.get() > 0) return;
                         if (isAttachedToWindow() && isShowing()) {
                             if (getPageDepth() <= 1) {
                                 setRootPage(buildSkillsListPage());
@@ -66,8 +81,40 @@ public class SkillSheet extends AcidBottomSheetView {
         }
     }
 
+    private void cancelListSync() {
+        if (mListSyncHandle != null) {
+            mListSyncHandle.cancel();
+            mListSyncHandle = null;
+        }
+    }
+
+    private void cancelDetailLoad() {
+        mDetailLoadGen++;
+        if (mDetailLoadHandle != null) {
+            mDetailLoadHandle.cancel();
+            mDetailLoadHandle = null;
+        }
+    }
+
+    private void cancelImport() {
+        if (mImportHandle != null) {
+            mImportHandle.cancel();
+            mImportHandle = null;
+        }
+    }
+
+    @Override
+    public void dismiss() {
+        cancelListSync();
+        cancelDetailLoad();
+        super.dismiss();
+    }
+
     @Override
     protected void onDetachedFromWindow() {
+        cancelListSync();
+        cancelDetailLoad();
+        cancelImport();
         if (mManager != null && mSkillsListener != null) {
             mManager.removeListener(mSkillsListener);
         }
@@ -89,7 +136,33 @@ public class SkillSheet extends AcidBottomSheetView {
             public void render(LinearLayout pinned, LinearLayout container) {
                 if (mManager == null) return;
                 Context ctx = getContext();
-                List<SkillManager.SkillMeta> skills = mManager.getSkills();
+                List<SkillManager.SkillMeta> skills = mManager.getCachedSkillsIfLoaded();
+                cancelListSync();
+                final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
+                handleRef[0] = mManager.syncFromDiskIfChangedAsync(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (mListSyncHandle == handleRef[0]) {
+                            mListSyncHandle = null;
+                        }
+                        if (isAttachedToWindow() && isShowing() && getPageDepth() == 1) {
+                            refreshActivePage();
+                        }
+                    }
+                });
+                mListSyncHandle = handleRef[0];
+
+                if (skills == null) {
+                    TextView loadingTv = new TextView(ctx);
+                    loadingTv.setText(AcidLocale.tr("正在加载技能..."));
+                    loadingTv.setTextColor(AcidTheme.muted(mIsDarkMode));
+                    loadingTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, AcidTheme.SP_BODY);
+                    loadingTv.setGravity(android.view.Gravity.CENTER);
+                    int padV = AcidTheme.dp(ctx, 20);
+                    loadingTv.setPadding(0, padV, 0, padV);
+                    container.addView(loadingTv);
+                    return;
+                }
 
                 if (skills.isEmpty()) {
                     container.addView(AcidWidgets.emptyState(
@@ -123,6 +196,11 @@ public class SkillSheet extends AcidBottomSheetView {
             @Override
             public void onClick(View v) {
                 showAddOrImportSkillPicker();
+            }
+        }).withOnPause(new Runnable() {
+            @Override
+            public void run() {
+                cancelListSync();
             }
         });
     }
@@ -167,11 +245,11 @@ public class SkillSheet extends AcidBottomSheetView {
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 AcidWidgets.styleSwitch(sw, mIsDarkMode, isChecked);
                 if (mManager != null && meta.enabled != isChecked) {
-                    mSuppressRefreshOnToggle = true;
+                    mSuppressExternalRefreshCount.incrementAndGet();
                     try {
                         mManager.setSkillEnabled(meta.fileName, isChecked);
                     } finally {
-                        mSuppressRefreshOnToggle = false;
+                        mSuppressExternalRefreshCount.decrementAndGet();
                     }
                     meta.enabled = isChecked;
                     if (rowBuilder.iconView != null) {
@@ -260,12 +338,7 @@ public class SkillSheet extends AcidBottomSheetView {
 
     private SkillManager.SkillMeta findSkillMetaByFileName(String fileName) {
         if (mManager == null || fileName == null) return null;
-        List<SkillManager.SkillMeta> list = mManager.getSkills();
-        for (int i = 0; i < list.size(); i++) {
-            SkillManager.SkillMeta m = list.get(i);
-            if (fileName.equals(m.fileName)) return m;
-        }
-        return null;
+        return mManager.findCachedSkillMeta(fileName);
     }
 
     private SheetPage buildSkillDetailPage(final SkillManager.SkillMeta initialMeta) {
@@ -275,7 +348,6 @@ public class SkillSheet extends AcidBottomSheetView {
                 SkillManager.SkillMeta latest = findSkillMetaByFileName(initialMeta.fileName);
                 final SkillManager.SkillMeta meta = (latest != null) ? latest : initialMeta;
                 final Context ctx = getContext();
-                final String content = mManager != null ? mManager.readSkill(meta.fileName) : "";
                 boolean en = AcidLocale.isEn();
 
                 // 1. Metadata Card
@@ -306,7 +378,9 @@ public class SkillSheet extends AcidBottomSheetView {
                 metaCard.addView(tvMeta);
                 container.addView(metaCard);
 
-                // 2. Companion Files Section (for Directory Skill Packages)
+                // 2. Companion Files Section (sizes populated asynchronously off UI thread)
+                final List<TextView> companionSubtitleViews = new ArrayList<TextView>();
+                final List<String> companionFullPaths = new ArrayList<String>();
                 if (meta.isDirectoryPackage && !meta.companionFiles.isEmpty()) {
                     container.addView(AcidWidgets.sectionHeader(
                         ctx, mIsDarkMode,
@@ -316,59 +390,130 @@ public class SkillSheet extends AcidBottomSheetView {
                     for (int i = 0; i < meta.companionFiles.size(); i++) {
                         final String compRel = meta.companionFiles.get(i);
                         final String fullRelUnderSkills = meta.packageDirName + "/" + compRel;
-                        File compFile = mManager != null ? mManager.resolveSkillFile(fullRelUnderSkills) : null;
-                        long compLen = compFile != null && compFile.exists() ? compFile.length() : 0L;
-                        String sub = String.format(Locale.getDefault(), "skills/%s · %.1f KB", fullRelUnderSkills, compLen / 1024.0);
+                        companionFullPaths.add(fullRelUnderSkills);
                         if (i > 0) {
                             AcidWidgets.addDivider(ctx, mIsDarkMode, compGroup);
                         }
-                        compGroup.addView(AcidWidgets.navRow(
-                            ctx, mIsDarkMode,
-                            compRel.startsWith("scripts/") || compRel.endsWith(".sh") || compRel.endsWith(".js") || compRel.endsWith(".py")
-                                ? AcidIcons.ICON_TERMINAL : AcidIcons.ICON_FILE,
-                            AcidTheme.icon(mIsDarkMode),
-                            compRel,
-                            sub,
-                            new OnClickListener() {
+                        AcidWidgets.ListRow compRow = new AcidWidgets.ListRow()
+                            .leadingIcon(
+                                compRel.startsWith("scripts/") || compRel.endsWith(".sh") || compRel.endsWith(".js") || compRel.endsWith(".py")
+                                    ? AcidIcons.ICON_TERMINAL : AcidIcons.ICON_FILE,
+                                AcidTheme.icon(mIsDarkMode),
+                                18
+                            )
+                            .title(compRel)
+                            .subtitle("skills/" + fullRelUnderSkills)
+                            .onClick(new OnClickListener() {
                                 @Override
                                 public void onClick(View v) {
                                     pushPage(buildCompanionFilePage(meta, compRel, fullRelUnderSkills));
                                 }
-                            }
-                        ));
+                            });
+                        compGroup.addView(compRow.build(ctx, mIsDarkMode));
+                        companionSubtitleViews.add(compRow.subtitleView);
                     }
                     container.addView(compGroup);
                 }
 
-                // 3. Entry Markdown Preview Box
+                // 3. Entry Markdown Preview Box (loaded asynchronously)
                 container.addView(AcidWidgets.sectionHeader(
                     ctx, mIsDarkMode,
                     meta.isDirectoryPackage ? "SKILL.md" : "Markdown 内容"
                 ));
-                container.addView(AcidWidgets.codePreviewBox(ctx, mIsDarkMode, content, 6000));
+                final LinearLayout previewSlot = new LinearLayout(ctx);
+                previewSlot.setOrientation(LinearLayout.VERTICAL);
+                TextView loadingTv = new TextView(ctx);
+                loadingTv.setText(AcidLocale.tr("正在读取技能内容..."));
+                loadingTv.setTextColor(AcidTheme.muted(mIsDarkMode));
+                loadingTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, AcidTheme.SP_CAPTION);
+                int padV = AcidTheme.dp(ctx, 12);
+                loadingTv.setPadding(0, padV, 0, padV);
+                previewSlot.addView(loadingTv);
+                container.addView(previewSlot);
 
-                // 4. Footer Buttons
-                TextView btnCopy = AcidWidgets.secondaryButton(
+                // 4. Footer Buttons (enabled once content finishes loading)
+                final String[] loadedContent = new String[] { "" };
+                final TextView btnCopy = AcidWidgets.secondaryButton(
                     ctx, mIsDarkMode, "复制全文", AcidTheme.text(mIsDarkMode),
                     new OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            AcidIo.copyToClipboard(ctx, "Acid Skill", content, "已复制技能 Markdown 全文");
+                            AcidIo.copyToClipboard(ctx, "Acid Skill", loadedContent[0], "已复制技能 Markdown 全文");
                         }
                     }
                 );
+                btnCopy.setEnabled(false);
+                btnCopy.setAlpha(0.5f);
 
-                TextView btnEdit = AcidWidgets.primaryButton(
+                final TextView btnEdit = AcidWidgets.primaryButton(
                     ctx, mIsDarkMode, "编辑修改", AcidTheme.accent(mIsDarkMode),
                     new OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            showEditSkillDialog(meta.fileName, content);
+                            showEditSkillDialog(meta.fileName, loadedContent[0]);
                         }
                     }
                 );
+                btnEdit.setEnabled(false);
+                btnEdit.setAlpha(0.5f);
 
                 footer.addView(AcidWidgets.buttonRow(ctx, btnCopy, btnEdit));
+
+                cancelDetailLoad();
+                final int expectedGen = mDetailLoadGen;
+                mDetailLoadHandle = AcidAsync.run(
+                    new AcidAsync.Task<SkillDetailPayload>() {
+                        @Override
+                        public SkillDetailPayload execute() {
+                            String content = mManager != null ? mManager.readSkill(meta.fileName) : "";
+                            List<Long> sizes = new ArrayList<Long>(companionFullPaths.size());
+                            for (int i = 0; i < companionFullPaths.size(); i++) {
+                                File f = mManager != null ? mManager.resolveSkillFile(companionFullPaths.get(i)) : null;
+                                sizes.add(Long.valueOf(f != null && f.exists() ? f.length() : 0L));
+                            }
+                            return new SkillDetailPayload(content, sizes);
+                        }
+                    },
+                    new AcidAsync.Callback<SkillDetailPayload>() {
+                        @Override
+                        public void onSuccess(SkillDetailPayload payload) {
+                            if (expectedGen != mDetailLoadGen) return;
+                            mDetailLoadHandle = null;
+                            if (!isAttachedToWindow() || !isShowing() || payload == null) return;
+                            loadedContent[0] = payload.content;
+                            previewSlot.removeAllViews();
+                            previewSlot.addView(AcidWidgets.codePreviewBox(ctx, mIsDarkMode, payload.content, 6000));
+                            for (int i = 0; i < companionSubtitleViews.size() && i < payload.companionSizes.size(); i++) {
+                                TextView subTv = companionSubtitleViews.get(i);
+                                if (subTv != null) {
+                                    long compLen = payload.companionSizes.get(i).longValue();
+                                    subTv.setText(String.format(
+                                        Locale.getDefault(),
+                                        "skills/%s · %.1f KB",
+                                        companionFullPaths.get(i),
+                                        compLen / 1024.0
+                                    ));
+                                }
+                            }
+                            btnCopy.setEnabled(true);
+                            btnCopy.setAlpha(1f);
+                            btnEdit.setEnabled(true);
+                            btnEdit.setAlpha(1f);
+                        }
+
+                        @Override
+                        public void onError(Exception error) {
+                            if (expectedGen == mDetailLoadGen) {
+                                mDetailLoadHandle = null;
+                            }
+                        }
+                    }
+                );
+            }
+        }).withOnPause(new Runnable() {
+            @Override
+            public void run() {
+                cancelDetailLoad();
             }
         });
 
@@ -406,37 +551,89 @@ public class SkillSheet extends AcidBottomSheetView {
             @Override
             public void render(LinearLayout pinned, LinearLayout container, LinearLayout footer) {
                 final Context ctx = getContext();
-                final String content = mManager != null ? mManager.readSkill(fullRelUnderSkills) : "";
 
                 container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "附属文件路径"));
                 container.addView(AcidWidgets.descriptionText(ctx, mIsDarkMode, "skills/" + fullRelUnderSkills));
 
                 container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "文件内容"));
-                container.addView(AcidWidgets.codePreviewBox(ctx, mIsDarkMode, content, 6000));
+                final LinearLayout previewSlot = new LinearLayout(ctx);
+                previewSlot.setOrientation(LinearLayout.VERTICAL);
+                TextView loadingTv = new TextView(ctx);
+                loadingTv.setText(AcidLocale.tr("正在读取文件内容..."));
+                loadingTv.setTextColor(AcidTheme.muted(mIsDarkMode));
+                loadingTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, AcidTheme.SP_CAPTION);
+                int padV = AcidTheme.dp(ctx, 12);
+                loadingTv.setPadding(0, padV, 0, padV);
+                previewSlot.addView(loadingTv);
+                container.addView(previewSlot);
 
-                TextView btnCopy = AcidWidgets.secondaryButton(
+                final String[] loadedContent = new String[] { "" };
+                final TextView btnCopy = AcidWidgets.secondaryButton(
                     ctx, mIsDarkMode, "复制内容", AcidTheme.text(mIsDarkMode),
                     new OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            AcidIo.copyToClipboard(ctx, companionRelPath, content, "已复制附属文件内容");
+                            AcidIo.copyToClipboard(ctx, companionRelPath, loadedContent[0], "已复制附属文件内容");
                         }
                     }
                 );
+                btnCopy.setEnabled(false);
+                btnCopy.setAlpha(0.5f);
 
-                TextView btnEdit = AcidWidgets.primaryButton(
+                final TextView btnEdit = AcidWidgets.primaryButton(
                     ctx, mIsDarkMode, "编辑文件", AcidTheme.accent(mIsDarkMode),
                     new OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            showEditSkillDialog(fullRelUnderSkills, content);
+                            showEditSkillDialog(fullRelUnderSkills, loadedContent[0]);
                         }
                     }
                 );
+                btnEdit.setEnabled(false);
+                btnEdit.setAlpha(0.5f);
 
                 footer.addView(AcidWidgets.buttonRow(ctx, btnCopy, btnEdit));
+
+                cancelDetailLoad();
+                final int expectedGen = mDetailLoadGen;
+                mDetailLoadHandle = AcidAsync.run(
+                    new AcidAsync.Task<String>() {
+                        @Override
+                        public String execute() {
+                            return mManager != null ? mManager.readSkill(fullRelUnderSkills) : "";
+                        }
+                    },
+                    new AcidAsync.Callback<String>() {
+                        @Override
+                        public void onSuccess(String content) {
+                            if (expectedGen != mDetailLoadGen) return;
+                            mDetailLoadHandle = null;
+                            if (!isAttachedToWindow() || !isShowing()) return;
+                            String safe = content != null ? content : "";
+                            loadedContent[0] = safe;
+                            previewSlot.removeAllViews();
+                            previewSlot.addView(AcidWidgets.codePreviewBox(ctx, mIsDarkMode, safe, 6000));
+                            btnCopy.setEnabled(true);
+                            btnCopy.setAlpha(1f);
+                            btnEdit.setEnabled(true);
+                            btnEdit.setAlpha(1f);
+                        }
+
+                        @Override
+                        public void onError(Exception error) {
+                            if (expectedGen == mDetailLoadGen) {
+                                mDetailLoadHandle = null;
+                            }
+                        }
+                    }
+                );
             }
-        }).withRawTitle();
+        }).withRawTitle().withOnPause(new Runnable() {
+            @Override
+            public void run() {
+                cancelDetailLoad();
+            }
+        });
     }
 
     private void confirmResetBuiltin(final SkillManager.SkillMeta meta) {
@@ -449,9 +646,34 @@ public class SkillSheet extends AcidBottomSheetView {
             new Runnable() {
                 @Override
                 public void run() {
-                    boolean ok = mManager != null && mManager.resetBuiltinSkill(meta.fileName);
-                    AcidFeedback.info(ctx, ok ? "已重置为官方默认版本" : "重置失败");
-                    refreshActivePage();
+                    if (mManager == null) return;
+                    AcidAsync.run(new AcidAsync.Task<Boolean>() {
+                        @Override
+                        public Boolean execute() {
+                            mSuppressExternalRefreshCount.incrementAndGet();
+                            try {
+                                return Boolean.valueOf(mManager.resetBuiltinSkill(meta.fileName));
+                            } finally {
+                                mSuppressExternalRefreshCount.decrementAndGet();
+                            }
+                        }
+                    }, new AcidAsync.Callback<Boolean>() {
+                        @Override
+                        public void onSuccess(Boolean ok) {
+                            if (!isHostActivityAlive()) return;
+                            AcidFeedback.info(ctx, Boolean.TRUE.equals(ok) ? "已重置为官方默认版本" : "重置失败");
+                            if (isAttachedToWindow() && isShowing()) {
+                                refreshActivePage();
+                            }
+                        }
+
+                        @Override
+                        public void onError(Exception error) {
+                            if (isHostActivityAlive()) {
+                                AcidFeedback.info(ctx, "重置失败");
+                            }
+                        }
+                    });
                 }
             }
         );
@@ -470,13 +692,37 @@ public class SkillSheet extends AcidBottomSheetView {
             new Runnable() {
                 @Override
                 public void run() {
-                    boolean ok = mManager != null && mManager.deleteSkill(meta.fileName);
-                    AcidFeedback.info(ctx, ok ? "已删除技能「" + meta.title + "」" : "删除失败");
-                    if (getPageDepth() > 1) {
-                        popPage();
-                    } else if (isShowing()) {
-                        setRootPage(buildSkillsListPage());
-                    }
+                    if (mManager == null) return;
+                    AcidAsync.run(new AcidAsync.Task<Boolean>() {
+                        @Override
+                        public Boolean execute() {
+                            mSuppressExternalRefreshCount.incrementAndGet();
+                            try {
+                                return Boolean.valueOf(mManager.deleteSkill(meta.fileName));
+                            } finally {
+                                mSuppressExternalRefreshCount.decrementAndGet();
+                            }
+                        }
+                    }, new AcidAsync.Callback<Boolean>() {
+                        @Override
+                        public void onSuccess(Boolean ok) {
+                            if (!isHostActivityAlive()) return;
+                            AcidFeedback.info(ctx, Boolean.TRUE.equals(ok) ? "已删除技能「" + meta.title + "」" : "删除失败");
+                            if (!isAttachedToWindow() || !isShowing()) return;
+                            if (getPageDepth() > 1) {
+                                popPage();
+                            } else {
+                                setRootPage(buildSkillsListPage());
+                            }
+                        }
+
+                        @Override
+                        public void onError(Exception error) {
+                            if (isHostActivityAlive()) {
+                                AcidFeedback.info(ctx, "删除失败");
+                            }
+                        }
+                    });
                 }
             }
         );
@@ -538,15 +784,25 @@ public class SkillSheet extends AcidBottomSheetView {
                 public boolean onSubmit(final String url) {
                     if (mManager == null) return true;
                     AcidFeedback.info(ctx, "正在从远程拉取技能及附属文件...");
-                    AcidAsync.run(new AcidAsync.Task<SkillManager.ImportResult>() {
+                    cancelImport();
+                    final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
+                    handleRef[0] = AcidAsync.run(new AcidAsync.Task<SkillManager.ImportResult>() {
                         @Override
                         public SkillManager.ImportResult execute() {
-                            return mManager.importSkillFromUrl(url);
+                            mSuppressExternalRefreshCount.incrementAndGet();
+                            try {
+                                return mManager.importSkillFromUrl(url);
+                            } finally {
+                                mSuppressExternalRefreshCount.decrementAndGet();
+                            }
                         }
                     }, new AcidAsync.Callback<SkillManager.ImportResult>() {
                         @Override
                         public void onSuccess(SkillManager.ImportResult res) {
-                            if (res == null) return;
+                            if (mImportHandle == handleRef[0]) {
+                                mImportHandle = null;
+                            }
+                            if (!isHostActivityAlive() || res == null) return;
                             if (res.success) {
                                 String msg = res.fileCount > 1
                                     ? "已导入技能包「" + res.title + "」(共 " + res.fileCount + " 个文件)"
@@ -562,9 +818,15 @@ public class SkillSheet extends AcidBottomSheetView {
 
                         @Override
                         public void onError(Exception error) {
-                            AcidFeedback.error(ctx, "导入失败: " + (error != null ? error.getMessage() : ""));
+                            if (mImportHandle == handleRef[0]) {
+                                mImportHandle = null;
+                            }
+                            if (isHostActivityAlive()) {
+                                AcidFeedback.error(ctx, "导入失败: " + (error != null ? error.getMessage() : ""));
+                            }
                         }
                     });
+                    mImportHandle = handleRef[0];
                     return true;
                 }
             }
@@ -609,19 +871,47 @@ public class SkillSheet extends AcidBottomSheetView {
                         new AcidDialogs.InputSubmitListener() {
                             @Override
                             public boolean onSubmit(String fileName) {
-                                String cleanName = fileName.trim();
-                                if (!cleanName.contains("/") && !cleanName.toLowerCase(Locale.US).endsWith(".md")) {
-                                    cleanName += ".md";
+                                String tmpName = fileName.trim();
+                                if (!tmpName.contains("/") && !tmpName.toLowerCase(Locale.US).endsWith(".md")) {
+                                    tmpName += ".md";
                                 }
-                                boolean ok = mManager != null && mManager.saveSkill(cleanName, content);
-                                if (ok) {
-                                    AcidFeedback.ok(ctx, "技能「" + cleanName + "」已保存");
-                                    setRootPage(buildSkillsListPage());
-                                    return true;
-                                } else {
+                                final String cleanName = tmpName;
+                                if (mManager == null) {
                                     AcidFeedback.warn(ctx, "保存技能失败");
-                                    return false;
+                                    return true;
                                 }
+                                AcidAsync.run(new AcidAsync.Task<Boolean>() {
+                                    @Override
+                                    public Boolean execute() {
+                                        mSuppressExternalRefreshCount.incrementAndGet();
+                                        try {
+                                            return Boolean.valueOf(mManager.saveSkill(cleanName, content));
+                                        } finally {
+                                            mSuppressExternalRefreshCount.decrementAndGet();
+                                        }
+                                    }
+                                }, new AcidAsync.Callback<Boolean>() {
+                                    @Override
+                                    public void onSuccess(Boolean ok) {
+                                        if (!isHostActivityAlive()) return;
+                                        if (Boolean.TRUE.equals(ok)) {
+                                            AcidFeedback.ok(ctx, "技能「" + cleanName + "」已保存");
+                                            if (isAttachedToWindow() && isShowing()) {
+                                                setRootPage(buildSkillsListPage());
+                                            }
+                                        } else {
+                                            AcidFeedback.warn(ctx, "保存技能失败");
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onError(Exception error) {
+                                        if (isHostActivityAlive()) {
+                                            AcidFeedback.warn(ctx, "保存技能失败");
+                                        }
+                                    }
+                                });
+                                return true;
                             }
                         }
                     );
@@ -663,13 +953,15 @@ public class SkillSheet extends AcidBottomSheetView {
                         }
                     }
                 );
+                final boolean[] saving = new boolean[] { false };
                 TextView btnSave = AcidWidgets.primaryButton(
                     ctx, mIsDarkMode, "保存修改", AcidTheme.accent(mIsDarkMode),
                     new OnClickListener() {
                         @Override
                         public void onClick(View v) {
+                            if (saving[0]) return;
                             AcidTheme.hideKeyboard(SkillSheet.this);
-                            String content = et.getText() != null ? et.getText().toString() : "";
+                            final String content = et.getText() != null ? et.getText().toString() : "";
                             if (content.trim().isEmpty()) {
                                 AcidFeedback.warn(ctx, "内容不能为空");
                                 return;
@@ -678,19 +970,51 @@ public class SkillSheet extends AcidBottomSheetView {
                                 popPage();
                                 return;
                             }
-                            boolean ok;
-                            mSuppressRefreshOnToggle = true;
-                            try {
-                                ok = mManager != null && mManager.saveSkill(relSkillPath, content);
-                            } finally {
-                                mSuppressRefreshOnToggle = false;
-                            }
-                            if (ok) {
-                                AcidFeedback.ok(ctx, "已更新 " + relSkillPath);
-                                popPage();
-                            } else {
+                            if (mManager == null) {
                                 AcidFeedback.warn(ctx, "保存失败");
+                                return;
                             }
+                            saving[0] = true;
+                            v.setEnabled(false);
+                            v.setAlpha(0.5f);
+                            final View saveBtn = v;
+                            AcidAsync.run(new AcidAsync.Task<Boolean>() {
+                                @Override
+                                public Boolean execute() {
+                                    mSuppressExternalRefreshCount.incrementAndGet();
+                                    try {
+                                        return Boolean.valueOf(mManager.saveSkill(relSkillPath, content));
+                                    } finally {
+                                        mSuppressExternalRefreshCount.decrementAndGet();
+                                    }
+                                }
+                            }, new AcidAsync.Callback<Boolean>() {
+                                @Override
+                                public void onSuccess(Boolean ok) {
+                                    saving[0] = false;
+                                    saveBtn.setEnabled(true);
+                                    saveBtn.setAlpha(1f);
+                                    if (!isHostActivityAlive()) return;
+                                    if (Boolean.TRUE.equals(ok)) {
+                                        AcidFeedback.ok(ctx, "已更新 " + relSkillPath);
+                                        if (isAttachedToWindow() && isShowing()) {
+                                            popPage();
+                                        }
+                                    } else {
+                                        AcidFeedback.warn(ctx, "保存失败");
+                                    }
+                                }
+
+                                @Override
+                                public void onError(Exception error) {
+                                    saving[0] = false;
+                                    saveBtn.setEnabled(true);
+                                    saveBtn.setAlpha(1f);
+                                    if (isHostActivityAlive()) {
+                                        AcidFeedback.warn(ctx, "保存失败");
+                                    }
+                                }
+                            });
                         }
                     }
                 );

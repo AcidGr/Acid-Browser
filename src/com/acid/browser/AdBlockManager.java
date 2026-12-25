@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -119,6 +120,7 @@ public class AdBlockManager {
 
     private volatile File mCustomRulesFile;
     private volatile File mSubscriptionFile;
+    private volatile String mCachedCustomRulesText = null;
 
     private AdBlockManager(Context context) {
         this(context, null, null);
@@ -178,6 +180,7 @@ public class AdBlockManager {
             String header = "! Acid Browser Custom AdBlock Rules\n" +
                             "! 支持 ||domain^ (拦截域名), @@||domain^ (白名单), ##selector (元素隐藏)\n";
             AcidIo.writeFileUtf8Safe(mCustomRulesFile, header);
+            mCachedCustomRulesText = header;
         }
     }
 
@@ -201,6 +204,9 @@ public class AdBlockManager {
             }
             boolean dirChanged = !wsAdblock.equals(mAdBlockDir);
             mAdBlockDir = wsAdblock;
+            if (dirChanged || !wsCustom.equals(mCustomRulesFile)) {
+                mCachedCustomRulesText = null;
+            }
             mCustomRulesFile = wsCustom;
             mSubscriptionFile = new File(wsAdblock, "subscriptions.txt");
             return checkChanged && dirChanged;
@@ -342,18 +348,21 @@ public class AdBlockManager {
 
         // 3. Load custom rules
         int custom = 0;
+        String customText = "";
         File customFile = mCustomRulesFile;
         if (customFile != null) {
             synchronized (mFilesLock) {
                 if (customFile.exists()) {
                     try {
-                        custom = loadRulesFromStream(new FileInputStream(customFile), next);
+                        customText = AcidIo.readFileUtf8OrEmpty(customFile, AcidHttp.DEFAULT_MAX_BYTES);
+                        custom = loadRulesFromText(customText, next);
                     } catch (Exception e) {
                         Log.w(TAG, "Could not load custom_rules.txt: " + e.getMessage());
                     }
                 }
             }
         }
+        mCachedCustomRulesText = customText;
         mCustomCount = custom;
 
         // Atomic single-reference swap into active snapshot
@@ -362,6 +371,24 @@ public class AdBlockManager {
         Log.i(TAG, "AdBlock loaded: " + (mBuiltinCount + mSubCount + mCustomCount) +
               " rules (Built-in: " + mBuiltinCount + ", Sub: " + mSubCount + ", Custom: " + mCustomCount +
               ", Unique domains: " + next.blockedDomains.size() + ")");
+    }
+
+    private static int loadRulesFromText(String text, RuleSet target) throws java.io.IOException {
+        if (text == null || text.isEmpty()) return 0;
+        BufferedReader br = null;
+        try {
+            br = new BufferedReader(new StringReader(text));
+            int count = 0;
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (parseRuleLine(line, target)) {
+                    count++;
+                }
+            }
+            return count;
+        } finally {
+            AcidIo.closeQuietly(br);
+        }
     }
 
     private static int loadRulesFromStream(InputStream is, RuleSet target) throws java.io.IOException {
@@ -1204,22 +1231,40 @@ public class AdBlockManager {
         view.evaluateJavascript(js, null);
     }
 
+    public String getCachedCustomRulesText() {
+        return mCachedCustomRulesText;
+    }
+
     public String getCustomRulesText() {
         File customFile = mCustomRulesFile;
         if (customFile == null) return "";
+        String text;
         synchronized (mFilesLock) {
-            return AcidIo.readFileUtf8OrEmpty(customFile, AcidHttp.DEFAULT_MAX_BYTES);
+            text = AcidIo.readFileUtf8OrEmpty(customFile, AcidHttp.DEFAULT_MAX_BYTES);
         }
+        mCachedCustomRulesText = text;
+        return text;
+    }
+
+    public AcidAsync.Handle loadCustomRulesTextAsync(final AcidAsync.Callback<String> callback) {
+        return AcidAsync.run(new AcidAsync.Task<String>() {
+            @Override
+            public String execute() {
+                return getCustomRulesText();
+            }
+        }, callback);
     }
 
     public boolean saveCustomRulesText(String text) {
         File customFile = mCustomRulesFile;
         if (customFile == null) return false;
+        String safeText = text != null ? text : "";
         synchronized (mFilesLock) {
-            if (!AcidIo.writeFileUtf8Safe(customFile, text)) {
+            if (!AcidIo.writeFileUtf8Safe(customFile, safeText)) {
                 return false;
             }
         }
+        mCachedCustomRulesText = safeText;
         loadAllRulesSync();
         return true;
     }

@@ -60,6 +60,9 @@ public class AcidAgentLoop {
     private final java.util.Set<Thread> mActiveWorkers = new java.util.HashSet<Thread>();
     private volatile HttpURLConnection mActiveConnection = null;
     private final java.util.concurrent.atomic.AtomicInteger mRunGeneration = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicInteger mSessionSwitchGen = new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile boolean mSessionSwitching = false;
+    private AcidAsync.Handle mActiveSessionSwitchHandle = null;
 
     public AcidAgentLoop(Context context, BrowserController controller, AgentLoopListener listener) {
         this(context, controller, new AcidSandboxTools(controller), listener);
@@ -129,15 +132,44 @@ public class AcidAgentLoop {
         return mStopRequested;
     }
 
+    public boolean isSessionSwitching() {
+        return mSessionSwitching;
+    }
+
+    private int nextSessionSwitchGen() {
+        return mSessionSwitchGen != null ? mSessionSwitchGen.incrementAndGet() : 0;
+    }
+
+    private int currentSessionSwitchGen() {
+        return mSessionSwitchGen != null ? mSessionSwitchGen.get() : 0;
+    }
+
+    private void cancelPendingSessionSwitch() {
+        if (mActiveSessionSwitchHandle != null) {
+            mActiveSessionSwitchHandle.cancel();
+            mActiveSessionSwitchHandle = null;
+        }
+    }
+
+    private void stopLoopIfActive() {
+        if (mRunning || mPausedForTakeover || mActiveConnection != null
+                || (mWorkerThread != null && mWorkerThread.isAlive())) {
+            stopLoop();
+        }
+    }
+
     // =========================================================================
     // Multi-Session Management Operations
     // =========================================================================
 
     public void startNewSession() {
-        stopLoop();
+        cancelPendingSessionSwitch();
+        nextSessionSwitchGen();
+        mSessionSwitching = false;
+        stopLoopIfActive();
         final AcidSessionStore.AgentSession s = mSessionStore.createNewSession();
         if (mListener != null) {
-            mMainHandler.post(new Runnable() {
+            runOrPostOnMain(new Runnable() {
                 @Override
                 public void run() {
                     mListener.onSessionLoaded(s);
@@ -146,33 +178,98 @@ public class AcidAgentLoop {
         }
     }
 
-    public void switchSession(String sessionId) {
-        stopLoop();
-        final AcidSessionStore.AgentSession s = mSessionStore.switchToSession(sessionId);
-        if (mListener != null && s != null) {
-            mMainHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    mListener.onSessionLoaded(s);
-                }
-            });
+    public void switchSession(final String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return;
+        if (!mSessionSwitching) {
+            AcidSessionStore.AgentSession current = mSessionStore.getActiveSession();
+            if (current != null && sessionId.equals(current.id)) {
+                return;
+            }
         }
+        stopLoopIfActive();
+        cancelPendingSessionSwitch();
+        final int switchGen = nextSessionSwitchGen();
+        mSessionSwitching = true;
+        mActiveSessionSwitchHandle = AcidAsync.run(
+            new AcidAsync.Task<AcidSessionStore.AgentSession>() {
+                @Override
+                public AcidSessionStore.AgentSession execute() {
+                    return mSessionStore.loadSessionFromDisk(sessionId);
+                }
+            },
+            new AcidAsync.Callback<AcidSessionStore.AgentSession>() {
+                @Override
+                public void onSuccess(AcidSessionStore.AgentSession loaded) {
+                    if (switchGen != currentSessionSwitchGen()) return;
+                    mSessionSwitching = false;
+                    mActiveSessionSwitchHandle = null;
+                    if (loaded != null) {
+                        AcidSessionStore.AgentSession active = mSessionStore.activateLoadedSession(loaded);
+                        if (mListener != null && active != null) {
+                            mListener.onSessionLoaded(active);
+                        }
+                    }
+                }
+
+                @Override
+                public void onError(Exception error) {
+                    if (switchGen == currentSessionSwitchGen()) {
+                        mSessionSwitching = false;
+                        mActiveSessionSwitchHandle = null;
+                    }
+                    Log.w(TAG, "Failed to switch session to " + sessionId, error);
+                }
+            }
+        );
     }
 
-    public void deleteSession(String sessionId) {
-        if ((mRunning || mPausedForTakeover) && getActiveSession() != null && getActiveSession().id.equals(sessionId)) {
-            stopLoop();
+    public void deleteSession(final String sessionId, final Runnable onCompleteOnMain) {
+        if (sessionId == null || sessionId.isEmpty()) return;
+        AcidSessionStore.AgentSession current = mSessionStore.getActiveSession();
+        final String prevActiveId = current != null ? current.id : null;
+        final boolean deletingActive = (prevActiveId != null && prevActiveId.equals(sessionId));
+        final int switchGen;
+        if (deletingActive) {
+            if (mRunning || mPausedForTakeover) {
+                stopLoop();
+            }
+            cancelPendingSessionSwitch();
+            switchGen = nextSessionSwitchGen();
+            mSessionSwitching = true;
+        } else {
+            switchGen = -1;
         }
-        mSessionStore.deleteSession(sessionId);
-        final AcidSessionStore.AgentSession active = mSessionStore.getActiveSession();
-        if (mListener != null) {
-            mMainHandler.post(new Runnable() {
+        AcidAsync.run(
+            new AcidAsync.Task<AcidSessionStore.AgentSession>() {
                 @Override
-                public void run() {
-                    mListener.onSessionLoaded(active);
+                public AcidSessionStore.AgentSession execute() {
+                    mSessionStore.deleteSession(sessionId);
+                    return mSessionStore.getActiveSession();
                 }
-            });
-        }
+            },
+            new AcidAsync.Callback<AcidSessionStore.AgentSession>() {
+                @Override
+                public void onSuccess(AcidSessionStore.AgentSession nextActive) {
+                    if (deletingActive && switchGen == currentSessionSwitchGen()) {
+                        mSessionSwitching = false;
+                        if (mListener != null && nextActive != null && !sessionId.equals(nextActive.id)) {
+                            mListener.onSessionLoaded(nextActive);
+                        }
+                    }
+                    if (onCompleteOnMain != null) {
+                        onCompleteOnMain.run();
+                    }
+                }
+
+                @Override
+                public void onError(Exception error) {
+                    if (deletingActive && switchGen == currentSessionSwitchGen()) {
+                        mSessionSwitching = false;
+                    }
+                    Log.w(TAG, "Failed to delete session " + sessionId, error);
+                }
+            }
+        );
     }
 
     private boolean isRunCancelled(int runGen) {
@@ -463,6 +560,9 @@ public class AcidAgentLoop {
         final List<AgentAttachmentHelper.AttachmentItem> rawAttachments,
         final boolean interruptIfRunning
     ) {
+        if (mSessionSwitching) {
+            return false;
+        }
         final boolean wasRunning = mRunning;
         final boolean wasPausedForTakeover = mPausedForTakeover;
         if (wasRunning && !interruptIfRunning) {

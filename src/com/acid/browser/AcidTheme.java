@@ -9,6 +9,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.util.Log;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.inputmethod.InputMethodManager;
 
 /**
@@ -446,6 +448,19 @@ public final class AcidTheme {
         if (themeMode == AcidSettings.THEME_LIGHT) return AcidIcons.ICON_SUN;
         if (themeMode == AcidSettings.THEME_DARK) return AcidIcons.ICON_MOON;
         return AcidIcons.ICON_THEME_AUTO;
+    }
+
+    public static void bringToFrontIfNeeded(View view) {
+        if (view == null) return;
+        ViewParent parent = view.getParent();
+        if (parent instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) parent;
+            int count = vg.getChildCount();
+            if (count > 0 && vg.getChildAt(count - 1) == view) {
+                return;
+            }
+        }
+        view.bringToFront();
     }
 
     public static void hideKeyboard(Activity activity) {

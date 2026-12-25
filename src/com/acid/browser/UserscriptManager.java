@@ -1006,6 +1006,9 @@ public class UserscriptManager {
             boolean ok = f.delete();
             if (ok) {
                 mStorage.clear(f.getName());
+                synchronized (mScripts) {
+                    mLatestToggleSeq.remove(f.getName());
+                }
                 removeCachedScript(f.getName());
             }
             return ok;
@@ -1013,18 +1016,96 @@ public class UserscriptManager {
         return false;
     }
 
-    public boolean setScriptEnabled(String fileName, boolean enabled) {
+    private final java.util.Map<String, Long> mLatestToggleSeq = new java.util.HashMap<String, Long>();
+
+    private UserscriptMeta writeScriptEnabledState(String fileName, boolean enabled) {
         File f = resolveScriptFile(fileName);
-        if (f == null || !f.exists() || !f.isFile()) return false;
+        if (f == null || !f.exists() || !f.isFile()) return null;
         String content = AcidIo.readFileUtf8OrEmpty(f, MAX_SCRIPT_BYTES);
-        if (content.isEmpty()) return false;
+        if (content.isEmpty()) return null;
 
         String newContent = setAcidEnabledDirective(content, enabled);
-        boolean ok = AcidIo.writeFileUtf8Safe(f, newContent);
-        if (ok) {
-            upsertCachedScript(UserscriptMeta.parse(f.getName(), newContent));
+        if (!AcidIo.writeFileUtf8Safe(f, newContent)) {
+            return null;
         }
-        return ok;
+        return UserscriptMeta.parse(f.getName(), newContent);
+    }
+
+    public boolean setScriptEnabled(String fileName, boolean enabled) {
+        UserscriptMeta updated = writeScriptEnabledState(fileName, enabled);
+        if (updated == null) return false;
+        upsertCachedScript(updated);
+        return true;
+    }
+
+    public void setScriptEnabledAsync(
+        final String fileName,
+        final boolean enabled,
+        final AcidAsync.Callback<Boolean> callback
+    ) {
+        if (fileName == null || fileName.isEmpty()) {
+            if (callback != null) {
+                AcidAsync.postToMain(new Runnable() {
+                    @Override
+                    public void run() {
+                        callback.onSuccess(Boolean.FALSE);
+                    }
+                });
+            }
+            return;
+        }
+        final long toggleSeq;
+        synchronized (mScripts) {
+            Long prev = mLatestToggleSeq.get(fileName);
+            toggleSeq = (prev != null ? prev.longValue() : 0L) + 1L;
+            mLatestToggleSeq.put(fileName, Long.valueOf(toggleSeq));
+            if (mCacheLoaded) {
+                for (int i = 0; i < mScripts.size(); i++) {
+                    UserscriptMeta m = mScripts.get(i);
+                    if (m != null && fileName.equals(m.fileName)) {
+                        m.enabled = enabled;
+                        break;
+                    }
+                }
+            }
+            mCacheMutationGen++;
+        }
+        AcidAsync.runSerialized(new Runnable() {
+            @Override
+            public void run() {
+                UserscriptMeta updated = null;
+                try {
+                    updated = writeScriptEnabledState(fileName, enabled);
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed to persist script enabled state: " + fileName, t);
+                }
+                final boolean ok = (updated != null);
+                boolean isLatest;
+                synchronized (mScripts) {
+                    Long latest = mLatestToggleSeq.get(fileName);
+                    isLatest = (latest != null && latest.longValue() == toggleSeq);
+                    if (isLatest) {
+                        mLatestToggleSeq.remove(fileName);
+                    }
+                }
+                if (isLatest) {
+                    if (ok) {
+                        upsertCachedScript(updated);
+                    } else {
+                        invalidateCache();
+                        syncFromDiskIfChangedAsync(null);
+                    }
+                }
+                if (callback != null) {
+                    AcidAsync.postToMain(new Runnable() {
+                        @Override
+                        public void run() {
+                            callback.onSuccess(Boolean.valueOf(ok));
+                        }
+                    });
+                }
+            }
+        });
     }
 
     static String setAcidEnabledDirective(String content, boolean enabled) {

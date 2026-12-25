@@ -768,7 +768,7 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
             refreshHeaderNavigationState();
             updateScrollCeiling();
         }
-        bringToFront();
+        AcidTheme.bringToFrontIfNeeded(this);
         for (LifecycleObserver obs : mObservers) {
             obs.onSheetShown(this);
         }
@@ -781,7 +781,7 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
         setVisibility(View.VISIBLE);
         mNeedsRenderOnShow = false;
         refreshActivePage();
-        bringToFront();
+        AcidTheme.bringToFrontIfNeeded(this);
         for (LifecycleObserver obs : mObservers) {
             obs.onSheetShown(this);
         }

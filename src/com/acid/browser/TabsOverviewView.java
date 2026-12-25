@@ -198,7 +198,7 @@ public class TabsOverviewView extends FrameLayout implements AcidOverlay {
             mController.setOverviewShowing(true);
         }
         renderTabsGrid();
-        bringToFront();
+        AcidTheme.bringToFrontIfNeeded(this);
         setVisibility(View.VISIBLE);
         if (mListener != null) {
             mListener.onOverviewShown();

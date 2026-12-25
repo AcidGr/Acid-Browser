@@ -107,6 +107,22 @@ public class SkillManager {
             this.lastModified = lastModified;
             this.fileSize = fileSize;
         }
+
+        public SkillMeta copy() {
+            return new SkillMeta(
+                fileName,
+                name,
+                title,
+                description,
+                isBuiltin,
+                isDirectoryPackage,
+                packageDirName,
+                companionFiles,
+                enabled,
+                lastModified,
+                fileSize
+            );
+        }
     }
 
     public static class ImportResult {
@@ -136,7 +152,16 @@ public class SkillManager {
     private final Context mContext;
     private final File mWorkspaceDir;
     private final File mSkillsDir;
+    private final Object mDisabledLock = new Object();
+    private final Object mCacheLock = new Object();
+    private final Object mDiskLock = new Object();
     private final Set<String> mDisabledSkills = new HashSet<String>();
+    private long mDisabledSaveGen = 0L;
+    private final List<SkillMeta> mCachedSkills = new ArrayList<SkillMeta>();
+    private boolean mCacheLoaded = false;
+    private String mCacheFilesFingerprint = "";
+    private String mCacheDisabledFingerprint = "";
+    private long mCacheMutationGen = 0L;
     private final List<OnSkillsChangedListener> mListeners = new ArrayList<OnSkillsChangedListener>();
 
     public SkillManager(Context context, File workspaceDir) {
@@ -169,6 +194,7 @@ public class SkillManager {
     }
 
     public void notifyExternalMutation() {
+        invalidateCache();
         notifyChanged();
     }
 
@@ -176,7 +202,43 @@ public class SkillManager {
     public void reloadFromDisk() {
         loadDisabledState();
         syncDefaultSkills();
+        invalidateCache();
         notifyChanged();
+    }
+
+    private void invalidateCache() {
+        synchronized (mCacheLock) {
+            mCacheLoaded = false;
+            mCacheFilesFingerprint = "";
+            mCacheDisabledFingerprint = "";
+            mCacheMutationGen++;
+        }
+    }
+
+    private static List<SkillMeta> copySkillList(List<SkillMeta> source) {
+        List<SkillMeta> copy = new ArrayList<SkillMeta>(source.size());
+        for (int i = 0; i < source.size(); i++) {
+            copy.add(source.get(i).copy());
+        }
+        return copy;
+    }
+
+    private static boolean skillMetaListsEqual(List<SkillMeta> a, List<SkillMeta> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            SkillMeta x = a.get(i);
+            SkillMeta y = b.get(i);
+            if (!x.fileName.equals(y.fileName)
+                    || x.enabled != y.enabled
+                    || x.lastModified != y.lastModified
+                    || x.fileSize != y.fileSize
+                    || !x.title.equals(y.title)
+                    || !x.description.equals(y.description)
+                    || !x.companionFiles.equals(y.companionFiles)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void notifyChanged() {
@@ -211,58 +273,138 @@ public class SkillManager {
         return clean.trim().toLowerCase(Locale.US);
     }
 
-    private synchronized void loadDisabledState() {
-        mDisabledSkills.clear();
+    private void loadDisabledState() {
         File f = new File(mSkillsDir, DISABLED_STATE_FILE);
-        if (!f.exists() || !f.isFile()) return;
-        try {
-            String raw = AcidIo.readFileUtf8OrEmpty(f, 64 * 1024);
-            if (raw.trim().isEmpty()) return;
-            JSONArray arr = new JSONArray(raw);
-            for (int i = 0; i < arr.length(); i++) {
-                String k = normalizeSkillKey(arr.optString(i, ""));
-                if (!k.isEmpty()) mDisabledSkills.add(k);
+        Set<String> loaded = new HashSet<String>();
+        synchronized (mDiskLock) {
+            if (f.exists() && f.isFile()) {
+                try {
+                    String raw = AcidIo.readFileUtf8OrEmpty(f, 64 * 1024);
+                    if (!raw.trim().isEmpty()) {
+                        JSONArray arr = new JSONArray(raw);
+                        for (int i = 0; i < arr.length(); i++) {
+                            String k = normalizeSkillKey(arr.optString(i, ""));
+                            if (!k.isEmpty()) loaded.add(k);
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Failed to read disabled skills state", e);
+                }
             }
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to read disabled skills state", e);
+        }
+        synchronized (mDisabledLock) {
+            mDisabledSkills.clear();
+            mDisabledSkills.addAll(loaded);
         }
     }
 
-    private synchronized void saveDisabledState() {
-        File f = new File(mSkillsDir, DISABLED_STATE_FILE);
-        try {
-            JSONArray arr = new JSONArray();
-            List<String> sorted = new ArrayList<String>(mDisabledSkills);
-            Collections.sort(sorted);
-            for (String k : sorted) {
-                arr.put(k);
-            }
-            AcidIo.writeFileUtf8Safe(f, arr.toString());
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to save disabled skills state", e);
+    private Set<String> snapshotDisabledSkills() {
+        synchronized (mDisabledLock) {
+            return new HashSet<String>(mDisabledSkills);
         }
     }
 
-    public synchronized boolean isSkillEnabled(String fileNameOrName) {
+    private static String formatDisabledFingerprint(Set<String> disabledSnapshot) {
+        if (disabledSnapshot == null || disabledSnapshot.isEmpty()) return "";
+        List<String> sorted = new ArrayList<String>(disabledSnapshot);
+        Collections.sort(sorted);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < sorted.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(sorted.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static String encodeDisabledJson(Set<String> disabledSnapshot) {
+        JSONArray arr = new JSONArray();
+        List<String> sorted = new ArrayList<String>(disabledSnapshot);
+        Collections.sort(sorted);
+        for (String k : sorted) {
+            arr.put(k);
+        }
+        return arr.toString();
+    }
+
+    private void persistDisabledState(final String jsonText, final long saveRev) {
+        Runnable writeTask = new Runnable() {
+            @Override
+            public void run() {
+                File f = new File(mSkillsDir, DISABLED_STATE_FILE);
+                synchronized (mDiskLock) {
+                    synchronized (mDisabledLock) {
+                        if (saveRev < mDisabledSaveGen) {
+                            return;
+                        }
+                    }
+                    try {
+                        AcidIo.writeFileUtf8Safe(f, jsonText);
+                    } catch (Exception e) {
+                        Log.w(TAG, "Failed to save disabled skills state", e);
+                    }
+                }
+            }
+        };
+        if (AcidAsync.isMainThread()) {
+            AcidAsync.runSerialized(writeTask);
+        } else {
+            writeTask.run();
+        }
+    }
+
+    private void persistCurrentDisabledState() {
+        Set<String> snap;
+        long saveRev;
+        synchronized (mDisabledLock) {
+            mDisabledSaveGen++;
+            saveRev = mDisabledSaveGen;
+            snap = new HashSet<String>(mDisabledSkills);
+        }
+        persistDisabledState(encodeDisabledJson(snap), saveRev);
+    }
+
+    public boolean isSkillEnabled(String fileNameOrName) {
         String key = normalizeSkillKey(fileNameOrName);
-        return key.isEmpty() || !mDisabledSkills.contains(key);
+        if (key.isEmpty()) return true;
+        synchronized (mDisabledLock) {
+            return !mDisabledSkills.contains(key);
+        }
     }
 
     public void setSkillEnabled(String fileNameOrName, boolean enabled) {
         String key = normalizeSkillKey(fileNameOrName);
         if (key.isEmpty()) return;
         boolean changed;
-        synchronized (this) {
+        Set<String> disabledSnap = null;
+        long saveRev = 0L;
+        synchronized (mDisabledLock) {
             if (enabled) {
                 changed = mDisabledSkills.remove(key);
             } else {
                 changed = mDisabledSkills.add(key);
             }
             if (changed) {
-                saveDisabledState();
+                mDisabledSaveGen++;
+                saveRev = mDisabledSaveGen;
+                disabledSnap = new HashSet<String>(mDisabledSkills);
             }
         }
         if (changed) {
+            String disabledFp = formatDisabledFingerprint(disabledSnap);
+            synchronized (mCacheLock) {
+                if (mCacheLoaded) {
+                    for (int i = 0; i < mCachedSkills.size(); i++) {
+                        SkillMeta m = mCachedSkills.get(i);
+                        String metaKey = normalizeSkillKey(m.isDirectoryPackage ? m.packageDirName : m.fileName);
+                        if (key.equals(metaKey)) {
+                            m.enabled = enabled;
+                        }
+                    }
+                    mCacheDisabledFingerprint = disabledFp;
+                }
+                mCacheMutationGen++;
+            }
+            persistDisabledState(encodeDisabledJson(disabledSnap), saveRev);
             notifyChanged();
         }
     }
@@ -281,36 +423,41 @@ public class SkillManager {
      * <p>Within a single app version the files are left alone, so edits made between launches
      * survive until the next upgrade.
      */
-    public synchronized void syncDefaultSkills() {
-        JSONObject state = loadSyncState();
-        int versionCode = BuildInfo.VERSION_CODE;
+    public void syncDefaultSkills() {
         boolean stateChanged = false;
+        synchronized (mDiskLock) {
+            JSONObject state = loadSyncState();
+            int versionCode = BuildInfo.VERSION_CODE;
 
-        for (String skillFile : BUILTIN_SKILLS) {
-            String assetContent = readBuiltinContent(skillFile);
-            if (assetContent.isEmpty()) continue;
+            for (String skillFile : BUILTIN_SKILLS) {
+                String assetContent = readBuiltinContent(skillFile);
+                if (assetContent.isEmpty()) continue;
 
-            File target = new File(mSkillsDir, skillFile);
-            int recordedVersion = state.optJSONObject(skillFile) != null
-                ? state.optJSONObject(skillFile).optInt("versionCode", 0)
-                : 0;
+                File target = new File(mSkillsDir, skillFile);
+                int recordedVersion = state.optJSONObject(skillFile) != null
+                    ? state.optJSONObject(skillFile).optInt("versionCode", 0)
+                    : 0;
 
-            boolean missing = !target.exists() || target.length() == 0;
-            // Upgrade only on a version bump; a same-version reinstall keeps local edits.
-            boolean versionBumped = versionCode > recordedVersion;
+                boolean missing = !target.exists() || target.length() == 0;
+                // Upgrade only on a version bump; a same-version reinstall keeps local edits.
+                boolean versionBumped = versionCode > recordedVersion;
 
-            if (!missing && !versionBumped) continue;
+                if (!missing && !versionBumped) continue;
 
-            if (missing || versionBumped) {
-                if (AcidIo.writeFileUtf8Safe(target, assetContent)) {
-                    recordSyncState(state, skillFile, versionCode);
-                    stateChanged = true;
-                    Log.i(TAG, "Synced official skill " + skillFile + " to v" + versionCode);
+                if (missing || versionBumped) {
+                    if (AcidIo.writeFileUtf8Safe(target, assetContent)) {
+                        recordSyncState(state, skillFile, versionCode);
+                        stateChanged = true;
+                        Log.i(TAG, "Synced official skill " + skillFile + " to v" + versionCode);
+                    }
                 }
             }
-        }
 
-        if (stateChanged) saveSyncState(state);
+            if (stateChanged) saveSyncState(state);
+        }
+        if (stateChanged) {
+            invalidateCache();
+        }
     }
 
     private JSONObject loadSyncState() {
@@ -363,13 +510,16 @@ public class SkillManager {
     public boolean resetBuiltinSkill(String fileName) {
         if (!isBuiltin(fileName)) return false;
         boolean ok;
-        synchronized (this) {
+        synchronized (mDiskLock) {
             String assetContent = readBuiltinContent(fileName);
             if (assetContent.isEmpty()) return false;
             File target = new File(mSkillsDir, fileName);
             ok = AcidIo.writeFileUtf8Safe(target, assetContent);
         }
-        if (ok) notifyChanged();
+        if (ok) {
+            invalidateCache();
+            notifyChanged();
+        }
         return ok;
     }
 
@@ -384,10 +534,174 @@ public class SkillManager {
     // =========================================================================
 
     /**
+     * Returns a defensive copy of cached skills without touching disk, or {@code null} before the
+     * first scan completes.
+     */
+    public List<SkillMeta> getCachedSkillsIfLoaded() {
+        synchronized (mCacheLock) {
+            if (!mCacheLoaded) return null;
+            return copySkillList(mCachedSkills);
+        }
+    }
+
+    /**
+     * Looks up a skill's cached metadata without scanning disk, or returns {@code null}.
+     */
+    public SkillMeta findCachedSkillMeta(String fileName) {
+        if (fileName == null) return null;
+        synchronized (mCacheLock) {
+            if (!mCacheLoaded) return null;
+            for (int i = 0; i < mCachedSkills.size(); i++) {
+                SkillMeta m = mCachedSkills.get(i);
+                if (fileName.equals(m.fileName)) {
+                    return m.copy();
+                }
+            }
+        }
+        return null;
+    }
+
+    private String computeFilesFingerprint() {
+        List<String> entries = new ArrayList<String>();
+        collectFingerprintEntries(mSkillsDir, mSkillsDir, entries);
+        Collections.sort(entries);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < entries.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(entries.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static void collectFingerprintEntries(File rootDir, File currentDir, List<String> out) {
+        if (currentDir == null) return;
+        File[] children = currentDir.listFiles();
+        if (children == null) return;
+        String rootPath = rootDir.getAbsolutePath();
+        for (File c : children) {
+            if (c == null || c.getName().startsWith(".")) continue;
+            if (c.isDirectory()) {
+                collectFingerprintEntries(rootDir, c, out);
+            } else if (c.isFile()) {
+                String abs = c.getAbsolutePath();
+                String rel = abs.startsWith(rootPath) ? abs.substring(rootPath.length()).replace('\\', '/') : c.getName();
+                out.add(rel + "|" + c.length() + "|" + c.lastModified());
+            }
+        }
+    }
+
+    /**
+     * Checks the skills directory off the UI thread and reloads the metadata cache only when files
+     * or enabled flags changed.
+     */
+    public AcidAsync.Handle syncFromDiskIfChangedAsync(final Runnable onChangedOnMain) {
+        return AcidAsync.run(
+            new AcidAsync.Task<Boolean>() {
+                @Override
+                public Boolean execute() {
+                    for (int attempt = 0; attempt < 3; attempt++) {
+                        Set<String> disabledSnap = snapshotDisabledSkills();
+                        String filesFp = computeFilesFingerprint();
+                        String disabledFp = formatDisabledFingerprint(disabledSnap);
+                        long startGen;
+                        boolean wasLoaded;
+                        synchronized (mCacheLock) {
+                            if (attempt == 0 && mCacheLoaded
+                                    && filesFp.equals(mCacheFilesFingerprint)
+                                    && disabledFp.equals(mCacheDisabledFingerprint)) {
+                                return Boolean.FALSE;
+                            }
+                            startGen = mCacheMutationGen;
+                            wasLoaded = mCacheLoaded;
+                        }
+                        List<SkillMeta> scanned = scanSkillsFromDisk(disabledSnap);
+                        synchronized (mCacheLock) {
+                            if (mCacheMutationGen != startGen) {
+                                if (attempt < 2) continue;
+                                if (!wasLoaded && mCacheLoaded) {
+                                    return Boolean.TRUE;
+                                }
+                                if (!mCacheLoaded) {
+                                    mCachedSkills.clear();
+                                    mCachedSkills.addAll(scanned);
+                                    mCacheFilesFingerprint = filesFp;
+                                    mCacheDisabledFingerprint = disabledFp;
+                                    mCacheLoaded = true;
+                                    return Boolean.TRUE;
+                                }
+                                return Boolean.FALSE;
+                            }
+                            boolean changed = !wasLoaded || !skillMetaListsEqual(mCachedSkills, scanned);
+                            mCachedSkills.clear();
+                            mCachedSkills.addAll(scanned);
+                            mCacheFilesFingerprint = filesFp;
+                            mCacheDisabledFingerprint = disabledFp;
+                            mCacheLoaded = true;
+                            return Boolean.valueOf(changed);
+                        }
+                    }
+                    return Boolean.FALSE;
+                }
+            },
+            new AcidAsync.Callback<Boolean>() {
+                @Override
+                public void onSuccess(Boolean changed) {
+                    if (Boolean.TRUE.equals(changed) && onChangedOnMain != null) {
+                        onChangedOnMain.run();
+                    }
+                }
+
+                @Override
+                public void onError(Exception error) {
+                    Log.w(TAG, "Failed to sync skills from disk", error);
+                }
+            }
+        );
+    }
+
+    /**
      * Lists all skills under {@code skills/} (both flat {@code .md} files and
      * subdirectory skill packages {@code <dir>/SKILL.md}), sorted with builtins first.
+     * Reuses the in-memory metadata cache when the directory stat fingerprint is unchanged.
      */
-    public synchronized List<SkillMeta> getSkills() {
+    public List<SkillMeta> getSkills() {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            Set<String> disabledSnap = snapshotDisabledSkills();
+            String filesFp = computeFilesFingerprint();
+            String disabledFp = formatDisabledFingerprint(disabledSnap);
+            long startGen;
+            synchronized (mCacheLock) {
+                if (mCacheLoaded
+                        && filesFp.equals(mCacheFilesFingerprint)
+                        && disabledFp.equals(mCacheDisabledFingerprint)) {
+                    return copySkillList(mCachedSkills);
+                }
+                startGen = mCacheMutationGen;
+            }
+            List<SkillMeta> scanned = scanSkillsFromDisk(disabledSnap);
+            synchronized (mCacheLock) {
+                if (mCacheMutationGen == startGen) {
+                    mCachedSkills.clear();
+                    mCachedSkills.addAll(scanned);
+                    mCacheFilesFingerprint = filesFp;
+                    mCacheDisabledFingerprint = disabledFp;
+                    mCacheLoaded = true;
+                    return copySkillList(mCachedSkills);
+                }
+                if (attempt >= 1) {
+                    if (mCacheLoaded) {
+                        return copySkillList(mCachedSkills);
+                    }
+                    return copySkillList(scanned);
+                }
+            }
+        }
+        synchronized (mCacheLock) {
+            return copySkillList(mCachedSkills);
+        }
+    }
+
+    private List<SkillMeta> scanSkillsFromDisk(Set<String> disabledSnapshot) {
         List<SkillMeta> result = new ArrayList<SkillMeta>();
         File[] files = mSkillsDir.listFiles();
         if (files == null) return result;
@@ -413,7 +727,8 @@ public class SkillManager {
                 SkillMeta meta = parseSkillMeta(
                     entryMd, fname, relEntry, companions,
                     Math.max(entryMd.length(), sizeAndMod[0]),
-                    sizeAndMod[1]
+                    sizeAndMod[1],
+                    disabledSnapshot
                 );
                 result.add(meta);
                 seenKeys.add(key);
@@ -428,7 +743,9 @@ public class SkillManager {
 
             String key = normalizeSkillKey(fname);
             if (seenKeys.contains(key)) continue;
-            SkillMeta meta = parseSkillMeta(f, null, fname, Collections.<String>emptyList(), f.length(), f.lastModified());
+            SkillMeta meta = parseSkillMeta(
+                f, null, fname, Collections.<String>emptyList(), f.length(), f.lastModified(), disabledSnapshot
+            );
             result.add(meta);
             seenKeys.add(key);
         }
@@ -515,7 +832,7 @@ public class SkillManager {
      * Resolves a skill path or name (e.g. {@code "userscript_dev.md"}, {@code "my-skill/SKILL.md"},
      * {@code "my-skill"}, or {@code "my-skill/references/api.md"}) to a file inside {@code skills/}.
      */
-    public synchronized File resolveSkillFile(String fileNameOrRelPath) {
+    public File resolveSkillFile(String fileNameOrRelPath) {
         if (fileNameOrRelPath == null || fileNameOrRelPath.trim().isEmpty()) return null;
         String clean = fileNameOrRelPath.trim().replace('\\', '/');
         while (clean.startsWith("/")) clean = clean.substring(1);
@@ -558,7 +875,7 @@ public class SkillManager {
     /**
      * Finds the {@link SkillMeta} matching a given file inside {@code skills/}, or null.
      */
-    public synchronized SkillMeta findSkillMetaForFile(File file) {
+    public SkillMeta findSkillMetaForFile(File file) {
         if (file == null) return null;
         try {
             String skillsCanon = mSkillsDir.getCanonicalPath();
@@ -582,10 +899,12 @@ public class SkillManager {
     /**
      * Reads the full text of a skill entry file or any companion file under {@code skills/}.
      */
-    public synchronized String readSkill(String fileName) {
+    public String readSkill(String fileName) {
         File file = resolveSkillFile(fileName);
         if (file == null || !file.exists() || !file.isFile()) return "";
-        return AcidIo.readFileUtf8OrEmpty(file, 2 * 1024 * 1024);
+        synchronized (mDiskLock) {
+            return AcidIo.readFileUtf8OrEmpty(file, 2 * 1024 * 1024);
+        }
     }
 
     /**
@@ -595,7 +914,7 @@ public class SkillManager {
     public boolean saveSkill(String fileName, String content) {
         if (fileName == null || fileName.trim().isEmpty()) return false;
         boolean ok;
-        synchronized (this) {
+        synchronized (mDiskLock) {
             String cleanName = fileName.trim().replace('\\', '/');
             while (cleanName.startsWith("/")) cleanName = cleanName.substring(1);
             if (cleanName.startsWith("skills/")) cleanName = cleanName.substring(7);
@@ -619,6 +938,7 @@ public class SkillManager {
             ok = AcidIo.writeFileUtf8Safe(target, content != null ? content : "");
         }
         if (ok) {
+            invalidateCache();
             notifyChanged();
         }
         return ok;
@@ -645,7 +965,8 @@ public class SkillManager {
         }
 
         boolean ok = false;
-        synchronized (this) {
+        String disabledKeyToRemove = null;
+        synchronized (mDiskLock) {
             // Check if it refers to a directory package (e.g. "my-skill/SKILL.md" or "my.skill/SKILL.md")
             int slash = clean.indexOf('/');
             boolean handledPackageEntry = false;
@@ -668,8 +989,7 @@ public class SkillManager {
                     handledPackageEntry = true;
                     ok = SkillStorageVault.deleteRecursiveSafe(topDir);
                     if (ok) {
-                        mDisabledSkills.remove(normalizeSkillKey(topDirName));
-                        saveDisabledState();
+                        disabledKeyToRemove = normalizeSkillKey(topDirName);
                     }
                 }
             }
@@ -688,13 +1008,22 @@ public class SkillManager {
                 if (target.exists() && !target.equals(mSkillsDir)) {
                     ok = target.isDirectory() ? SkillStorageVault.deleteRecursiveSafe(target) : target.delete();
                     if (ok && slash <= 0) {
-                        mDisabledSkills.remove(normalizeSkillKey(clean));
-                        saveDisabledState();
+                        disabledKeyToRemove = normalizeSkillKey(clean);
                     }
                 }
             }
         }
+        if (disabledKeyToRemove != null) {
+            boolean removed;
+            synchronized (mDisabledLock) {
+                removed = mDisabledSkills.remove(disabledKeyToRemove);
+            }
+            if (removed) {
+                persistCurrentDisabledState();
+            }
+        }
         if (ok) {
+            invalidateCache();
             notifyChanged();
         }
         return ok;
@@ -707,7 +1036,7 @@ public class SkillManager {
     /**
      * Builds dynamic Markdown catalog of ENABLED skills for the Agent's system prompt.
      */
-    public synchronized String buildSystemPromptCatalog() {
+    public String buildSystemPromptCatalog() {
         List<SkillMeta> skills = getSkills();
         List<SkillMeta> enabledSkills = new ArrayList<SkillMeta>();
         for (SkillMeta m : skills) {
@@ -755,7 +1084,8 @@ public class SkillManager {
         String relativeEntryPath,
         List<String> companionFiles,
         long totalSize,
-        long lastModified
+        long lastModified,
+        Set<String> disabledSnapshot
     ) {
         boolean isDirPkg = packageDirName != null && !packageDirName.isEmpty();
         String baseName;
@@ -767,7 +1097,8 @@ public class SkillManager {
         }
 
         boolean builtin = !isDirPkg && isBuiltin(entryFile.getName());
-        boolean enabled = isSkillEnabled(isDirPkg ? packageDirName : entryFile.getName());
+        String enabledKey = normalizeSkillKey(isDirPkg ? packageDirName : entryFile.getName());
+        boolean enabled = enabledKey.isEmpty() || disabledSnapshot == null || !disabledSnapshot.contains(enabledKey);
 
         String yamlName = "";
         String yamlTitle = "";

@@ -1,8 +1,11 @@
 package com.acid.browser;
 
 import android.content.Context;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import java.util.List;
 
@@ -12,20 +15,13 @@ import java.util.List;
  */
 public class AgentSessionsSheet extends AcidBottomSheetView {
 
-    public interface OnSessionActionListener {
-        void onSessionSwitched(String sessionId);
-        void onSessionCreated();
-    }
-
     private final AcidAgentLoop mAgentLoop;
-    private final OnSessionActionListener mListener;
     private AcidAsync.Handle mLoadSessionsHandle = null;
     private int mLoadGeneration = 0;
 
-    public AgentSessionsSheet(Context context, AcidAgentLoop agentLoop, OnSessionActionListener listener) {
+    public AgentSessionsSheet(Context context, AcidAgentLoop agentLoop) {
         super(context);
         mAgentLoop = agentLoop;
-        mListener = listener;
         setRootPage(buildSessionsPage());
     }
 
@@ -68,6 +64,16 @@ public class AgentSessionsSheet extends AcidBottomSheetView {
             public void render(LinearLayout pinned, final LinearLayout container) {
                 if (mAgentLoop == null || mAgentLoop.getSessionStore() == null) return;
 
+                Context ctx = getContext();
+                TextView loadingTv = new TextView(ctx);
+                loadingTv.setText(AcidLocale.tr("加载中..."));
+                loadingTv.setTextColor(AcidTheme.muted(mIsDarkMode));
+                loadingTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, AcidTheme.SP_BODY);
+                loadingTv.setGravity(Gravity.CENTER);
+                int padV = AcidTheme.dp(ctx, 20);
+                loadingTv.setPadding(0, padV, 0, padV);
+                container.addView(loadingTv);
+
                 final AcidSessionStore store = mAgentLoop.getSessionStore();
                 cancelSessionsLoad();
                 final int expectedGen = mLoadGeneration;
@@ -101,9 +107,6 @@ public class AgentSessionsSheet extends AcidBottomSheetView {
                 closeEntireModalFlow();
                 if (mAgentLoop != null) {
                     mAgentLoop.startNewSession();
-                }
-                if (mListener != null) {
-                    mListener.onSessionCreated();
                 }
             }
         });
@@ -145,9 +148,8 @@ public class AgentSessionsSheet extends AcidBottomSheetView {
                     @Override
                     public void onClick(View v) {
                         closeEntireModalFlow();
-                        mAgentLoop.switchSession(meta.id);
-                        if (mListener != null) {
-                            mListener.onSessionSwitched(meta.id);
+                        if (mAgentLoop != null) {
+                            mAgentLoop.switchSession(meta.id);
                         }
                     }
                 })
@@ -167,12 +169,18 @@ public class AgentSessionsSheet extends AcidBottomSheetView {
             new Runnable() {
                 @Override
                 public void run() {
-                    mAgentLoop.deleteSession(meta.id);
-                    refreshActivePage();
-                    if (mListener != null && mAgentLoop.getActiveSession() != null) {
-                        mListener.onSessionSwitched(mAgentLoop.getActiveSession().id);
-                    }
-                    AcidFeedback.info(ctx, "已删除对话");
+                    if (mAgentLoop == null) return;
+                    mAgentLoop.deleteSession(meta.id, new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isAttachedToWindow() && isShowing()) {
+                                refreshActivePage();
+                            }
+                            if (isHostActivityAlive()) {
+                                AcidFeedback.info(ctx, "已删除对话");
+                            }
+                        }
+                    });
                 }
             }
         );

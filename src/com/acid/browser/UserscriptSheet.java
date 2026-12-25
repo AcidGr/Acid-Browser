@@ -47,6 +47,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
     private AcidAsync.Handle mSyncHandle = null;
     private AcidAsync.Handle mUpdateCheckHandle = null;
     private AcidAsync.Handle mRemoteInstallHandle = null;
+    private AcidAsync.Handle mSourceReadHandle = null;
 
     public UserscriptSheet(
         Context context,
@@ -62,6 +63,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
     @Override
     public void dismiss() {
         cancelUpdateCheck();
+        cancelSourceRead();
         super.dismiss();
     }
 
@@ -70,7 +72,15 @@ public class UserscriptSheet extends AcidBottomSheetView {
         cancelDiskSync();
         cancelUpdateCheck();
         cancelRemoteInstall();
+        cancelSourceRead();
         super.onDetachedFromWindow();
+    }
+
+    private void cancelSourceRead() {
+        if (mSourceReadHandle != null) {
+            mSourceReadHandle.cancel();
+            mSourceReadHandle = null;
+        }
     }
 
     private void cancelDiskSync() {
@@ -294,33 +304,40 @@ public class UserscriptSheet extends AcidBottomSheetView {
 
         final LinearLayout card = rowBuilder.build(ctx, mIsDarkMode);
 
-        // In-place visual update on toggle so the Switch thumb animation completes smoothly!
+        // In-place optimistic visual update on toggle so the Switch thumb animation completes smoothly!
+        final boolean[] reverting = new boolean[] { false };
+        final int[] toggleGen = new int[] { 0 };
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+            public void onCheckedChanged(CompoundButton buttonView, final boolean isChecked) {
                 AcidWidgets.styleSwitch(sw, mIsDarkMode, isChecked);
+                if (reverting[0]) return;
                 if (mManager != null && meta.enabled != isChecked) {
-                    mManager.setScriptEnabled(meta.fileName, isChecked);
+                    final int expectedGen = ++toggleGen[0];
                     meta.enabled = isChecked;
-                    if (rowBuilder.iconView != null) {
-                        rowBuilder.iconView.setColor(
-                            isChecked ? AcidTheme.accent(mIsDarkMode) : AcidTheme.iconDisabled(mIsDarkMode)
-                        );
-                    }
-                    if (rowBuilder.titleView != null) {
-                        rowBuilder.titleView.setTextColor(
-                            isChecked ? AcidTheme.text(mIsDarkMode) : AcidTheme.muted(mIsDarkMode)
-                        );
-                        rowBuilder.titleView.setTypeface(isChecked ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-                    }
-                    if (rowBuilder.subtitleView != null) {
-                        rowBuilder.subtitleView.setText(AcidLocale.tr(formatScriptSubtitle(meta)));
-                    }
-                    card.setAlpha(isChecked ? 1f : 0.75f);
-                    AcidFeedback.info(ctx, (isChecked ? "已启用「" : "已停用「") + meta.name + "」");
-                    if (mActionListener != null) {
-                        mActionListener.onScriptsChanged();
-                    }
+                    applyScriptRowEnabledVisual(rowBuilder, card, meta, isChecked);
+                    mManager.setScriptEnabledAsync(meta.fileName, isChecked, new AcidAsync.Callback<Boolean>() {
+                        @Override
+                        public void onSuccess(Boolean ok) {
+                            if (expectedGen != toggleGen[0] || !isHostActivityAlive()) return;
+                            if (Boolean.TRUE.equals(ok)) {
+                                AcidFeedback.info(ctx, (isChecked ? "已启用「" : "已停用「") + meta.name + "」");
+                                if (mActionListener != null) {
+                                    mActionListener.onScriptsChanged();
+                                }
+                            } else {
+                                revertSwitchRow(sw, rowBuilder, card, meta, !isChecked, reverting);
+                                AcidFeedback.error(ctx, "保存失败");
+                            }
+                        }
+
+                        @Override
+                        public void onError(Exception error) {
+                            if (expectedGen != toggleGen[0] || !isHostActivityAlive()) return;
+                            revertSwitchRow(sw, rowBuilder, card, meta, !isChecked, reverting);
+                            AcidFeedback.error(ctx, "保存失败");
+                        }
+                    });
                 }
             }
         });
@@ -341,6 +358,48 @@ public class UserscriptSheet extends AcidBottomSheetView {
         });
 
         return card;
+    }
+
+    private void revertSwitchRow(
+        Switch sw,
+        AcidWidgets.ListRow rowBuilder,
+        LinearLayout card,
+        UserscriptMeta meta,
+        boolean targetEnabled,
+        boolean[] reverting
+    ) {
+        meta.enabled = targetEnabled;
+        reverting[0] = true;
+        try {
+            sw.setChecked(targetEnabled);
+            AcidWidgets.styleSwitch(sw, mIsDarkMode, targetEnabled);
+        } finally {
+            reverting[0] = false;
+        }
+        applyScriptRowEnabledVisual(rowBuilder, card, meta, targetEnabled);
+    }
+
+    private void applyScriptRowEnabledVisual(
+        AcidWidgets.ListRow rowBuilder,
+        LinearLayout card,
+        UserscriptMeta meta,
+        boolean enabled
+    ) {
+        if (rowBuilder.iconView != null) {
+            rowBuilder.iconView.setColor(
+                enabled ? AcidTheme.accent(mIsDarkMode) : AcidTheme.iconDisabled(mIsDarkMode)
+            );
+        }
+        if (rowBuilder.titleView != null) {
+            rowBuilder.titleView.setTextColor(
+                enabled ? AcidTheme.text(mIsDarkMode) : AcidTheme.muted(mIsDarkMode)
+            );
+            rowBuilder.titleView.setTypeface(enabled ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        }
+        if (rowBuilder.subtitleView != null) {
+            rowBuilder.subtitleView.setText(AcidLocale.tr(formatScriptSubtitle(meta)));
+        }
+        card.setAlpha(enabled ? 1f : 0.75f);
     }
 
     private void showScriptContextMenu(View anchor, final UserscriptMeta meta) {
@@ -382,11 +441,32 @@ public class UserscriptSheet extends AcidBottomSheetView {
             new Runnable() {
                 @Override
                 public void run() {
-                    boolean next = !meta.enabled;
-                    mManager.setScriptEnabled(meta.fileName, next);
+                    if (mManager == null) return;
+                    final boolean next = !meta.enabled;
                     meta.enabled = next;
-                    refreshActivePage();
-                    if (mActionListener != null) mActionListener.onScriptsChanged();
+                    mManager.setScriptEnabledAsync(meta.fileName, next, new AcidAsync.Callback<Boolean>() {
+                        @Override
+                        public void onSuccess(Boolean ok) {
+                            if (!isHostActivityAlive()) return;
+                            if (Boolean.TRUE.equals(ok)) {
+                                if (mActionListener != null) mActionListener.onScriptsChanged();
+                            } else {
+                                meta.enabled = !next;
+                                AcidFeedback.error(ctx, "保存失败");
+                            }
+                            if (isAttachedToWindow() && isShowing()) {
+                                refreshActivePage();
+                            }
+                        }
+
+                        @Override
+                        public void onError(Exception error) {
+                            meta.enabled = !next;
+                            if (isHostActivityAlive()) {
+                                AcidFeedback.error(ctx, "保存失败");
+                            }
+                        }
+                    });
                 }
             }
         ));
@@ -473,19 +553,50 @@ public class UserscriptSheet extends AcidBottomSheetView {
                 container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "源码预览"));
                 container.addView(AcidWidgets.codePreviewBox(ctx, mIsDarkMode, meta.body, 2400));
 
+                final boolean[] toggling = new boolean[] { false };
                 TextView btnToggle = AcidWidgets.secondaryButton(
                     ctx, mIsDarkMode,
                     meta.enabled ? "停用脚本" : "启用脚本",
                     AcidTheme.text(mIsDarkMode),
                     new OnClickListener() {
                         @Override
-                        public void onClick(View v) {
-                            boolean next = !meta.enabled;
-                            mManager.setScriptEnabled(meta.fileName, next);
+                        public void onClick(final View v) {
+                            if (mManager == null || toggling[0]) return;
+                            toggling[0] = true;
+                            v.setEnabled(false);
+                            v.setAlpha(0.5f);
+                            final boolean next = !meta.enabled;
                             meta.enabled = next;
-                            AcidFeedback.info(ctx, (next ? "已启用「" : "已停用「") + meta.name + "」");
-                            if (mActionListener != null) mActionListener.onScriptsChanged();
-                            refreshActivePage();
+                            mManager.setScriptEnabledAsync(meta.fileName, next, new AcidAsync.Callback<Boolean>() {
+                                @Override
+                                public void onSuccess(Boolean ok) {
+                                    toggling[0] = false;
+                                    v.setEnabled(true);
+                                    v.setAlpha(1f);
+                                    if (!isHostActivityAlive()) return;
+                                    if (Boolean.TRUE.equals(ok)) {
+                                        AcidFeedback.info(ctx, (next ? "已启用「" : "已停用「") + meta.name + "」");
+                                        if (mActionListener != null) mActionListener.onScriptsChanged();
+                                    } else {
+                                        meta.enabled = !next;
+                                        AcidFeedback.error(ctx, "保存失败");
+                                    }
+                                    if (isAttachedToWindow() && isShowing()) {
+                                        refreshActivePage();
+                                    }
+                                }
+
+                                @Override
+                                public void onError(Exception error) {
+                                    toggling[0] = false;
+                                    v.setEnabled(true);
+                                    v.setAlpha(1f);
+                                    meta.enabled = !next;
+                                    if (isHostActivityAlive()) {
+                                        AcidFeedback.error(ctx, "保存失败");
+                                    }
+                                }
+                            });
                         }
                     }
                 );
@@ -540,12 +651,42 @@ public class UserscriptSheet extends AcidBottomSheetView {
                     new OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            String source = mManager != null ? mManager.readScriptSource(meta.fileName) : null;
-                            if (source == null) {
+                            if (mManager == null) {
                                 AcidFeedback.error(ctx, "无法读取脚本文件");
                                 return;
                             }
-                            AcidIo.copyToClipboard(ctx, meta.name, source, "已复制脚本源码");
+                            cancelSourceRead();
+                            final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
+                            handleRef[0] = AcidAsync.run(new AcidAsync.Task<String>() {
+                                @Override
+                                public String execute() {
+                                    return mManager.readScriptSource(meta.fileName);
+                                }
+                            }, new AcidAsync.Callback<String>() {
+                                @Override
+                                public void onSuccess(String source) {
+                                    if (mSourceReadHandle == handleRef[0]) {
+                                        mSourceReadHandle = null;
+                                    }
+                                    if (!isHostActivityAlive()) return;
+                                    if (source == null) {
+                                        AcidFeedback.error(ctx, "无法读取脚本文件");
+                                        return;
+                                    }
+                                    AcidIo.copyToClipboard(ctx, meta.name, source, "已复制脚本源码");
+                                }
+
+                                @Override
+                                public void onError(Exception error) {
+                                    if (mSourceReadHandle == handleRef[0]) {
+                                        mSourceReadHandle = null;
+                                    }
+                                    if (isHostActivityAlive()) {
+                                        AcidFeedback.error(ctx, "无法读取脚本文件");
+                                    }
+                                }
+                            });
+                            mSourceReadHandle = handleRef[0];
                         }
                     }
                 );
@@ -568,12 +709,42 @@ public class UserscriptSheet extends AcidBottomSheetView {
     /** Opens the Tier-2 full-sheet source editor; saves back to the same file and reloads the engine. */
     private void showEditor(final UserscriptMeta meta) {
         final Context ctx = getContext();
-        final String original = (mManager != null && meta != null) ? mManager.readScriptSource(meta.fileName) : null;
-        if (original == null) {
+        if (mManager == null || meta == null) {
             AcidFeedback.error(ctx, "无法读取脚本文件");
             return;
         }
-        pushPage(buildSourceEditorPage(meta, original));
+        cancelSourceRead();
+        final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
+        handleRef[0] = AcidAsync.run(new AcidAsync.Task<String>() {
+            @Override
+            public String execute() {
+                return mManager.readScriptSource(meta.fileName);
+            }
+        }, new AcidAsync.Callback<String>() {
+            @Override
+            public void onSuccess(String original) {
+                if (mSourceReadHandle == handleRef[0]) {
+                    mSourceReadHandle = null;
+                }
+                if (!isHostActivityAlive() || !isAttachedToWindow() || !isShowing()) return;
+                if (original == null) {
+                    AcidFeedback.error(ctx, "无法读取脚本文件");
+                    return;
+                }
+                pushPage(buildSourceEditorPage(meta, original));
+            }
+
+            @Override
+            public void onError(Exception error) {
+                if (mSourceReadHandle == handleRef[0]) {
+                    mSourceReadHandle = null;
+                }
+                if (isHostActivityAlive()) {
+                    AcidFeedback.error(ctx, "无法读取脚本文件");
+                }
+            }
+        });
+        mSourceReadHandle = handleRef[0];
     }
 
     private SheetPage buildSourceEditorPage(final UserscriptMeta meta, final String original) {
@@ -606,13 +777,15 @@ public class UserscriptSheet extends AcidBottomSheetView {
                         }
                     }
                 );
+                final boolean[] saving = new boolean[] { false };
                 TextView btnSave = AcidWidgets.primaryButton(
                     ctx, mIsDarkMode, "保存", AcidTheme.accent(mIsDarkMode),
                     new OnClickListener() {
                         @Override
-                        public void onClick(View v) {
+                        public void onClick(final View v) {
+                            if (saving[0]) return;
                             AcidTheme.hideKeyboard(UserscriptSheet.this);
-                            String input = et.getText() != null ? et.getText().toString() : "";
+                            final String input = et.getText() != null ? et.getText().toString() : "";
                             if (input.trim().isEmpty()) {
                                 AcidFeedback.warn(ctx, "脚本内容不能为空");
                                 return;
@@ -621,7 +794,7 @@ public class UserscriptSheet extends AcidBottomSheetView {
                                 popPage();
                                 return;
                             }
-                            UserscriptMeta fresh = UserscriptMeta.parse(meta.fileName, input);
+                            final UserscriptMeta fresh = UserscriptMeta.parse(meta.fileName, input);
                             if (!fresh.hasMetadata) {
                                 AcidFeedback.warn(ctx, "缺少 ==UserScript== 元数据块");
                                 return;
@@ -630,14 +803,33 @@ public class UserscriptSheet extends AcidBottomSheetView {
                                 AcidFeedback.error(ctx, "保存失败");
                                 return;
                             }
-                            String err = mManager.installUserscript(meta.fileName, input);
-                            if (err != null) {
-                                AcidFeedback.error(ctx, "保存失败: " + err);
-                                return;
-                            }
-                            AcidFeedback.ok(ctx, "已保存「" + fresh.name + "」");
-                            if (mActionListener != null) mActionListener.onScriptsChanged();
-                            popPage();
+                            saving[0] = true;
+                            v.setEnabled(false);
+                            v.setAlpha(0.5f);
+                            AcidAsync.runSerialized(new Runnable() {
+                                @Override
+                                public void run() {
+                                    final String err = mManager.installUserscript(meta.fileName, input);
+                                    AcidAsync.postToMain(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            saving[0] = false;
+                                            v.setEnabled(true);
+                                            v.setAlpha(1f);
+                                            if (!isHostActivityAlive()) return;
+                                            if (err != null) {
+                                                AcidFeedback.error(ctx, "保存失败: " + err);
+                                                return;
+                                            }
+                                            AcidFeedback.ok(ctx, "已保存「" + fresh.name + "」");
+                                            if (mActionListener != null) mActionListener.onScriptsChanged();
+                                            if (isAttachedToWindow() && isShowing()) {
+                                                popPage();
+                                            }
+                                        }
+                                    });
+                                }
+                            });
                         }
                     }
                 );
@@ -684,14 +876,28 @@ public class UserscriptSheet extends AcidBottomSheetView {
                     new Runnable() {
                         @Override
                         public void run() {
-                            String err = mManager.applyUpdate(meta, info.remoteContent);
-                            if (err == null) {
-                                AcidFeedback.ok(ctx, "已更新到 v" + info.remoteVersion);
-                                if (mActionListener != null) mActionListener.onScriptsChanged();
-                                setRootPage(buildScriptsListPage());
-                            } else {
-                                AcidFeedback.error(ctx, "更新失败: " + err);
-                            }
+                            if (mManager == null) return;
+                            AcidAsync.runSerialized(new Runnable() {
+                                @Override
+                                public void run() {
+                                    final String err = mManager.applyUpdate(meta, info.remoteContent);
+                                    AcidAsync.postToMain(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (!isHostActivityAlive()) return;
+                                            if (err == null) {
+                                                AcidFeedback.ok(ctx, "已更新到 v" + info.remoteVersion);
+                                                if (mActionListener != null) mActionListener.onScriptsChanged();
+                                                if (isAttachedToWindow() && isShowing()) {
+                                                    setRootPage(buildScriptsListPage());
+                                                }
+                                            } else {
+                                                AcidFeedback.error(ctx, "更新失败: " + err);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
                         }
                     }
                 );
@@ -719,14 +925,26 @@ public class UserscriptSheet extends AcidBottomSheetView {
             new Runnable() {
                 @Override
                 public void run() {
-                    boolean ok = mManager != null && mManager.deleteUserscript(meta.fileName);
-                    AcidFeedback.info(ctx, ok ? "已删除「" + meta.name + "」" : "删除失败");
-                    if (isShowing()) {
-                        setRootPage(buildScriptsListPage());
-                    }
-                    if (mActionListener != null) {
-                        mActionListener.onScriptsChanged();
-                    }
+                    if (mManager == null) return;
+                    AcidAsync.runSerialized(new Runnable() {
+                        @Override
+                        public void run() {
+                            final boolean ok = mManager.deleteUserscript(meta.fileName);
+                            AcidAsync.postToMain(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!isHostActivityAlive()) return;
+                                    AcidFeedback.info(ctx, ok ? "已删除「" + meta.name + "」" : "删除失败");
+                                    if (isAttachedToWindow() && isShowing()) {
+                                        setRootPage(buildScriptsListPage());
+                                    }
+                                    if (mActionListener != null) {
+                                        mActionListener.onScriptsChanged();
+                                    }
+                                }
+                            });
+                        }
+                    });
                 }
             }
         );
@@ -875,20 +1093,30 @@ public class UserscriptSheet extends AcidBottomSheetView {
                 @Override
                 public boolean onAction(Dialog dialog) {
                     if (mManager == null) return true;
-                    String err = mManager.installUserscript(fileName, content);
-                    if (err == null) {
-                        AcidFeedback.ok(ctx, "已成功安装脚本「" + meta.name + "」");
-                        if (isShowing()) {
-                            setRootPage(buildScriptsListPage());
+                    AcidAsync.runSerialized(new Runnable() {
+                        @Override
+                        public void run() {
+                            final String err = mManager.installUserscript(fileName, content);
+                            AcidAsync.postToMain(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!isHostActivityAlive()) return;
+                                    if (err == null) {
+                                        AcidFeedback.ok(ctx, "已成功安装脚本「" + meta.name + "」");
+                                        if (isAttachedToWindow() && isShowing()) {
+                                            setRootPage(buildScriptsListPage());
+                                        }
+                                        if (mActionListener != null) {
+                                            mActionListener.onScriptsChanged();
+                                        }
+                                    } else {
+                                        AcidFeedback.error(ctx, "安装失败: " + err);
+                                    }
+                                }
+                            });
                         }
-                        if (mActionListener != null) {
-                            mActionListener.onScriptsChanged();
-                        }
-                        return true;
-                    } else {
-                        AcidFeedback.error(ctx, "安装失败: " + err);
-                        return false;
-                    }
+                    });
+                    return true;
                 }
             })
             .setNegativeButton("取消", null)

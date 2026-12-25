@@ -384,6 +384,11 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
             @Override
             public void onSessionLoaded(AcidSessionStore.AgentSession session) {
                 if (mAgentFloatingView != null) {
+                    String prevId = mAgentFloatingView.getRenderedSessionId();
+                    String nextId = session != null ? session.id : null;
+                    if (nextId != null && !nextId.equals(prevId)) {
+                        mAgentFloatingView.clearPendingAttachments(true);
+                    }
                     mAgentFloatingView.renderSessionChatStream(session);
                 }
             }
@@ -489,23 +494,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
 
     private void initModalSheets() {
         // 1. Agent Sessions
-        mSessionsSheet = new AgentSessionsSheet(this, mAgentLoop, new AgentSessionsSheet.OnSessionActionListener() {
-            @Override
-            public void onSessionSwitched(String sessionId) {
-                if (mAgentFloatingView != null && mAgentLoop != null) {
-                    mAgentFloatingView.clearPendingAttachments(true);
-                    mAgentFloatingView.renderSessionChatStream(mAgentLoop.getActiveSession());
-                }
-            }
-
-            @Override
-            public void onSessionCreated() {
-                if (mAgentFloatingView != null && mAgentLoop != null) {
-                    mAgentFloatingView.clearPendingAttachments(true);
-                    mAgentFloatingView.renderSessionChatStream(mAgentLoop.getActiveSession());
-                }
-            }
-        });
+        mSessionsSheet = new AgentSessionsSheet(this, mAgentLoop);
         attachModalSheet(mSessionsSheet);
 
         // 2. Bookmarks & History
@@ -1539,7 +1528,7 @@ public class BrowserActivity extends Activity implements BrowserController.Brows
         mInAppToastView.animate().cancel();
         mInAppToastView.setAlpha(0f);
         mInAppToastView.setVisibility(View.VISIBLE);
-        mInAppToastView.bringToFront();
+        AcidTheme.bringToFrontIfNeeded(mInAppToastView);
         mInAppToastView.animate().alpha(1f).setDuration(120L).start();
         mInAppToastView.postDelayed(mHideInAppToastRunnable, Math.max(800L, durationMs));
         return true;

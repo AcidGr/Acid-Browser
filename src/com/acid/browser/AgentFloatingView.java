@@ -124,6 +124,9 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
     private float mUserTargetY = -1;
     private boolean mHasUnreadAgentMessage = false;
     private boolean mIsDarkMode = false;
+    private boolean mThemeApplied = false;
+    private boolean mChatStreamDirty = true;
+    private int mShowScrollGen = 0;
 
     public AgentFloatingView(Context context, AcidAgentLoop agentLoop, AgentHostCallback hostCallback) {
         super(context);
@@ -141,7 +144,11 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         dLp.rightMargin = padH;
         addView(mDrawerPanel, dLp);
 
-        applyTheme(false);
+        applyChromeTheme(false);
+    }
+
+    public String getRenderedSessionId() {
+        return mCurrentRenderedSession != null ? mCurrentRenderedSession.id : null;
     }
 
     public void setHeightProvider(HeightProvider provider) {
@@ -172,16 +179,13 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
             );
             mHostCallback.onFloatingShown();
         }
-        setVisibility(View.VISIBLE);
-        bringToFront();
+        if (mChatStreamDirty && mAgentLoop != null) {
+            renderSessionChatStream(mAgentLoop.getActiveSession());
+        }
         updateFloatingWindowPosition(false);
-        post(new Runnable() {
-            @Override
-            public void run() {
-                updateFloatingWindowPosition(false);
-                scrollChatToBottom();
-            }
-        });
+        AcidTheme.bringToFrontIfNeeded(this);
+        setVisibility(View.VISIBLE);
+        scrollChatToBottomBeforeNextDraw();
     }
 
     @Override
@@ -583,6 +587,7 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
 
     public void renderSessionChatStream(AcidSessionStore.AgentSession session) {
         if (mChatStreamContainer == null) return;
+        mChatStreamDirty = false;
         mChatStreamContainer.removeAllViews();
         mToolCardHolders.clear();
         mThinkingHolders.clear();
@@ -728,7 +733,7 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
     }
 
     public void updateUiMessageItem(AcidSessionStore.UiMessageItem item) {
-        if (item == null) return;
+        if (item == null || mChatStreamDirty) return;
         String type = item.type != null ? item.type : "";
         if (AcidSessionStore.TYPE_TOOL.equals(type)) {
             String key = resolveToolHolderKey(item);
@@ -823,7 +828,7 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
     }
 
     public void appendUiMessageItemView(AcidSessionStore.UiMessageItem item, boolean autoScroll) {
-        if (mChatStreamContainer == null || item == null) return;
+        if (mChatStreamContainer == null || item == null || mChatStreamDirty) return;
         if (mEmptyWelcomeCard != null) {
             mChatStreamContainer.removeView(mEmptyWelcomeCard);
             mEmptyWelcomeCard = null;
@@ -1151,6 +1156,8 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         private final TextView mBodyView;
         private final AcidIcons.SvgIconView mChevron;
         private final ThinkingCollapseState mState;
+        private String mPendingBodyText = "";
+        private String mAppliedBodyText = null;
 
         public ThinkingViewHolder(
             View root,
@@ -1182,7 +1189,7 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
                 return;
             }
             rootView.setVisibility(View.VISIBLE);
-            mBodyView.setText(rawText);
+            mPendingBodyText = rawText;
             if (item.isRunning) {
                 String preview = AgentBannerView.extractSingleLineTail(rawText, 36);
                 mTitleView.setText(AcidLocale.tr(preview.isEmpty() ? "思考中..." : ("思考中 · " + preview)));
@@ -1194,7 +1201,15 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         }
 
         private void applyExpandedVisual() {
-            mBodyView.setVisibility(mState.expanded ? View.VISIBLE : View.GONE);
+            if (mState.expanded) {
+                if (!mPendingBodyText.equals(mAppliedBodyText)) {
+                    mBodyView.setText(mPendingBodyText);
+                    mAppliedBodyText = mPendingBodyText;
+                }
+                mBodyView.setVisibility(View.VISIBLE);
+            } else {
+                mBodyView.setVisibility(View.GONE);
+            }
             mChevron.setIcon(mState.expanded ? AcidIcons.ICON_CHEVRON_UP : AcidIcons.ICON_CHEVRON_DOWN);
         }
     }
@@ -1493,17 +1508,45 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         }
     }
 
+    private void scrollChatToBottomNow() {
+        if (mChatScrollView == null || !isShowing()) return;
+        View content = mChatScrollView.getChildAt(0);
+        if (content == null) return;
+        int targetY = Math.max(0, content.getHeight() - mChatScrollView.getHeight());
+        // Scroll without fullScroll(FOCUS_DOWN), which steals View focus onto selectable TextViews
+        mChatScrollView.scrollTo(0, targetY);
+    }
+
+    private void scrollChatToBottomBeforeNextDraw() {
+        if (mChatScrollView == null || !isShowing()) return;
+        final android.view.ViewTreeObserver vto = mChatScrollView.getViewTreeObserver();
+        if (vto == null || !vto.isAlive()) {
+            scrollChatToBottom();
+            return;
+        }
+        final int expectedShowGen = ++mShowScrollGen;
+        vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                android.view.ViewTreeObserver curVto = mChatScrollView != null ? mChatScrollView.getViewTreeObserver() : null;
+                if (curVto != null && curVto.isAlive()) {
+                    curVto.removeOnPreDrawListener(this);
+                }
+                if (expectedShowGen == mShowScrollGen && isShowing()) {
+                    updateFloatingWindowPosition(false);
+                    scrollChatToBottomNow();
+                }
+                return true;
+            }
+        });
+    }
+
     private void scrollChatToBottom() {
         if (mChatScrollView == null || !isShowing()) return;
         mChatScrollView.post(new Runnable() {
             @Override
             public void run() {
-                if (mChatScrollView == null || !isShowing()) return;
-                View content = mChatScrollView.getChildAt(0);
-                if (content == null) return;
-                int targetY = Math.max(0, content.getHeight() - mChatScrollView.getHeight());
-                // Scroll without fullScroll(FOCUS_DOWN), which steals View focus onto selectable TextViews
-                mChatScrollView.scrollTo(0, targetY);
+                scrollChatToBottomNow();
             }
         });
     }
@@ -1603,8 +1646,12 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         if (mEtAgentTaskInput != null) {
             mEtAgentTaskInput.setHint(AcidLocale.tr("输入任务指令..."));
         }
-        if (mAgentLoop != null && mAgentLoop.getActiveSession() != null) {
-            renderSessionChatStream(mAgentLoop.getActiveSession());
+        if (isShowing()) {
+            if (mAgentLoop != null && mAgentLoop.getActiveSession() != null) {
+                renderSessionChatStream(mAgentLoop.getActiveSession());
+            }
+        } else {
+            mChatStreamDirty = true;
         }
         boolean running = mAgentLoop != null && mAgentLoop.isRunning();
         boolean paused = mAgentLoop != null && mAgentLoop.isPausedForTakeover();
@@ -1937,6 +1984,10 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
     private static final int SUBMIT_RESUME = 2;
 
     private void dispatchInputSubmission(String task, int submitMode) {
+        if (mAgentLoop.isSessionSwitching()) {
+            AcidFeedback.info(getContext(), "正在切换会话，请稍候...");
+            return;
+        }
         if (mIsImportingAttachments) {
             AcidFeedback.info(getContext(), "正在导入所选附件，请稍候...");
             return;
@@ -2006,8 +2057,7 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         }
     }
 
-    public void applyTheme(boolean isDark) {
-        mIsDarkMode = isDark;
+    private void applyChromeTheme(boolean isDark) {
         Context ctx = getContext();
         int text = AcidTheme.text(isDark);
         int muted = AcidTheme.muted(isDark);
@@ -2045,9 +2095,22 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
             mEtAgentTaskInput.setTextColor(text);
             mEtAgentTaskInput.setHintTextColor(muted);
         }
+    }
+
+    public void applyTheme(boolean isDark) {
+        if (mThemeApplied && mIsDarkMode == isDark) {
+            return;
+        }
+        mIsDarkMode = isDark;
+        mThemeApplied = true;
+        applyChromeTheme(isDark);
         renderPendingAttachmentsBar();
-        if (mAgentLoop != null && mAgentLoop.getActiveSession() != null) {
-            renderSessionChatStream(mAgentLoop.getActiveSession());
+        if (isShowing()) {
+            if (mAgentLoop != null && mAgentLoop.getActiveSession() != null) {
+                renderSessionChatStream(mAgentLoop.getActiveSession());
+            }
+        } else {
+            mChatStreamDirty = true;
         }
     }
 

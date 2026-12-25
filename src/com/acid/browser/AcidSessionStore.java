@@ -14,19 +14,24 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Multi-Session Persistence Store for Acid Agent.
- * Stores each conversation session as a compact JSON file under /files/sessions/.
+ * Stores each conversation session as a single JSON file under /files/sessions/.
  * Preserves both:
  *  - `uiItems`: Structured UI bubbles (user, thinking, tool_call with full input/output details, assistant, error)
  *  - `apiMessages`: Pruned OpenAI-compatible conversation history for seamless multi-turn continuation
+ *
+ * Uses session files as the single source of truth (no duplicate index file), accelerated by a
+ * streaming JSON header reader and an in-memory `(fileLength, lastModified)` metadata cache.
  */
 public class AcidSessionStore {
 
@@ -58,44 +63,7 @@ public class AcidSessionStore {
             new ArrayList<AgentAttachmentHelper.AttachmentItem>();
 
         public JSONObject toJson() {
-            JSONObject o = new JSONObject();
-            try {
-                String curId = id;
-                String curType = type;
-                String curText = text;
-                String curCallId = toolCallId;
-                String curToolName = toolName;
-                String curToolSummary = toolSummary;
-                String curToolArgs = toolArgsJson;
-                String curToolResult = toolResult;
-                if (curId != null) o.put("id", curId);
-                o.put("type", curType != null ? curType : TYPE_ASSISTANT);
-                if (curText != null) o.put("text", curText);
-                if (curCallId != null) o.put("toolCallId", curCallId);
-                if (curToolName != null) o.put("toolName", curToolName);
-                if (curToolSummary != null) o.put("toolSummary", curToolSummary);
-                if (curToolArgs != null) o.put("toolArgsJson", curToolArgs);
-                if (curToolResult != null) {
-                    o.put("toolResult", truncateUtf8ToMaxBytes(curToolResult, MAX_PERSISTED_TOOL_RESULT_BYTES));
-                }
-                o.put("isRunning", isRunning);
-                o.put("isError", isError);
-                o.put("timestamp", timestamp);
-                if (!attachments.isEmpty()) {
-                    JSONArray attArr = new JSONArray();
-                    for (AgentAttachmentHelper.AttachmentItem att : attachments) {
-                        if (att != null) {
-                            attArr.put(att.toUiJson());
-                        }
-                    }
-                    o.put("attachments", attArr);
-                }
-            } catch (Exception e) {
-                // org.json declares a checked exception on put(); not thrown in practice,
-                // but log rather than silently producing a truncated bubble.
-                Log.w(TAG, "Failed to encode UI item of type " + type, e);
-            }
-            return o;
+            return UiItemSnapshot.from(this).toJson();
         }
 
         public static UiMessageItem fromJson(JSONObject o) {
@@ -164,16 +132,229 @@ public class AcidSessionStore {
         }
     }
 
+    private static final class CachedSessionMeta {
+        final long fileLength;
+        final long lastModified;
+        final SessionMeta meta;
+
+        CachedSessionMeta(long fileLength, long lastModified, SessionMeta meta) {
+            this.fileLength = fileLength;
+            this.lastModified = lastModified;
+            this.meta = meta;
+        }
+    }
+
+    private static final class UiItemSnapshot {
+        final String id;
+        final String type;
+        final String text;
+        final String toolCallId;
+        final String toolName;
+        final String toolSummary;
+        final String toolArgsJson;
+        final String toolResult;
+        final boolean isRunning;
+        final boolean isError;
+        final long timestamp;
+        final List<AgentAttachmentHelper.AttachmentItem> attachments;
+
+        UiItemSnapshot(
+            String id,
+            String type,
+            String text,
+            String toolCallId,
+            String toolName,
+            String toolSummary,
+            String toolArgsJson,
+            String toolResult,
+            boolean isRunning,
+            boolean isError,
+            long timestamp,
+            List<AgentAttachmentHelper.AttachmentItem> attachments
+        ) {
+            this.id = id;
+            this.type = type;
+            this.text = text;
+            this.toolCallId = toolCallId;
+            this.toolName = toolName;
+            this.toolSummary = toolSummary;
+            this.toolArgsJson = toolArgsJson;
+            this.toolResult = toolResult;
+            this.isRunning = isRunning;
+            this.isError = isError;
+            this.timestamp = timestamp;
+            this.attachments = attachments;
+        }
+
+        static UiItemSnapshot from(UiMessageItem item) {
+            List<AgentAttachmentHelper.AttachmentItem> attCopy = item.attachments.isEmpty()
+                ? Collections.<AgentAttachmentHelper.AttachmentItem>emptyList()
+                : new ArrayList<AgentAttachmentHelper.AttachmentItem>(item.attachments);
+            return new UiItemSnapshot(
+                item.id,
+                item.type,
+                item.text,
+                item.toolCallId,
+                item.toolName,
+                item.toolSummary,
+                item.toolArgsJson,
+                item.toolResult,
+                item.isRunning,
+                item.isError,
+                item.timestamp,
+                attCopy
+            );
+        }
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                if (id != null) o.put("id", id);
+                o.put("type", type != null ? type : TYPE_ASSISTANT);
+                if (text != null) o.put("text", text);
+                if (toolCallId != null) o.put("toolCallId", toolCallId);
+                if (toolName != null) o.put("toolName", toolName);
+                if (toolSummary != null) o.put("toolSummary", toolSummary);
+                if (toolArgsJson != null) o.put("toolArgsJson", toolArgsJson);
+                if (toolResult != null) {
+                    o.put("toolResult", truncateUtf8ToMaxBytes(toolResult, MAX_PERSISTED_TOOL_RESULT_BYTES));
+                }
+                o.put("isRunning", isRunning);
+                o.put("isError", isError);
+                o.put("timestamp", timestamp);
+                if (!attachments.isEmpty()) {
+                    JSONArray attArr = new JSONArray();
+                    for (AgentAttachmentHelper.AttachmentItem att : attachments) {
+                        if (att != null) {
+                            attArr.put(att.toUiJson());
+                        }
+                    }
+                    o.put("attachments", attArr);
+                }
+            } catch (Exception e) {
+                // org.json declares a checked exception on put(); not thrown in practice,
+                // but log rather than silently producing a truncated bubble.
+                Log.w(TAG, "Failed to encode UI item of type " + type, e);
+            }
+            return o;
+        }
+
+        UiMessageItem toUiItem() {
+            UiMessageItem it = new UiMessageItem();
+            it.id = id != null ? id : ("ui_" + System.currentTimeMillis() + "_" + (int)(Math.random() * 100000));
+            it.type = type != null ? type : TYPE_ASSISTANT;
+            it.text = text != null ? text : "";
+            it.toolCallId = toolCallId != null ? toolCallId : "";
+            it.toolName = toolName != null ? toolName : "";
+            it.toolSummary = toolSummary != null ? toolSummary : "";
+            it.toolArgsJson = toolArgsJson != null ? toolArgsJson : "";
+            it.toolResult = toolResult != null ? truncateUtf8ToMaxBytes(toolResult, MAX_PERSISTED_TOOL_RESULT_BYTES) : "";
+            it.isRunning = false;
+            it.isError = isError;
+            it.timestamp = timestamp;
+            if (!attachments.isEmpty()) {
+                it.attachments.addAll(attachments);
+            }
+            return it;
+        }
+    }
+
+    private static final class SessionWriteSnapshot {
+        final String id;
+        final String title;
+        final long createdAt;
+        final long updatedAt;
+        final int lastPromptTokens;
+        final int lastCompletionTokens;
+        final int lastTotalTokens;
+        final int lastCachedTokens;
+        final List<UiItemSnapshot> uiItems;
+        final List<JSONObject> apiMessages;
+
+        SessionWriteSnapshot(AgentSession s) {
+            this.id = s.id;
+            this.title = s.title != null ? s.title : "新对话";
+            this.createdAt = s.createdAt;
+            this.updatedAt = s.updatedAt;
+            this.lastPromptTokens = s.lastPromptTokens;
+            this.lastCompletionTokens = s.lastCompletionTokens;
+            this.lastTotalTokens = s.lastTotalTokens;
+            this.lastCachedTokens = s.lastCachedTokens;
+
+            List<UiItemSnapshot> uiCopy = new ArrayList<UiItemSnapshot>(s.uiItems.size());
+            for (UiMessageItem item : s.uiItems) {
+                if (item != null) {
+                    uiCopy.add(UiItemSnapshot.from(item));
+                }
+            }
+            this.uiItems = uiCopy;
+            this.apiMessages = new ArrayList<JSONObject>(s.apiMessages);
+        }
+
+        SessionMeta toMeta() {
+            return new SessionMeta(id, title, updatedAt, uiItems.size());
+        }
+
+        AgentSession toAgentSession(long revision) {
+            AgentSession s = new AgentSession();
+            s.id = id;
+            s.title = title;
+            s.createdAt = createdAt;
+            s.updatedAt = updatedAt;
+            s.lastPromptTokens = lastPromptTokens;
+            s.lastCompletionTokens = lastCompletionTokens;
+            s.lastTotalTokens = lastTotalTokens;
+            s.lastCachedTokens = lastCachedTokens;
+            s.saveRevision = revision;
+
+            List<UiMessageItem> uiList = new ArrayList<UiMessageItem>(uiItems.size());
+            for (int i = 0; i < uiItems.size(); i++) {
+                uiList.add(uiItems.get(i).toUiItem());
+            }
+            s.uiItems.addAll(uiList);
+            if (!apiMessages.isEmpty()) {
+                s.apiMessages.addAll(apiMessages);
+            }
+            return s;
+        }
+    }
+
+    private static final class PendingSessionWrite {
+        final long revision;
+        final SessionWriteSnapshot snapshot;
+
+        PendingSessionWrite(long revision, SessionWriteSnapshot snapshot) {
+            this.revision = revision;
+            this.snapshot = snapshot;
+        }
+    }
+
     private final Context mContext;
+    private final SharedPreferences mPrefs;
     private final File mSessionsDir;
     private final Object mDiskLock = new Object();
     private final ConcurrentHashMap<String, Long> mLatestSaveRevision = new ConcurrentHashMap<String, Long>();
     private final Set<String> mDeletedSessionIds = Collections.synchronizedSet(new HashSet<String>());
+    private final ConcurrentHashMap<String, CachedSessionMeta> mMetaCache = new ConcurrentHashMap<String, CachedSessionMeta>();
+    private final ConcurrentHashMap<String, PendingSessionWrite> mPendingWrites = new ConcurrentHashMap<String, PendingSessionWrite>();
     private volatile AgentSession mActiveSession;
 
     public AcidSessionStore(Context context) {
+        this(
+            context,
+            new File(context.getFilesDir(), "sessions"),
+            context.getSharedPreferences(PREF_SESSION, Context.MODE_PRIVATE)
+        );
+    }
+
+    AcidSessionStore(File sessionsDir, SharedPreferences prefs) {
+        this(null, sessionsDir, prefs);
+    }
+
+    private AcidSessionStore(Context context, File sessionsDir, SharedPreferences prefs) {
         mContext = context;
-        mSessionsDir = new File(context.getFilesDir(), "sessions");
+        mPrefs = prefs;
+        mSessionsDir = sessionsDir;
         if (!mSessionsDir.exists()) {
             mSessionsDir.mkdirs();
         }
@@ -181,11 +362,17 @@ public class AcidSessionStore {
         loadOrCreateInitialSession();
     }
 
+    private SharedPreferences getPrefs() {
+        if (mPrefs != null) return mPrefs;
+        if (mContext != null) return mContext.getSharedPreferences(PREF_SESSION, Context.MODE_PRIVATE);
+        return null;
+    }
+
     private void loadOrCreateInitialSession() {
-        SharedPreferences sp = mContext.getSharedPreferences(PREF_SESSION, Context.MODE_PRIVATE);
-        String savedId = sp.getString(KEY_ACTIVE_ID, null);
+        SharedPreferences sp = getPrefs();
+        String savedId = sp != null ? sp.getString(KEY_ACTIVE_ID, null) : null;
         if (savedId != null) {
-            AgentSession loaded = readSessionFromDisk(savedId);
+            AgentSession loaded = loadSessionFromDisk(savedId);
             if (loaded != null) {
                 mActiveSession = loaded;
                 return;
@@ -193,7 +380,7 @@ public class AcidSessionStore {
         }
         List<SessionMeta> all = listSessions();
         if (!all.isEmpty()) {
-            AgentSession first = readSessionFromDisk(all.get(0).id);
+            AgentSession first = loadSessionFromDisk(all.get(0).id);
             if (first != null) {
                 mActiveSession = first;
                 setActiveSessionIdPref(first.id);
@@ -204,8 +391,9 @@ public class AcidSessionStore {
     }
 
     private void setActiveSessionIdPref(String id) {
-        mContext.getSharedPreferences(PREF_SESSION, Context.MODE_PRIVATE)
-            .edit()
+        SharedPreferences sp = getPrefs();
+        if (sp == null) return;
+        sp.edit()
             .putString(KEY_ACTIVE_ID, id)
             .apply();
     }
@@ -235,61 +423,213 @@ public class AcidSessionStore {
         return s;
     }
 
-    public synchronized AgentSession switchToSession(String sessionId) {
-        if (mActiveSession != null && mActiveSession.id.equals(sessionId)) {
-            return mActiveSession;
+    /**
+     * Loads a session from pending in-flight writes or disk WITHOUT holding the store monitor,
+     * safe to invoke from background threads. Populates {@code CopyOnWriteArrayList} in O(N) via
+     * single {@code addAll} calls.
+     */
+    public AgentSession loadSessionFromDisk(String id) {
+        if (id == null || id.isEmpty()) return null;
+        if (mDeletedSessionIds != null && mDeletedSessionIds.contains(id)) return null;
+
+        if (mPendingWrites != null) {
+            PendingSessionWrite pending = mPendingWrites.get(id);
+            if (pending != null) {
+                if (mDeletedSessionIds != null && mDeletedSessionIds.contains(id)) return null;
+                return pending.snapshot.toAgentSession(pending.revision);
+            }
         }
-        AgentSession target = readSessionFromDisk(sessionId);
-        if (target != null) {
-            mDeletedSessionIds.remove(target.id);
-            mActiveSession = target;
-            setActiveSessionIdPref(target.id);
+
+        File f = new File(mSessionsDir, id + ".json");
+        String raw;
+        long len;
+        long mod;
+        synchronized (mDiskLock) {
+            if (!f.exists() || !f.isFile()) return null;
+            len = f.length();
+            mod = f.lastModified();
+            try {
+                raw = AcidIo.readFileUtf8(f);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to read session file: " + id, e);
+                return null;
+            }
         }
+
+        try {
+            JSONObject root = new JSONObject(raw);
+            AgentSession s = new AgentSession();
+            s.id = root.optString("id", id);
+            s.title = root.optString("title", "新对话");
+            s.createdAt = root.optLong("createdAt", mod);
+            s.updatedAt = root.optLong("updatedAt", mod);
+            s.lastPromptTokens = root.optInt("lastPromptTokens", 0);
+            s.lastCompletionTokens = root.optInt("lastCompletionTokens", 0);
+            s.lastTotalTokens = root.optInt("lastTotalTokens", 0);
+            s.lastCachedTokens = root.optInt("lastCachedTokens", 0);
+
+            JSONArray uiArr = root.optJSONArray("uiItems");
+            int uiCount = 0;
+            if (uiArr != null && uiArr.length() > 0) {
+                List<UiMessageItem> uiList = new ArrayList<UiMessageItem>(uiArr.length());
+                for (int i = 0; i < uiArr.length(); i++) {
+                    JSONObject o = uiArr.optJSONObject(i);
+                    if (o != null) {
+                        uiList.add(UiMessageItem.fromJson(o));
+                    }
+                }
+                uiCount = uiList.size();
+                if (!uiList.isEmpty()) {
+                    s.uiItems.addAll(uiList);
+                }
+            }
+
+            JSONArray apiArr = root.optJSONArray("apiMessages");
+            if (apiArr != null && apiArr.length() > 0) {
+                List<JSONObject> apiList = new ArrayList<JSONObject>(apiArr.length());
+                for (int i = 0; i < apiArr.length(); i++) {
+                    JSONObject o = apiArr.optJSONObject(i);
+                    if (o != null) {
+                        apiList.add(o);
+                    }
+                }
+                if (!apiList.isEmpty()) {
+                    s.apiMessages.addAll(apiList);
+                }
+            }
+
+            Long latestRev = mLatestSaveRevision != null ? mLatestSaveRevision.get(s.id) : null;
+            if (latestRev != null && latestRev.longValue() != Long.MAX_VALUE) {
+                s.saveRevision = latestRev.longValue();
+            }
+
+            if (mMetaCache != null && (mDeletedSessionIds == null || !mDeletedSessionIds.contains(s.id))) {
+                SessionMeta meta = new SessionMeta(s.id, s.title, s.updatedAt, uiCount);
+                mMetaCache.put(s.id, new CachedSessionMeta(len, mod, meta));
+            }
+            return s;
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to parse session file: " + id, e);
+            return null;
+        }
+    }
+
+    /**
+     * Commits an already-loaded session as active in memory with zero disk I/O.
+     */
+    public synchronized AgentSession activateLoadedSession(AgentSession target) {
+        if (target == null || target.id == null) return mActiveSession;
+        if (mDeletedSessionIds.contains(target.id)) return mActiveSession;
+        mActiveSession = target;
+        setActiveSessionIdPref(target.id);
         return mActiveSession;
     }
 
-    public synchronized boolean deleteSession(String sessionId) {
+    private synchronized AgentSession activateFallbackIfNoActive(AgentSession fallback) {
+        if (mActiveSession != null) return mActiveSession;
+        if (fallback == null || fallback.id == null || mDeletedSessionIds.contains(fallback.id)) {
+            return createNewSession();
+        }
+        mActiveSession = fallback;
+        setActiveSessionIdPref(fallback.id);
+        return mActiveSession;
+    }
+
+    public boolean deleteSession(String sessionId) {
         if (sessionId == null) return false;
-        mDeletedSessionIds.add(sessionId);
-        mLatestSaveRevision.put(sessionId, Long.MAX_VALUE);
+        boolean wasActive;
+        synchronized (this) {
+            mDeletedSessionIds.add(sessionId);
+            mLatestSaveRevision.put(sessionId, Long.MAX_VALUE);
+            if (mPendingWrites != null) mPendingWrites.remove(sessionId);
+            if (mMetaCache != null) mMetaCache.remove(sessionId);
+            wasActive = (mActiveSession != null && mActiveSession.id.equals(sessionId));
+            if (wasActive) {
+                mActiveSession = null;
+            }
+        }
         File f = new File(mSessionsDir, sessionId + ".json");
         boolean deleted;
         synchronized (mDiskLock) {
             deleted = f.exists() && f.delete();
         }
-        if (mActiveSession != null && mActiveSession.id.equals(sessionId)) {
-            mActiveSession = null;
+        if (wasActive) {
             List<SessionMeta> remaining = listSessions();
+            AgentSession next = null;
             if (!remaining.isEmpty()) {
-                switchToSession(remaining.get(0).id);
-            } else {
-                createNewSession();
+                next = loadSessionFromDisk(remaining.get(0).id);
             }
+            activateFallbackIfNoActive(next);
         }
         return deleted;
     }
 
-    public synchronized List<SessionMeta> listSessions() {
-        List<SessionMeta> list = new ArrayList<SessionMeta>();
-        File[] files = mSessionsDir.listFiles();
+    /**
+     * Lists session metadata WITHOUT holding the store monitor. Uses in-flight pending snapshots,
+     * an in-memory `(fileLength, lastModified)` cache, and a streaming JSON header reader so
+     * listing stays fast even when sessions contain multi-megabyte tool outputs or API histories.
+     */
+    public List<SessionMeta> listSessions() {
+        AgentSession activeSnap = mActiveSession;
+        Map<String, SessionMeta> byId = new HashMap<String, SessionMeta>();
+
+        File[] files = mSessionsDir != null ? mSessionsDir.listFiles() : null;
         if (files != null) {
             for (File f : files) {
-                if (f.isFile() && f.getName().endsWith(".json")) {
-                    try {
-                        String raw = AcidIo.readFileUtf8(f);
-                        JSONObject o = new JSONObject(raw);
-                        String id = o.optString("id", f.getName().replace(".json", ""));
-                        String title = o.optString("title", "新对话");
-                        long updated = o.optLong("updatedAt", f.lastModified());
-                        JSONArray uiArr = o.optJSONArray("uiItems");
-                        int count = uiArr != null ? uiArr.length() : 0;
-                        list.add(new SessionMeta(id, title, updated, count));
-                    } catch (Exception e) {
-                        Log.w(TAG, "Skipping unreadable session file: " + f.getName(), e);
+                if (Thread.currentThread().isInterrupted()) break;
+                if (f == null || !f.isFile()) continue;
+                String name = f.getName();
+                if (!name.endsWith(".json")) continue;
+
+                String fileId = name.substring(0, name.length() - 5);
+                if (mDeletedSessionIds != null && mDeletedSessionIds.contains(fileId)) continue;
+
+                PendingSessionWrite pending = mPendingWrites != null ? mPendingWrites.get(fileId) : null;
+                if (pending != null) {
+                    SessionMeta meta = pending.snapshot.toMeta();
+                    byId.put(meta.id, meta);
+                    continue;
+                }
+
+                long len = f.length();
+                long mod = f.lastModified();
+                CachedSessionMeta cached = mMetaCache != null ? mMetaCache.get(fileId) : null;
+                if (cached != null && cached.fileLength == len && cached.lastModified == mod) {
+                    byId.put(cached.meta.id, cached.meta);
+                    continue;
+                }
+
+                SessionMeta meta = readSessionMetaFromFile(f);
+                if (meta != null && (mDeletedSessionIds == null || !mDeletedSessionIds.contains(meta.id))) {
+                    if (mMetaCache != null) {
+                        mMetaCache.put(fileId, new CachedSessionMeta(len, mod, meta));
                     }
+                    byId.put(meta.id, meta);
                 }
             }
         }
+
+        // Include any in-flight newly created sessions not yet flushed to disk
+        if (mPendingWrites != null) {
+            for (Map.Entry<String, PendingSessionWrite> entry : mPendingWrites.entrySet()) {
+                String sid = entry.getKey();
+                if (mDeletedSessionIds != null && mDeletedSessionIds.contains(sid)) continue;
+                PendingSessionWrite pending = entry.getValue();
+                if (pending != null) {
+                    SessionMeta meta = pending.snapshot.toMeta();
+                    byId.put(meta.id, meta);
+                }
+            }
+        }
+
+        // Ensure active in-memory session always reflects latest title/timestamp/count
+        if (activeSnap != null && activeSnap.id != null
+                && (mDeletedSessionIds == null || !mDeletedSessionIds.contains(activeSnap.id))) {
+            String title = activeSnap.title != null ? activeSnap.title : "新对话";
+            byId.put(activeSnap.id, new SessionMeta(activeSnap.id, title, activeSnap.updatedAt, activeSnap.uiItems.size()));
+        }
+
+        List<SessionMeta> list = new ArrayList<SessionMeta>(byId.values());
         Collections.sort(list, new Comparator<SessionMeta>() {
             @Override
             public int compare(SessionMeta a, SessionMeta b) {
@@ -302,7 +642,7 @@ public class AcidSessionStore {
     public void saveSession(AgentSession s) {
         if (s == null || s.id == null) return;
         final String sid = s.id;
-        final JSONObject root;
+        final SessionWriteSnapshot snap;
         final File f;
         final long rev;
         synchronized (this) {
@@ -310,24 +650,45 @@ public class AcidSessionStore {
                 return;
             }
             s.updatedAt = System.currentTimeMillis();
-            rev = ++s.saveRevision;
+            Long prevLatest = mLatestSaveRevision.get(sid);
+            long baseRev = (prevLatest != null && prevLatest.longValue() != Long.MAX_VALUE
+                    && prevLatest.longValue() > s.saveRevision)
+                ? prevLatest.longValue()
+                : s.saveRevision;
+            rev = baseRev + 1L;
+            s.saveRevision = rev;
             mLatestSaveRevision.put(sid, rev);
-            root = buildSessionSnapshot(s);
+            snap = new SessionWriteSnapshot(s);
+            if (mPendingWrites != null) {
+                mPendingWrites.put(sid, new PendingSessionWrite(rev, snap));
+            }
             f = new File(mSessionsDir, sid + ".json");
         }
-        final String jsonText = root.toString();
         Runnable writeTask = new Runnable() {
             @Override
             public void run() {
-                synchronized (mDiskLock) {
-                    Long latest = mLatestSaveRevision.get(sid);
-                    if (mDeletedSessionIds.contains(sid) || (latest != null && rev < latest.longValue())) {
-                        return;
+                try {
+                    synchronized (mDiskLock) {
+                        Long latest = mLatestSaveRevision.get(sid);
+                        if (mDeletedSessionIds.contains(sid) || (latest != null && rev < latest.longValue())) {
+                            return;
+                        }
+                        try {
+                            String jsonText = encodeSnapshotJson(snap).toString();
+                            AcidIo.writeFileUtf8(f, jsonText);
+                            if (mMetaCache != null && !mDeletedSessionIds.contains(sid)) {
+                                mMetaCache.put(sid, new CachedSessionMeta(f.length(), f.lastModified(), snap.toMeta()));
+                            }
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to persist session " + sid, e);
+                        }
                     }
-                    try {
-                        AcidIo.writeFileUtf8(f, jsonText);
-                    } catch (Exception e) {
-                        Log.e(TAG, "Failed to persist session " + sid, e);
+                } finally {
+                    if (mPendingWrites != null) {
+                        PendingSessionWrite cur = mPendingWrites.get(sid);
+                        if (cur != null && cur.revision == rev) {
+                            mPendingWrites.remove(sid, cur);
+                        }
                     }
                 }
             }
@@ -374,29 +735,30 @@ public class AcidSessionStore {
         }
     }
 
-    private JSONObject buildSessionSnapshot(AgentSession s) {
+    private static JSONObject encodeSnapshotJson(SessionWriteSnapshot snap) {
         JSONObject root = new JSONObject();
         try {
-            root.put("id", s.id);
-            root.put("title", s.title != null ? s.title : "新对话");
-            root.put("createdAt", s.createdAt);
-            root.put("updatedAt", s.updatedAt);
-            root.put("lastPromptTokens", s.lastPromptTokens);
-            root.put("lastCompletionTokens", s.lastCompletionTokens);
-            root.put("lastTotalTokens", s.lastTotalTokens);
-            root.put("lastCachedTokens", s.lastCachedTokens);
+            root.put("id", snap.id);
+            root.put("title", snap.title);
+            root.put("createdAt", snap.createdAt);
+            root.put("updatedAt", snap.updatedAt);
+            root.put("lastPromptTokens", snap.lastPromptTokens);
+            root.put("lastCompletionTokens", snap.lastCompletionTokens);
+            root.put("lastTotalTokens", snap.lastTotalTokens);
+            root.put("lastCachedTokens", snap.lastCachedTokens);
+            // Written before uiItems/apiMessages so readSessionMetaFromFile exits after the header.
+            root.put("uiItemCount", snap.uiItems.size());
 
             JSONArray uiArr = new JSONArray();
-            for (UiMessageItem item : s.uiItems) {
-                uiArr.put(item.toJson());
+            for (int i = 0; i < snap.uiItems.size(); i++) {
+                uiArr.put(snap.uiItems.get(i).toJson());
             }
             root.put("uiItems", uiArr);
 
-            // Save apiMessages to disk preserving valid message structures cleanly
             JSONArray apiArr = new JSONArray();
-            int n = s.apiMessages.size();
+            int n = snap.apiMessages.size();
             for (int i = 0; i < n; i++) {
-                JSONObject msg = s.apiMessages.get(i);
+                JSONObject msg = snap.apiMessages.get(i);
                 Object rawContent = msg.opt("content");
                 if (rawContent instanceof String) {
                     String c = (String) rawContent;
@@ -434,49 +796,12 @@ public class AcidSessionStore {
             }
             root.put("apiMessages", apiArr);
         } catch (Exception e) {
-            Log.w(TAG, "Failed to encode session snapshot " + (s != null ? s.id : "?"), e);
+            Log.w(TAG, "Failed to encode session snapshot " + (snap != null ? snap.id : "?"), e);
         }
         return root;
     }
 
-    private AgentSession readSessionFromDisk(String id) {
-        File f = new File(mSessionsDir, id + ".json");
-        if (!f.exists() || !f.isFile()) return null;
-        try {
-            String raw = AcidIo.readFileUtf8(f);
-            JSONObject root = new JSONObject(raw);
-            AgentSession s = new AgentSession();
-            s.id = root.optString("id", id);
-            s.title = root.optString("title", "新对话");
-            s.createdAt = root.optLong("createdAt", f.lastModified());
-            s.updatedAt = root.optLong("updatedAt", f.lastModified());
-            s.lastPromptTokens = root.optInt("lastPromptTokens", 0);
-            s.lastCompletionTokens = root.optInt("lastCompletionTokens", 0);
-            s.lastTotalTokens = root.optInt("lastTotalTokens", 0);
-            s.lastCachedTokens = root.optInt("lastCachedTokens", 0);
-
-            JSONArray uiArr = root.optJSONArray("uiItems");
-            if (uiArr != null) {
-                for (int i = 0; i < uiArr.length(); i++) {
-                    JSONObject o = uiArr.optJSONObject(i);
-                    if (o != null) {
-                        s.uiItems.add(UiMessageItem.fromJson(o));
-                    }
-                }
-            }
-
-            JSONArray apiArr = root.optJSONArray("apiMessages");
-            if (apiArr != null) {
-                for (int i = 0; i < apiArr.length(); i++) {
-                    JSONObject o = apiArr.optJSONObject(i);
-                    if (o != null) {
-                        s.apiMessages.add(o);
-                    }
-                }
-            }
-            return s;
-        } catch (Exception e) {
-            return null;
-        }
+    static SessionMeta readSessionMetaFromFile(File f) {
+        return SessionMetaScanner.readFromFile(f);
     }
 }

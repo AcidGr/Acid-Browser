@@ -332,6 +332,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testBatch1AuditFixesRegressions(); }
         });
 
+        // 52. Tier-1 & Tier-2 Perf Fixes (Conditional bringToFront, ModelStore Selection Split, AdBlock Rules Cache, SessionStore Streaming Cache/Locks, Async Agent Session Switch, SkillManager Cache & Async Userscript Toggles)
+        run("52. Tier-1/2 Perf Fixes: bringToFrontIfNeeded, Model Selection No-Reencrypt, AdBlock Cache, SessionStore Header Scanner/Cache, Async Switch, Skill Cache & Async Script Toggle", new TestCase() {
+            @Override public void execute() throws Exception { testTier1AndTier2PerfFixes(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -10042,6 +10047,287 @@ public final class TestRunner {
             assertEquals("false", bridgeRes, "UserscriptNativeBridge returns \"false\" when setValue fails");
             assertEquals(Integer.valueOf(0), Integer.valueOf(sinkCalls.get()),
                 "UserscriptNativeBridge does not emit value change when setValue fails");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(tmpRoot);
+        }
+    }
+
+    private static void testTier1AndTier2PerfFixes() throws Exception {
+        File tmpRoot = File.createTempFile("acid_perf52_", "_dir");
+        tmpRoot.delete();
+        tmpRoot.mkdirs();
+        try {
+            // 1. AcidModelStore: selectModel / setReasoningEffort skip provider re-encryption & JSON rewrite
+            InMemoryPrefs modelPrefs = new InMemoryPrefs();
+            AcidModelStore modelStore = new AcidModelStore(modelPrefs);
+            AcidModelStore.ConfiguredProvider pA = new AcidModelStore.ConfiguredProvider(
+                "perf_a", "PerfA", true, "https://a.example.test/v1", "sk-perf-a"
+            );
+            pA.models.add(new AcidModelStore.ModelEntry("m1", "Model 1"));
+            pA.models.add(new AcidModelStore.ModelEntry("m2", "Model 2"));
+            modelStore.upsertProvider(pA);
+            String providersJsonBefore = modelPrefs.getString("configured_providers_json", "");
+            assertTrue(!providersJsonBefore.isEmpty(), "providers JSON persisted after upsert");
+
+            final javax.crypto.KeyGenerator kg = javax.crypto.KeyGenerator.getInstance("AES");
+            kg.init(256);
+            final javax.crypto.SecretKey testKey = kg.generateKey();
+            AcidSecretCipher.setKeyProviderForTest(new AcidSecretCipher.KeyProvider() {
+                @Override public javax.crypto.SecretKey getOrCreateKey() { return testKey; }
+            });
+            try {
+                // Trigger encryption on upsert so configured_providers_json holds an enc:v1: ciphertext
+                modelStore.upsertProvider(pA);
+                String encryptedBlobBefore = modelPrefs.getString("configured_providers_json", "");
+                assertTrue(encryptedBlobBefore.contains(AcidSecretCipher.PREFIX_V1), "API key encrypted on upsert");
+
+                modelStore.selectModel("perf_a", "m2", AcidModelStore.EFFORT_HIGH);
+                modelStore.setReasoningEffort(AcidModelStore.EFFORT_LOW);
+                assertEquals(encryptedBlobBefore, modelPrefs.getString("configured_providers_json", ""),
+                    "selectModel/setReasoningEffort must not rewrite or re-encrypt providers JSON");
+
+                AcidModelStore reloadedModel = new AcidModelStore(modelPrefs);
+                assertEquals("perf_a", reloadedModel.getActiveProvider().id, "selected provider persisted");
+                assertEquals("m2", reloadedModel.getActiveModel().id, "selected model persisted");
+                assertEquals(AcidModelStore.EFFORT_LOW, reloadedModel.getSelectedReasoningEffort(), "selected effort persisted");
+            } finally {
+                AcidSecretCipher.resetForTest();
+            }
+
+            // 2. AdBlockManager: caches custom rules text across load/save and resets on workspace switch
+            File abWs1 = new File(tmpRoot, "ab_ws1");
+            File abDir1 = new File(abWs1, "adblock");
+            abDir1.mkdirs();
+            File abCustom1 = new File(abDir1, "custom_rules.txt");
+            AcidIo.writeFileUtf8Safe(abCustom1, "||ads1.example.test^\n");
+            BrowserDataStore abDs = new BrowserDataStore(new InMemoryPrefs(), new InMemoryPrefs(), null);
+            AdBlockManager abMgr = new AdBlockManager(abCustom1, new File(abDir1, "subscriptions.txt"), abDs);
+            assertTrue(abMgr.getCachedCustomRulesText() == null, "custom rules cache starts null before load");
+            abMgr.loadAllRulesSync();
+            assertEquals("||ads1.example.test^\n", abMgr.getCachedCustomRulesText(), "loadAllRulesSync populates cache");
+            assertTrue(abMgr.saveCustomRulesText("||ads2.example.test^\n"), "saveCustomRulesText succeeds");
+            assertEquals("||ads2.example.test^\n", abMgr.getCachedCustomRulesText(), "saveCustomRulesText updates cache");
+            File abWs2 = new File(tmpRoot, "ab_ws2");
+            abWs2.mkdirs();
+            abMgr.setWorkspaceDir(abWs2);
+            assertTrue(abMgr.getCachedCustomRulesText() == null, "setWorkspaceDir resets cached custom rules text");
+
+            // 3. AcidSessionStore: streaming JSON header reader (new, legacy, out-of-order, corrupt)
+            File scanDir = new File(tmpRoot, "scan_sessions");
+            scanDir.mkdirs();
+
+            File newFmtFile = new File(scanDir, "s_new.json");
+            String newJson = "{\"id\":\"s_new\",\"title\":\"Hello \\\"Acid\\\" \\u4E2D\\u6587\\nL2\","
+                + "\"createdAt\":1000,\"updatedAt\":2000,\"lastPromptTokens\":0,\"lastCompletionTokens\":0,"
+                + "\"lastTotalTokens\":0,\"lastCachedTokens\":0,\"uiItemCount\":7,"
+                + "\"uiItems\":[{\"id\":\"u1\"}],\"apiMessages\":[{\"role\":\"user\",\"content\":\""
+                + new String(new char[1024]).replace('\0', 'x') + "\"}]}";
+            AcidIo.writeFileUtf8Safe(newFmtFile, newJson);
+            AcidSessionStore.SessionMeta newMeta = SessionMetaScanner.readFromFile(newFmtFile);
+            assertTrue(newMeta != null, "SessionMetaScanner parses new-format session");
+            assertEquals("s_new", newMeta.id, "new-format id matches");
+            assertEquals("Hello \"Acid\" \u4E2D\u6587\nL2", newMeta.title, "new-format escaped title decoded");
+            assertEquals(Long.valueOf(2000L), Long.valueOf(newMeta.updatedAt), "new-format updatedAt matches");
+            assertEquals(Integer.valueOf(7), Integer.valueOf(newMeta.messageCount), "new-format uiItemCount used directly");
+
+            File legacyFile = new File(scanDir, "s_legacy.json");
+            String legacyJson = "{\"id\":\"s_legacy\",\"title\":\"Legacy\","
+                + "\"updatedAt\":3000,\"uiItems\":["
+                + "{\"type\":\"user\",\"text\":\"a,b, [c] {d}\"},"
+                + "{\"type\":\"tool\",\"toolArgsJson\":\"{\\\"k\\\":1}\",\"attachments\":[{\"x\":1},{\"y\":2}]},"
+                + "{\"type\":\"assistant\",\"text\":\"done \\\"ok\\\"\"}"
+                + "],\"apiMessages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            AcidIo.writeFileUtf8Safe(legacyFile, legacyJson);
+            AcidSessionStore.SessionMeta legacyMeta = AcidSessionStore.readSessionMetaFromFile(legacyFile);
+            assertTrue(legacyMeta != null, "streaming reader parses legacy session without uiItemCount");
+            assertEquals(Integer.valueOf(3), Integer.valueOf(legacyMeta.messageCount), "legacy uiItems array counted accurately");
+
+            File oooFile = new File(scanDir, "s_ooo.json");
+            String oooJson = "{\"apiMessages\":[{\"role\":\"user\",\"content\":\"z\"}],"
+                + "\"uiItems\":[{\"id\":\"1\"},{\"id\":\"2\"}],"
+                + "\"updatedAt\":4500,\"title\":\"OutOfOrder\",\"id\":\"s_ooo\"}";
+            AcidIo.writeFileUtf8Safe(oooFile, oooJson);
+            AcidSessionStore.SessionMeta oooMeta = AcidSessionStore.readSessionMetaFromFile(oooFile);
+            assertTrue(oooMeta != null, "streaming reader parses out-of-order session");
+            assertEquals("s_ooo", oooMeta.id, "out-of-order id matches");
+            assertEquals("OutOfOrder", oooMeta.title, "out-of-order title matches");
+            assertEquals(Long.valueOf(4500L), Long.valueOf(oooMeta.updatedAt), "out-of-order updatedAt matches");
+            assertEquals(Integer.valueOf(2), Integer.valueOf(oooMeta.messageCount), "out-of-order uiItems count matches");
+
+            File badFile = new File(scanDir, "s_bad.json");
+            AcidIo.writeFileUtf8Safe(badFile, "{corrupt json!!!");
+            assertTrue(AcidSessionStore.readSessionMetaFromFile(badFile) == null,
+                "streaming reader returns null on corrupt JSON");
+
+            // 4. AcidSessionStore: full lifecycle, O(N) load, revision monotonicity, list cache & delete
+            File sessDir = new File(tmpRoot, "sessions_full");
+            InMemoryPrefs sessPrefs = new InMemoryPrefs();
+            AcidSessionStore sessStore = new AcidSessionStore(sessDir, sessPrefs);
+            AcidSessionStore.AgentSession s1 = sessStore.getActiveSession();
+            s1.title = "First Session";
+            for (int i = 0; i < 25; i++) {
+                AcidSessionStore.UiMessageItem item = new AcidSessionStore.UiMessageItem();
+                item.id = "msg_" + i;
+                item.type = (i % 2 == 0) ? AcidSessionStore.TYPE_USER : AcidSessionStore.TYPE_ASSISTANT;
+                item.text = "text " + i;
+                item.timestamp = 1000L + i;
+                s1.uiItems.add(item);
+                JSONObject apiMsg = new JSONObject();
+                apiMsg.put("role", (i % 2 == 0) ? "user" : "assistant");
+                apiMsg.put("content", "text " + i);
+                s1.apiMessages.add(apiMsg);
+            }
+            sessStore.saveSession(s1);
+            Thread.sleep(5L);
+
+            AcidSessionStore.AgentSession s2 = sessStore.createNewSession();
+            s2.title = "Second Session";
+            AcidSessionStore.UiMessageItem item2 = new AcidSessionStore.UiMessageItem();
+            item2.id = "s2_msg_0";
+            item2.type = AcidSessionStore.TYPE_USER;
+            item2.text = "hello s2";
+            item2.timestamp = 2000L;
+            s2.uiItems.add(item2);
+            sessStore.saveSession(s2);
+
+            List<AcidSessionStore.SessionMeta> listed = sessStore.listSessions();
+            assertEquals(Integer.valueOf(2), Integer.valueOf(listed.size()), "listSessions returns both sessions");
+            assertEquals(s2.id, listed.get(0).id, "listSessions sorts newest session first");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(listed.get(0).messageCount), "active session count accurate");
+            assertEquals(Integer.valueOf(25), Integer.valueOf(listed.get(1).messageCount), "saved session count accurate");
+
+            // Load s1 via loadSessionFromDisk, verify contents & monotonic revision persistence after reload
+            AcidSessionStore.AgentSession loadedS1 = sessStore.loadSessionFromDisk(s1.id);
+            assertTrue(loadedS1 != null, "loadSessionFromDisk returns s1");
+            assertEquals(Integer.valueOf(25), Integer.valueOf(loadedS1.uiItems.size()), "all 25 uiItems restored");
+            assertEquals(Integer.valueOf(25), Integer.valueOf(loadedS1.apiMessages.size()), "all 25 apiMessages restored");
+            loadedS1.title = "First Updated";
+            sessStore.saveSession(loadedS1);
+            AcidSessionStore.AgentSession reloadedS1 = sessStore.loadSessionFromDisk(s1.id);
+            assertEquals("First Updated", reloadedS1.title, "reloaded session save preserves monotonic revision");
+
+            assertTrue(sessStore.deleteSession(s2.id), "deleteSession deletes active session file");
+            assertTrue(sessStore.getActiveSession() != null && !s2.id.equals(sessStore.getActiveSession().id),
+                "deleteSession activates remaining session");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(sessStore.listSessions().size()),
+                "deleted session omitted from listSessions");
+
+            // 5. AcidAgentLoop: same-session switch is no-op, submitUserTask rejects while mSessionSwitching=true
+            final AtomicInteger loadedEvents = new AtomicInteger(0);
+            AcidAgentLoop loop = (AcidAgentLoop) allocateWithoutCtor(AcidAgentLoop.class);
+            setFieldValue(loop, AcidAgentLoop.class, "mSessionStore", sessStore);
+            setFieldValue(loop, AcidAgentLoop.class, "mSessionSwitchGen", new AtomicInteger(0));
+            setFieldValue(loop, AcidAgentLoop.class, "mSessionSwitching", Boolean.FALSE);
+            setFieldValue(loop, AcidAgentLoop.class, "mListener", new AcidAgentLoop.AgentLoopListener() {
+                @Override public void onLoopStateChanged(boolean running, boolean pausedForTakeover, int step) {}
+                @Override public void onSessionLoaded(AcidSessionStore.AgentSession session) { loadedEvents.incrementAndGet(); }
+                @Override public void onUiItemAdded(AcidSessionStore.UiMessageItem item) {}
+                @Override public void onUiItemUpdated(AcidSessionStore.UiMessageItem item) {}
+                @Override public void onContextUsageUpdated(int totalTokens, int promptTokens, int cachedTokens) {}
+            });
+            loop.switchSession(sessStore.getActiveSession().id);
+            assertTrue(!loop.isSessionSwitching(), "switchSession to already active session is a no-op");
+            assertEquals(Integer.valueOf(0), Integer.valueOf(loadedEvents.get()),
+                "switchSession to already active session emits zero onSessionLoaded events");
+
+            setFieldValue(loop, AcidAgentLoop.class, "mSessionSwitching", Boolean.TRUE);
+            assertTrue(!loop.submitUserTask("blocked while switching", null),
+                "submitUserTask returns false while session switch is in progress");
+            setFieldValue(loop, AcidAgentLoop.class, "mSessionSwitching", Boolean.FALSE);
+
+            // Deleting a non-active session must not set isSessionSwitching or emit onSessionLoaded
+            AcidSessionStore.AgentSession keepActive = sessStore.getActiveSession();
+            String keepActiveId = keepActive.id;
+            AcidSessionStore.UiMessageItem keepItem = new AcidSessionStore.UiMessageItem();
+            keepItem.id = "keep_0";
+            keepItem.type = AcidSessionStore.TYPE_USER;
+            keepItem.text = "stay active";
+            keepActive.uiItems.add(keepItem);
+            sessStore.saveSession(keepActive);
+            Thread.sleep(5L);
+
+            AcidSessionStore.AgentSession tempNonActive = new AcidSessionStore.AgentSession();
+            tempNonActive.id = "s_non_active_del";
+            tempNonActive.title = "Temp Delete Me";
+            tempNonActive.createdAt = System.currentTimeMillis();
+            tempNonActive.updatedAt = tempNonActive.createdAt;
+            sessStore.saveSession(tempNonActive);
+
+            final java.util.concurrent.CountDownLatch delLatch = new java.util.concurrent.CountDownLatch(1);
+            loop.deleteSession(tempNonActive.id, new Runnable() {
+                @Override public void run() { delLatch.countDown(); }
+            });
+            assertTrue(!loop.isSessionSwitching(),
+                "deleteSession of non-active session does not flip isSessionSwitching");
+            assertTrue(delLatch.await(3, java.util.concurrent.TimeUnit.SECONDS),
+                "deleteSession of non-active session invokes completion callback");
+            assertEquals(keepActiveId, sessStore.getActiveSession().id,
+                "deleteSession of non-active session preserves active session");
+            assertEquals(Integer.valueOf(0), Integer.valueOf(loadedEvents.get()),
+                "deleteSession of non-active session does not emit onSessionLoaded");
+
+            // 6. SkillManager: directory-fingerprint cache, external file detection, async sync & toggle
+            File skillWs = new File(tmpRoot, "skill_ws");
+            skillWs.mkdirs();
+            SkillManager sm = new SkillManager(null, skillWs);
+            assertTrue(sm.getCachedSkillsIfLoaded() == null, "skill cache starts cold before first scan");
+            List<SkillManager.SkillMeta> initialSkills = sm.getSkills();
+            assertTrue(sm.getCachedSkillsIfLoaded() != null, "skill cache populated after getSkills()");
+            int baseCount = initialSkills.size();
+
+            File externalSkill = new File(sm.getSkillsDir(), "ext_added.md");
+            AcidIo.writeFileUtf8Safe(externalSkill, "---\nname: ext-added\ndescription: External test\n---\n# Ext\n");
+            assertEquals(Integer.valueOf(baseCount + 1), Integer.valueOf(sm.getSkills().size()),
+                "getSkills detects newly added file via directory fingerprint");
+            sm.setSkillEnabled("ext_added.md", false);
+            SkillManager.SkillMeta extCached = sm.findCachedSkillMeta("ext_added.md");
+            assertTrue(extCached != null && !extCached.enabled, "setSkillEnabled updates cached metadata immediately");
+
+            File externalSkill2 = new File(sm.getSkillsDir(), "ext_async.md");
+            AcidIo.writeFileUtf8Safe(externalSkill2, "---\nname: ext-async\ndescription: Async test\n---\n# Async\n");
+            final java.util.concurrent.CountDownLatch skillLatch = new java.util.concurrent.CountDownLatch(1);
+            sm.syncFromDiskIfChangedAsync(new Runnable() {
+                @Override public void run() { skillLatch.countDown(); }
+            });
+            assertTrue(skillLatch.await(3, java.util.concurrent.TimeUnit.SECONDS),
+                "syncFromDiskIfChangedAsync detects new file and invokes callback");
+            assertEquals(Integer.valueOf(baseCount + 2), Integer.valueOf(sm.getCachedSkillsIfLoaded().size()),
+                "skill cache updated after async sync");
+
+            // 7. UserscriptManager: setScriptEnabledAsync optimistic update + strict FIFO persistence
+            File usDir = new File(tmpRoot, "us_async_dir");
+            usDir.mkdirs();
+            UserscriptManager usMgr = new UserscriptManager(usDir);
+            String sampleScript = "// ==UserScript==\n// @name AsyncToggle\n// @match https://example.test/*\n// ==/UserScript==\nconsole.log(1);\n";
+            assertEquals(null, usMgr.installUserscript("async_toggle.user.js", sampleScript), "script installs cleanly");
+            assertTrue(!usMgr.getScripts().isEmpty() && usMgr.getScripts().get(0).enabled, "script initially enabled");
+
+            final java.util.concurrent.CountDownLatch finalToggleLatch = new java.util.concurrent.CountDownLatch(1);
+            usMgr.setScriptEnabledAsync("async_toggle.user.js", false, null);
+            assertTrue(!usMgr.getScripts().get(0).enabled, "optimistic cache reflects false immediately");
+            usMgr.setScriptEnabledAsync("async_toggle.user.js", true, null);
+            usMgr.setScriptEnabledAsync("async_toggle.user.js", false, null);
+            usMgr.setScriptEnabledAsync("async_toggle.user.js", true, new AcidAsync.Callback<Boolean>() {
+                @Override public void onSuccess(Boolean ok) { finalToggleLatch.countDown(); }
+                @Override public void onError(Exception error) { finalToggleLatch.countDown(); }
+            });
+            assertTrue(finalToggleLatch.await(3, java.util.concurrent.TimeUnit.SECONDS),
+                "rapid setScriptEnabledAsync toggles complete on SERIAL_IO");
+            String persistedSource = usMgr.readScriptSource("async_toggle.user.js");
+            assertTrue(persistedSource != null && persistedSource.contains("@acid-enabled  true"),
+                "rapid FIFO toggles persist final true state to disk");
+            assertTrue(usMgr.getScripts().get(0).enabled, "final cached state matches persisted true state");
+
+            // 8. Source hygiene invariants (no dual-write index, no redundant session listener, conditional bringToFront)
+            String sessSheetSrc = AcidIo.readFileUtf8(new File("src/com/acid/browser/AgentSessionsSheet.java"));
+            assertTrue(!sessSheetSrc.contains("OnSessionActionListener"),
+                "AgentSessionsSheet removed redundant OnSessionActionListener");
+            String sessStoreSrc = AcidIo.readFileUtf8(new File("src/com/acid/browser/AcidSessionStore.java"));
+            assertTrue(!sessStoreSrc.contains("sessions_index.json") && !sessStoreSrc.contains("switchToSession("),
+                "AcidSessionStore has no duplicate index file and removed sync switchToSession");
+            String themeSrc = AcidIo.readFileUtf8(new File("src/com/acid/browser/AcidTheme.java"));
+            assertTrue(themeSrc.contains("bringToFrontIfNeeded("),
+                "AcidTheme provides conditional bringToFrontIfNeeded");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(tmpRoot);
         }
