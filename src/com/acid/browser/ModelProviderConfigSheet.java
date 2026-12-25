@@ -39,6 +39,11 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
     private final AcidModelStore mModelStore;
     private final OnConfigChangeListener mListener;
     private boolean mAddTabCustomMode = false;
+    private AcidAsync.Handle mTestConnHandle = null;
+    private AcidWidgets.LoadingButton mActiveTestBtn = null;
+    private AcidAsync.Handle mDiscoverModelsHandle = null;
+    private AcidWidgets.LoadingButton mActiveDiscoverBtn = null;
+    private int mRenderGen = 0;
 
     public ModelProviderConfigSheet(Context context, AcidModelStore modelStore, OnConfigChangeListener listener) {
         super(context);
@@ -47,8 +52,57 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
         setRootPage(buildProvidersListPage());
     }
 
+    private void cancelTestConn() {
+        if (mTestConnHandle != null) {
+            mTestConnHandle.cancel();
+            mTestConnHandle = null;
+        }
+        if (mActiveTestBtn != null) {
+            mActiveTestBtn.reset();
+            mActiveTestBtn = null;
+        }
+    }
+
+    private void cancelDiscoverModels() {
+        if (mDiscoverModelsHandle != null) {
+            mDiscoverModelsHandle.cancel();
+            mDiscoverModelsHandle = null;
+        }
+        if (mActiveDiscoverBtn != null) {
+            mActiveDiscoverBtn.reset();
+            mActiveDiscoverBtn = null;
+        }
+    }
+
+    private void cancelPendingRequests() {
+        cancelTestConn();
+        cancelDiscoverModels();
+    }
+
+    private void advanceRenderGen() {
+        mRenderGen++;
+        cancelPendingRequests();
+    }
+
+    private boolean isCallbackValid(int reqGen) {
+        return isHostActivityAlive() && isAttachedToWindow() && isShowing() && reqGen == mRenderGen;
+    }
+
+    @Override
+    public void dismiss() {
+        cancelPendingRequests();
+        super.dismiss();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelPendingRequests();
+        super.onDetachedFromWindow();
+    }
+
     @Override
     protected void onResetToRootPage() {
+        advanceRenderGen();
         mAddTabCustomMode = false;
         setRootPage(buildProvidersListPage());
     }
@@ -73,6 +127,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
     }
 
     private void renderConfiguredProvidersList(LinearLayout container) {
+        advanceRenderGen();
         if (mModelStore == null) return;
         final Context ctx = getContext();
         final List<AcidModelStore.ConfiguredProvider> providers = mModelStore.getProviders();
@@ -155,30 +210,35 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
                 new AcidWidgets.LoadingButton.OnAsyncActionListener() {
                     @Override
                     public void onTrigger(final AcidWidgets.LoadingButton button) {
+                        cancelTestConn();
+                        final int reqGen = mRenderGen;
+                        mActiveTestBtn = button;
                         button.setLoading();
-                        AcidModelStore.discoverModelsAsync(p.baseUrl, p.apiKey, new AcidModelStore.ModelDiscoveryCallback() {
+                        final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
+                        handleRef[0] = AcidModelStore.discoverModelsAsync(p.baseUrl, p.apiKey, new AcidModelStore.ModelDiscoveryCallback() {
                             @Override
                             public void onModelsDiscovered(final List<AcidModelStore.ModelEntry> models) {
-                                post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        button.reset();
-                                        AcidFeedback.ok(ctx, "连接成功！服务端返回 " + models.size() + " 个可用模型");
-                                    }
-                                });
+                                if (mTestConnHandle == handleRef[0]) {
+                                    mTestConnHandle = null;
+                                    mActiveTestBtn = null;
+                                }
+                                if (!isCallbackValid(reqGen)) return;
+                                button.reset();
+                                AcidFeedback.ok(ctx, "连接成功！服务端返回 " + models.size() + " 个可用模型");
                             }
 
                             @Override
                             public void onDiscoveryFailed(final String error) {
-                                post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        button.reset();
-                                        AcidFeedback.error(ctx, "连接测试失败: " + error);
-                                    }
-                                });
+                                if (mTestConnHandle == handleRef[0]) {
+                                    mTestConnHandle = null;
+                                    mActiveTestBtn = null;
+                                }
+                                if (!isCallbackValid(reqGen)) return;
+                                button.reset();
+                                AcidFeedback.error(ctx, "连接测试失败: " + error);
                             }
                         });
+                        mTestConnHandle = handleRef[0];
                     }
                 }
             );
@@ -242,6 +302,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
         return new SheetPage("添加模型供应商", new FullPageRenderer() {
             @Override
             public void render(LinearLayout pinned, LinearLayout container, LinearLayout footer) {
+                advanceRenderGen();
                 Context ctx = getContext();
                 List<AcidModelStore.CatalogProviderPreset> presets = AcidModelStore.getBuiltinCatalogPresets();
 
@@ -347,6 +408,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
         final AcidModelStore.ConfiguredProvider draft,
         final AcidModelStore.CatalogProviderPreset preset
     ) {
+        advanceRenderGen();
         final Context ctx = getContext();
         final int textCol = AcidTheme.text(mIsDarkMode);
         final int accent = AcidTheme.accent(mIsDarkMode);
@@ -524,34 +586,40 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
                         AcidFeedback.warn(ctx, "请先填写有效的 Base URL");
                         return;
                     }
+                    cancelDiscoverModels();
+                    final int reqGen = mRenderGen;
+                    mActiveDiscoverBtn = button;
                     button.setLoading();
-                    AcidModelStore.discoverModelsAsync(draft.baseUrl, draft.apiKey, new AcidModelStore.ModelDiscoveryCallback() {
+                    final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
+                    handleRef[0] = AcidModelStore.discoverModelsAsync(draft.baseUrl, draft.apiKey, new AcidModelStore.ModelDiscoveryCallback() {
                         @Override
                         public void onModelsDiscovered(final List<AcidModelStore.ModelEntry> models) {
-                            post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    button.reset();
-                                    if (models.isEmpty()) {
-                                        AcidFeedback.warn(ctx, "接口未返回任何可用模型");
-                                        return;
-                                    }
-                                    showDiscoveredModelsPickerDialog(draft, models, modelsListBox);
-                                }
-                            });
+                            if (mDiscoverModelsHandle == handleRef[0]) {
+                                mDiscoverModelsHandle = null;
+                                mActiveDiscoverBtn = null;
+                            }
+                            if (!isCallbackValid(reqGen)) return;
+                            button.reset();
+                            if (models.isEmpty()) {
+                                AcidFeedback.warn(ctx, "接口未返回任何可用模型");
+                                return;
+                            }
+                            if (!modelsListBox.isAttachedToWindow()) return;
+                            showDiscoveredModelsPickerDialog(draft, models, modelsListBox);
                         }
 
                         @Override
                         public void onDiscoveryFailed(final String error) {
-                            post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    button.reset();
-                                    AcidFeedback.error(ctx, "获取模型列表失败: " + error);
-                                }
-                            });
+                            if (mDiscoverModelsHandle == handleRef[0]) {
+                                mDiscoverModelsHandle = null;
+                                mActiveDiscoverBtn = null;
+                            }
+                            if (!isCallbackValid(reqGen)) return;
+                            button.reset();
+                            AcidFeedback.error(ctx, "获取模型列表失败: " + error);
                         }
                     });
+                    mDiscoverModelsHandle = handleRef[0];
                 }
             }
         );

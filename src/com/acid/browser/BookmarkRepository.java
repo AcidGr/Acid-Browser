@@ -48,11 +48,16 @@ public class BookmarkRepository {
     private final AtomicLong mBookmarksRevision = new AtomicLong(0);
     private List<BrowserDataStore.EntryItem> mCachedBookmarks = null;
     private String mCachedRaw = null;
+    private boolean mStoreCorrupted = false;
 
     public BookmarkRepository(Context context, SharedPreferences prefsOverride, File bookmarksJsonFile) {
         mContext = context != null ? context.getApplicationContext() : null;
         mPrefsOverride = prefsOverride;
         mBookmarksJsonFile = bookmarksJsonFile;
+    }
+
+    public synchronized boolean isStoreCorrupted() {
+        return mStoreCorrupted;
     }
 
     private SharedPreferences prefs() {
@@ -137,10 +142,12 @@ public class BookmarkRepository {
                     }
                     mCachedRaw = raw;
                     mCachedBookmarks = new ArrayList<BrowserDataStore.EntryItem>(list);
+                    mStoreCorrupted = false;
                 } catch (Exception e) {
                     // Corrupt JSON blob: preserve untouched to allow recovery, do not overwrite with defaults
                     mCachedRaw = null;
                     mCachedBookmarks = null;
+                    mStoreCorrupted = true;
                     Log.w(TAG, "Bookmark store is unreadable; leaving stored data untouched", e);
                 }
             }
@@ -204,6 +211,7 @@ public class BookmarkRepository {
             .apply();
         mCachedRaw = encoded;
         mCachedBookmarks = copyNonNullBookmarks(listSnapshot);
+        mStoreCorrupted = false;
         return rev;
     }
 
@@ -276,6 +284,10 @@ public class BookmarkRepository {
                 List<BrowserDataStore.EntryItem> current;
                 synchronized (this) {
                     current = loadBookmarksInternal(false);
+                    if (mStoreCorrupted) {
+                        Log.e(TAG, "Refusing to overwrite bookmarks.json because bookmark store is corrupted");
+                        return false;
+                    }
                     effectiveRevision = mBookmarksRevision.get();
                 }
                 arr = encodeBookmarksArray(current);
@@ -385,6 +397,10 @@ public class BookmarkRepository {
         PendingFlush flush;
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to addBookmark because bookmark store is corrupted");
+                return;
+            }
             list.add(0, new BrowserDataStore.EntryItem(trimmedTitle, trimmedUrl, now, normFolder));
             flush = commitListLocked(list, true);
         }
@@ -395,6 +411,10 @@ public class BookmarkRepository {
         PendingFlush flush = null;
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to removeBookmark because bookmark store is corrupted");
+                return;
+            }
             if (index >= 0 && index < list.size()) {
                 list.remove(index);
                 flush = commitListLocked(list, true);
@@ -412,6 +432,10 @@ public class BookmarkRepository {
         PendingFlush flush = null;
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to removeBookmarksByIndices because bookmark store is corrupted");
+                return 0;
+            }
             List<BrowserDataStore.EntryItem> remaining = new ArrayList<BrowserDataStore.EntryItem>(list.size());
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
@@ -440,6 +464,10 @@ public class BookmarkRepository {
         PendingFlush flush = null;
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to removeBookmarkByUrl because bookmark store is corrupted");
+                return 0;
+            }
             List<BrowserDataStore.EntryItem> remaining = new ArrayList<BrowserDataStore.EntryItem>(list.size());
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
@@ -473,6 +501,10 @@ public class BookmarkRepository {
 
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to moveBookmarksToFolder because bookmark store is corrupted");
+                return 0;
+            }
             for (int i = 0; i < list.size(); i++) {
                 if (!indices.contains(Integer.valueOf(i))) continue;
                 BrowserDataStore.EntryItem existing = list.get(i);
@@ -514,6 +546,10 @@ public class BookmarkRepository {
         PendingFlush flush;
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to updateBookmark because bookmark store is corrupted");
+                return false;
+            }
             if (index < 0 || index >= list.size()) return false;
             BrowserDataStore.EntryItem existing = list.get(index);
             String targetFolder = replaceFolder
@@ -543,6 +579,10 @@ public class BookmarkRepository {
 
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to importBookmarks because bookmark store is corrupted");
+                return new ImportSummary(0, 0);
+            }
             Set<String> seenUrls = new HashSet<String>(list.size() + incoming.size());
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
@@ -604,6 +644,10 @@ public class BookmarkRepository {
 
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to renameFolder because bookmark store is corrupted");
+                return 0;
+            }
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
                 if (item == null || item.folder == null || item.folder.isEmpty()) continue;
@@ -637,6 +681,10 @@ public class BookmarkRepository {
 
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to dissolveFolder because bookmark store is corrupted");
+                return 0;
+            }
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);
                 if (item == null || item.folder == null || item.folder.isEmpty()) continue;
@@ -670,6 +718,10 @@ public class BookmarkRepository {
 
         synchronized (this) {
             List<BrowserDataStore.EntryItem> list = loadBookmarksInternal(false);
+            if (mStoreCorrupted) {
+                Log.e(TAG, "Refusing to deleteFolderBookmarks because bookmark store is corrupted");
+                return 0;
+            }
             List<BrowserDataStore.EntryItem> remaining = new ArrayList<BrowserDataStore.EntryItem>(list.size());
             for (int i = 0; i < list.size(); i++) {
                 BrowserDataStore.EntryItem item = list.get(i);

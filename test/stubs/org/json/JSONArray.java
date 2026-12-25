@@ -31,6 +31,11 @@ public class JSONArray {
         return (index >= 0 && index < list.size()) ? list.get(index) : null;
     }
 
+    public boolean isNull(int index) {
+        Object v = opt(index);
+        return v == null || v == JSONObject.NULL;
+    }
+
     public String getString(int index) throws JSONException {
         Object v = get(index);
         if (v == JSONObject.NULL) throw new JSONException("Null at " + index);
@@ -41,7 +46,7 @@ public class JSONArray {
 
     public String optString(int index, String fallback) {
         Object v = opt(index);
-        return (v == null || v == JSONObject.NULL) ? fallback : String.valueOf(v);
+        return v == null ? fallback : String.valueOf(v);
     }
 
     public JSONObject getJSONObject(int index) throws JSONException {

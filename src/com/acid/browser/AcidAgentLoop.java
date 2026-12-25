@@ -45,8 +45,6 @@ public class AcidAgentLoop {
         void onContextUsageUpdated(int totalTokens, int promptTokens, int cachedTokens);
     }
 
-    public static final int DEFAULT_MAX_LOOP_STEPS = 200;
-
     private final BrowserController mController;
     private final AcidSandboxTools mSandboxTools;
     private final AcidSessionStore mSessionStore;
@@ -437,26 +435,30 @@ public class AcidAgentLoop {
 
     /**
      * Starts a new user task turn, rejecting if a loop is already running.
+     *
+     * @return {@code true} if validation passed and the agent loop was started.
      */
-    public void submitUserTask(
+    public boolean submitUserTask(
         final String rawUserPrompt,
         final List<AgentAttachmentHelper.AttachmentItem> rawAttachments
     ) {
-        submitUserTaskInternal(rawUserPrompt, rawAttachments, false);
+        return submitUserTaskInternal(rawUserPrompt, rawAttachments, false);
     }
 
     /**
      * Starts a user task turn, or interrupts an actively running loop to steer it with the
      * user's new follow-up instruction.
+     *
+     * @return {@code true} if validation passed and the agent loop was started.
      */
-    public void steerOrSubmitUserTask(
+    public boolean steerOrSubmitUserTask(
         final String rawUserPrompt,
         final List<AgentAttachmentHelper.AttachmentItem> rawAttachments
     ) {
-        submitUserTaskInternal(rawUserPrompt, rawAttachments, true);
+        return submitUserTaskInternal(rawUserPrompt, rawAttachments, true);
     }
 
-    private void submitUserTaskInternal(
+    private boolean submitUserTaskInternal(
         final String rawUserPrompt,
         final List<AgentAttachmentHelper.AttachmentItem> rawAttachments,
         final boolean interruptIfRunning
@@ -465,7 +467,7 @@ public class AcidAgentLoop {
         final boolean wasPausedForTakeover = mPausedForTakeover;
         if (wasRunning && !interruptIfRunning) {
             addErrorItem("Agent 正在运行中，请先点击停止按钮中断当前任务。");
-            return;
+            return false;
         }
 
         final List<AgentAttachmentHelper.AttachmentItem> attachments =
@@ -477,29 +479,28 @@ public class AcidAgentLoop {
             ? trimmedPrompt
             : (!attachments.isEmpty() ? "请查看并分析我上传的附件内容。" : "");
         if (effectivePrompt.isEmpty() && attachments.isEmpty()) {
-            return;
+            return false;
         }
         final String titleSeed = !trimmedPrompt.isEmpty()
             ? trimmedPrompt
             : ("附件: " + attachments.get(0).displayName);
 
-        AcidModelStore.ConfiguredProvider activeProvider = mModelStore.getActiveProvider();
-        AcidModelStore.ModelEntry activeModel = mModelStore.getActiveModel();
-        if (activeProvider == null || activeModel == null) {
+        AcidModelStore.ActiveModelSnapshot snap = mModelStore.captureActiveModelSnapshot();
+        if (snap == null) {
             addErrorItem("尚未装载任何可用模型！请点击浏览器右下角 [功能 -> 模型配置] 添加供应商与模型。");
-            return;
+            return false;
         }
-        String apiKey = getApiKey();
-        String baseUrl = getBaseUrl();
+        String apiKey = snap.apiKey;
+        String baseUrl = !snap.baseUrl.isEmpty() ? snap.baseUrl : DEFAULT_BASE_URL;
         if (apiKey.isEmpty() && !isLoopbackBaseUrl(baseUrl)) {
-            addErrorItem("当前供应商 [" + activeProvider.displayName + "] 尚未配置 API Key！请点击浏览器右下角 [功能 -> 模型配置] 填入 API Key，或点击面板右上角切换其他已配置模型。");
-            return;
+            addErrorItem("当前供应商 [" + snap.providerDisplayName + "] 尚未配置 API Key！请点击浏览器右下角 [功能 -> 模型配置] 填入 API Key，或点击面板右上角切换其他已配置模型。");
+            return false;
         }
 
         final AcidSessionStore.AgentSession session = mSessionStore.getActiveSession();
         if (session == null) {
             addErrorItem("当前会话不可用，请重试。");
-            return;
+            return false;
         }
         final BrowserController.TabSession activeTab = mController.getActiveTab();
         final int activeTabId = activeTab != null ? activeTab.id : -1;
@@ -709,17 +710,18 @@ public class AcidAgentLoop {
             }
             throw t;
         }
+        return true;
     }
 
-    public void resumeFromTakeover() {
-        resumeFromTakeover(null, null);
+    public boolean resumeFromTakeover() {
+        return resumeFromTakeover(null, null);
     }
 
-    public void resumeFromTakeover(
+    public boolean resumeFromTakeover(
         final String customPrompt,
         final List<AgentAttachmentHelper.AttachmentItem> attachments
     ) {
-        if (!mPausedForTakeover || mRunning) return;
+        if (!mPausedForTakeover || mRunning) return false;
         if (mController.getAgentBoundTabId() <= 0) {
             BrowserController.TabSession activeTab = mController.getActiveTab();
             if (activeTab != null) {
@@ -733,7 +735,7 @@ public class AcidAgentLoop {
         );
         boolean hasAttachments = attachments != null && !attachments.isEmpty();
         String effectivePrompt = resolveTakeoverResumePrompt(customPrompt, hasAttachments, fallback);
-        submitUserTaskInternal(effectivePrompt, attachments, false);
+        return submitUserTaskInternal(effectivePrompt, attachments, false);
     }
 
     private String buildSystemPrompt() {
@@ -868,13 +870,9 @@ public class AcidAgentLoop {
             }
             notifyContextUsage(session);
 
-            // Guarded ReAct autonomous loop: continues until task completed, stopped by user, takeover requested, or max steps reached
+            // Autonomous ReAct loop: continues without a step cap until task completed, stopped by user, or takeover requested
             for (int step = 1; ; step++) {
                 if (isRunCancelled(runGen)) break;
-                if (step > DEFAULT_MAX_LOOP_STEPS) {
-                    addErrorItem(session, "已达到单次任务最大自主执行步数上限 (" + DEFAULT_MAX_LOOP_STEPS + " 步)，智能体已暂停以防止死循环。如需继续，请发送新指令。");
-                    break;
-                }
                 notifyState(true, false, step, runGen);
 
                 JSONArray payloadMessages = buildMessagesForRequest(session);
@@ -1773,14 +1771,18 @@ public class AcidAgentLoop {
         if (mStopRequested || mPausedForTakeover || mRunGeneration.get() != runGen) {
             return null;
         }
-        String base = getBaseUrl().trim();
+        AcidModelStore.ActiveModelSnapshot snap = mModelStore.captureActiveModelSnapshot();
+        if (snap == null) {
+            throw new IllegalStateException("尚未装载任何可用模型，无法发起模型请求");
+        }
+        String base = (!snap.baseUrl.isEmpty() ? snap.baseUrl : DEFAULT_BASE_URL).trim();
         while (base.endsWith("/")) {
             base = base.substring(0, base.length() - 1);
         }
         String endpoint = base.endsWith("/chat/completions") ? base : (base + "/chat/completions");
 
         JSONObject reqBody = new JSONObject();
-        reqBody.put("model", getModelName());
+        reqBody.put("model", !snap.modelId.isEmpty() ? snap.modelId : DEFAULT_MODEL);
         reqBody.put("messages", messages);
         reqBody.put("tools", AcidSandboxTools.buildToolsSchema(mSandboxTools.isBashToolEnabled()));
         reqBody.put("temperature", 0.2);
@@ -1792,7 +1794,7 @@ public class AcidAgentLoop {
             reqBody.put("stream_options", streamOpts);
         } catch (Exception ignored) {}
 
-        String effort = mModelStore.getSelectedReasoningEffort();
+        String effort = snap.reasoningEffort;
         if (effort != null && !AcidModelStore.EFFORT_OFF.equals(effort) && !AcidModelStore.EFFORT_DEFAULT.equals(effort)) {
             if (AcidModelStore.EFFORT_LOW.equals(effort) ||
                 AcidModelStore.EFFORT_MEDIUM.equals(effort) ||
@@ -1825,7 +1827,7 @@ public class AcidAgentLoop {
         InputStream is = null;
         BufferedReader reader = null;
         try {
-            String key = getApiKey();
+            String key = snap.apiKey;
             boolean sendAuth = !key.isEmpty();
             int code = -1;
             for (int redirects = 0; redirects <= AcidHttp.MAX_REDIRECTS; redirects++) {

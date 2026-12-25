@@ -1932,6 +1932,37 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
         }
     }
 
+    private static final int SUBMIT_NORMAL = 0;
+    private static final int SUBMIT_STEER = 1;
+    private static final int SUBMIT_RESUME = 2;
+
+    private void dispatchInputSubmission(String task, int submitMode) {
+        if (mIsImportingAttachments) {
+            AcidFeedback.info(getContext(), "正在导入所选附件，请稍候...");
+            return;
+        }
+        List<AgentAttachmentHelper.AttachmentItem> toSend =
+            new ArrayList<AgentAttachmentHelper.AttachmentItem>(mPendingAttachments);
+        boolean accepted;
+        if (submitMode == SUBMIT_STEER) {
+            accepted = mAgentLoop.steerOrSubmitUserTask(task, toSend);
+        } else if (submitMode == SUBMIT_RESUME) {
+            accepted = mAgentLoop.resumeFromTakeover(task, toSend);
+        } else {
+            accepted = mAgentLoop.submitUserTask(task, toSend);
+        }
+        if (!accepted) {
+            return;
+        }
+        mPendingAttachments.clear();
+        renderPendingAttachmentsBar();
+        if (mEtAgentTaskInput != null) {
+            mEtAgentTaskInput.setText("");
+        }
+        setHasUnread(false);
+        hideKeyboard();
+    }
+
     public void triggerAgentSubmitOrStop() {
         if (mAgentLoop == null) return;
         String task = mEtAgentTaskInput != null ? mEtAgentTaskInput.getText().toString().trim() : "";
@@ -1944,56 +1975,29 @@ public class AgentFloatingView extends FrameLayout implements AcidOverlay {
                 AcidFeedback.info(getContext(), "已停止当前 Agent 任务");
                 return;
             }
-            if (mIsImportingAttachments) {
-                AcidFeedback.info(getContext(), "正在导入所选附件，请稍候...");
-                return;
-            }
-            List<AgentAttachmentHelper.AttachmentItem> toSend =
-                new ArrayList<AgentAttachmentHelper.AttachmentItem>(mPendingAttachments);
-            mPendingAttachments.clear();
-            renderPendingAttachmentsBar();
-            mEtAgentTaskInput.setText("");
-            setHasUnread(false);
-            hideKeyboard();
-            mAgentLoop.steerOrSubmitUserTask(task, toSend);
+            dispatchInputSubmission(task, SUBMIT_STEER);
             return;
         }
         if (mAgentLoop.isPausedForTakeover()) {
             if (!hasInput) {
-                setHasUnread(false);
-                hideKeyboard();
-                mAgentLoop.resumeFromTakeover();
+                if (mAgentLoop.resumeFromTakeover()) {
+                    setHasUnread(false);
+                    hideKeyboard();
+                }
                 return;
             }
+            dispatchInputSubmission(task, SUBMIT_RESUME);
+            return;
+        }
+        if (!hasInput) {
             if (mIsImportingAttachments) {
                 AcidFeedback.info(getContext(), "正在导入所选附件，请稍候...");
                 return;
             }
-            List<AgentAttachmentHelper.AttachmentItem> toSend =
-                new ArrayList<AgentAttachmentHelper.AttachmentItem>(mPendingAttachments);
-            mPendingAttachments.clear();
-            renderPendingAttachmentsBar();
-            mEtAgentTaskInput.setText("");
-            setHasUnread(false);
-            hideKeyboard();
-            mAgentLoop.resumeFromTakeover(task, toSend);
-            return;
-        }
-        if (mIsImportingAttachments) {
-            AcidFeedback.info(getContext(), "正在导入所选附件，请稍候...");
-            return;
-        }
-        if (!hasInput) {
             AcidFeedback.warn(getContext(), "请输入要让 Agent 执行的任务指令，或点击左侧 + 上传附件");
             return;
         }
-        List<AgentAttachmentHelper.AttachmentItem> toSend = new ArrayList<AgentAttachmentHelper.AttachmentItem>(mPendingAttachments);
-        mPendingAttachments.clear();
-        renderPendingAttachmentsBar();
-        mEtAgentTaskInput.setText("");
-        setHasUnread(false);
-        hideKeyboard();
-        mAgentLoop.submitUserTask(task, toSend);
+        dispatchInputSubmission(task, SUBMIT_NORMAL);
     }
 
     public void refreshAgentStatusLabel() {

@@ -30,7 +30,7 @@ public class JSONObject {
     public Iterator<String> keys() { return map.keySet().iterator(); }
 
     public boolean has(String name) {
-        return map.containsKey(name) && map.get(name) != NULL;
+        return map.containsKey(name);
     }
 
     public boolean isNull(String name) {
@@ -98,7 +98,7 @@ public class JSONObject {
 
     public String optString(String name, String fallback) {
         Object v = map.get(name);
-        return (v == null || v == NULL) ? fallback : String.valueOf(v);
+        return v == null ? fallback : String.valueOf(v);
     }
 
     public boolean getBoolean(String name) throws JSONException {

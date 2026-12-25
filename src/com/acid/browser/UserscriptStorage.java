@@ -176,7 +176,11 @@ public class UserscriptStorage {
                 + " exceeds quota " + MAX_PERSIST_BYTES);
             return false;
         }
-        AcidIo.writeFileUtf8Safe(mStorageFile, snap.json);
+        boolean written = AcidIo.writeFileUtf8Safe(mStorageFile, snap.json);
+        if (!written) {
+            Log.w(TAG, "Failed to persist userscript storage snapshot to " + mStorageFile);
+            return false;
+        }
         mLastVerifiedBytes = snap.byteLen;
         mUnverifiedAddedBytes = 0L;
         return true;
@@ -208,16 +212,38 @@ public class UserscriptStorage {
         save();
     }
 
-    public void setValue(String scriptId, String key, Object value) {
-        setValue(scriptId, key, value, false);
+    private void rollbackMutationLocked(
+        String scriptId,
+        JSONObject store,
+        boolean hadStore,
+        String key,
+        boolean hadKey,
+        Object previous
+    ) {
+        try {
+            if (hadKey) {
+                store.put(key, previous);
+            } else {
+                store.remove(key);
+                if (!hadStore && store.length() == 0) {
+                    mStores.remove(scriptId);
+                }
+            }
+        } catch (Exception rollbackErr) {
+            Log.w(TAG, "Failed to roll back mutation for " + scriptId + "/" + key, rollbackErr);
+        }
     }
 
-    public void setValue(String scriptId, String key, Object value, boolean debounce) {
-        if (scriptId == null || key == null) return;
+    public boolean setValue(String scriptId, String key, Object value) {
+        return setValue(scriptId, key, value, false);
+    }
+
+    public boolean setValue(String scriptId, String key, Object value, boolean debounce) {
+        if (scriptId == null || key == null) return false;
         synchronized (mLock) {
             if (mLoadFailedReadOnly) {
                 Log.w(TAG, "Ignoring setValue because userscript storage is in read-only recovery guard");
-                return;
+                return false;
             }
             boolean hadStore = mStores.containsKey(scriptId);
             JSONObject store = mStores.get(scriptId);
@@ -238,31 +264,28 @@ public class UserscriptStorage {
                     SerializedSnapshot snap = verifyAndSerializeLocked();
                     if (snap.byteLen > MAX_PERSIST_BYTES) {
                         // Roll back mutation so in-memory state stays strictly within persistable quota
-                        if (hadKey) {
-                            store.put(key, previous);
-                        } else {
-                            store.remove(key);
-                            if (!hadStore && store.length() == 0) {
-                                mStores.remove(scriptId);
-                            }
-                        }
+                        rollbackMutationLocked(scriptId, store, hadStore, key, hadKey, previous);
                         Log.w(TAG, "Rejected setValue for " + scriptId + "/" + key + ": quota exceeded ("
                             + snap.byteLen + " > " + MAX_PERSIST_BYTES + ")");
-                        return;
+                        return false;
                     }
-                    mLastVerifiedBytes = snap.byteLen;
-                    mUnverifiedAddedBytes = 0L;
                     if (debounce) {
+                        mLastVerifiedBytes = snap.byteLen;
+                        mUnverifiedAddedBytes = 0L;
                         scheduleDebounceSave();
-                    } else {
-                        persistSnapshotLocked(snap);
+                    } else if (!persistSnapshotLocked(snap)) {
+                        rollbackMutationLocked(scriptId, store, hadStore, key, hadKey, previous);
+                        return false;
                     }
                 } else {
                     mUnverifiedAddedBytes += addedUpperBound;
                     scheduleDebounceSave();
                 }
+                return true;
             } catch (Exception e) {
+                rollbackMutationLocked(scriptId, store, hadStore, key, hadKey, previous);
                 Log.w(TAG, "Failed to set value for script " + scriptId + ", key " + key, e);
+                return false;
             }
         }
     }
@@ -289,6 +312,10 @@ public class UserscriptStorage {
     public boolean deleteValue(String scriptId, String key, boolean debounce) {
         if (scriptId == null || key == null) return false;
         synchronized (mLock) {
+            if (mLoadFailedReadOnly) {
+                Log.w(TAG, "Ignoring deleteValue because userscript storage is in read-only recovery guard");
+                return false;
+            }
             JSONObject store = mStores.get(scriptId);
             if (store != null && store.has(key)) {
                 store.remove(key);
@@ -321,6 +348,10 @@ public class UserscriptStorage {
     public void clear(String scriptId) {
         if (scriptId == null) return;
         synchronized (mLock) {
+            if (mLoadFailedReadOnly) {
+                Log.w(TAG, "Ignoring clear because userscript storage is in read-only recovery guard");
+                return;
+            }
             mStores.remove(scriptId);
             save();
         }

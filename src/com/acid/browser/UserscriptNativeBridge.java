@@ -233,16 +233,20 @@ public class UserscriptNativeBridge {
             }
 
             if ("setValue".equals(action)) {
-                String name = args.optString("name", "");
+                String name = args.isNull("name") ? "" : args.optString("name", "");
                 Object value = args.opt("value");
                 if (!name.isEmpty() && mStorage != null) {
                     Object old = mStorage.getValue(resolvedScriptId, name, null);
-                    mStorage.setValue(resolvedScriptId, name, value, true);
-                    if (mValueSink != null) {
-                        mValueSink.onValueChanged(this, resolvedScriptId, name, old, value);
+                    boolean ok = mStorage.setValue(resolvedScriptId, name, value, true);
+                    if (ok) {
+                        if (mValueSink != null) {
+                            mValueSink.onValueChanged(this, resolvedScriptId, name, old, value);
+                        }
+                        return "true";
                     }
+                    return "false";
                 }
-                return "true";
+                return "false";
             }
 
             if ("getValue".equals(action)) {

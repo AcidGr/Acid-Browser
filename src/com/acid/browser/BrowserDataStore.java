@@ -865,6 +865,11 @@ public class BrowserDataStore {
     public synchronized String getOrCreateMcpToken() {
         String token = get(AcidSettings.MCP_AUTH_TOKEN);
         if (token == null || token.trim().isEmpty()) {
+            String raw = prefs().getString(AcidSettings.MCP_AUTH_TOKEN.prefKey, "");
+            if (AcidSecretCipher.isEncrypted(raw)) {
+                Log.w(TAG, "Stored MCP auth token could not be decrypted; refusing to overwrite existing ciphertext");
+                return "";
+            }
             token = generateNewMcpToken();
         }
         return token;

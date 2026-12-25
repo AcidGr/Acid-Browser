@@ -581,8 +581,67 @@ public class AcidModelStore {
         return m;
     }
 
+    /**
+     * Immutable snapshot of the active provider, model, and reasoning effort captured under one lock.
+     */
+    public static final class ActiveModelSnapshot {
+        public final String providerId;
+        public final String providerDisplayName;
+        public final String baseUrl;
+        public final String apiKey;
+        public final String modelId;
+        public final String modelName;
+        public final String reasoningEffort;
+
+        public ActiveModelSnapshot(
+            String providerId,
+            String providerDisplayName,
+            String baseUrl,
+            String apiKey,
+            String modelId,
+            String modelName,
+            String reasoningEffort
+        ) {
+            this.providerId = providerId != null ? providerId : "";
+            this.providerDisplayName = providerDisplayName != null ? providerDisplayName : "";
+            this.baseUrl = baseUrl != null ? baseUrl : "";
+            this.apiKey = apiKey != null ? apiKey : "";
+            this.modelId = modelId != null ? modelId : "";
+            this.modelName = modelName != null ? modelName : "";
+            this.reasoningEffort = (reasoningEffort != null && !reasoningEffort.isEmpty())
+                ? reasoningEffort
+                : EFFORT_DEFAULT;
+        }
+    }
+
     public synchronized String getSelectedReasoningEffort() {
         return mSelectedEffort != null ? mSelectedEffort : EFFORT_DEFAULT;
+    }
+
+    /**
+     * Atomically resolves the active provider, active model, and reasoning effort under one lock.
+     * Returns {@code null} if no provider or model is currently available.
+     */
+    public synchronized ActiveModelSnapshot captureActiveModelSnapshot() {
+        ConfiguredProvider p = getActiveProvider();
+        if (p == null || p.models.isEmpty()) return null;
+        ModelEntry m = p.findModel(mSelectedModelId);
+        if (m == null) {
+            m = p.models.get(0);
+        }
+        if (m == null) return null;
+        String effort = (mSelectedEffort != null && !mSelectedEffort.isEmpty())
+            ? mSelectedEffort
+            : EFFORT_DEFAULT;
+        return new ActiveModelSnapshot(
+            p.id,
+            p.displayName,
+            p.baseUrl,
+            p.apiKey,
+            m.id,
+            m.name,
+            effort
+        );
     }
 
     public synchronized void selectModel(String providerId, String modelId, String reasoningEffort) {
@@ -672,30 +731,31 @@ public class AcidModelStore {
         void onDiscoveryFailed(String errorMsg);
     }
 
-    public static void discoverModelsAsync(final String baseUrl, final String apiKey, final ModelDiscoveryCallback callback) {
-        AcidAsync.run(new Runnable() {
+    public static AcidAsync.Handle discoverModelsAsync(
+        final String baseUrl,
+        final String apiKey,
+        final ModelDiscoveryCallback callback
+    ) {
+        return AcidAsync.run(new AcidAsync.Task<List<ModelEntry>>() {
             @Override
-            public void run() {
-                try {
-                    final List<ModelEntry> list = fetchModelsSync(baseUrl, apiKey);
-                    if (callback != null) {
-                        AcidAsync.postToMain(new Runnable() {
-                            @Override
-                            public void run() {
-                                callback.onModelsDiscovered(list);
-                            }
-                        });
-                    }
-                } catch (final Exception e) {
-                    if (callback != null) {
-                        final String errMsg = e.getMessage() != null ? e.getMessage() : e.toString();
-                        AcidAsync.postToMain(new Runnable() {
-                            @Override
-                            public void run() {
-                                callback.onDiscoveryFailed(errMsg);
-                            }
-                        });
-                    }
+            public List<ModelEntry> execute() throws Exception {
+                return fetchModelsSync(baseUrl, apiKey);
+            }
+        }, new AcidAsync.Callback<List<ModelEntry>>() {
+            @Override
+            public void onSuccess(List<ModelEntry> result) {
+                if (callback != null) {
+                    callback.onModelsDiscovered(result);
+                }
+            }
+
+            @Override
+            public void onError(Exception error) {
+                if (callback != null) {
+                    String errMsg = (error != null && error.getMessage() != null)
+                        ? error.getMessage()
+                        : String.valueOf(error);
+                    callback.onDiscoveryFailed(errMsg);
                 }
             }
         });

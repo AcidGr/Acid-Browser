@@ -359,12 +359,12 @@ public class AcidSandboxTools {
             if (t == null) continue;
             JSONObject fn = t.optJSONObject("function");
             if (fn == null) continue;
-            String name = fn.optString("name");
+            String name = AcidJson.optString(fn, "name");
             if (!isMcpExposedTool(name, browserOnly, bashEnabled)) continue;
             try {
                 JSONObject mcpTool = new JSONObject();
                 mcpTool.put("name", name);
-                mcpTool.put("description", fn.optString("description"));
+                mcpTool.put("description", AcidJson.optString(fn, "description"));
                 mcpTool.put("inputSchema", fn.optJSONObject("parameters"));
                 mcpTools.put(mcpTool);
             } catch (Exception e) {
@@ -532,7 +532,7 @@ public class AcidSandboxTools {
                     return true;
                 }
                 JSONObject hit = receipt.optJSONObject("hit");
-                if (hit != null && "a".equalsIgnoreCase(hit.optString("tag", ""))) {
+                if (hit != null && "a".equalsIgnoreCase(AcidJson.optString(hit, "tag", ""))) {
                     return true;
                 }
             }
@@ -540,7 +540,7 @@ public class AcidSandboxTools {
         }
         if ("eval".equals(action)) {
             if (tabIsLoading) return true;
-            String code = args != null ? args.optString("code", "") : "";
+            String code = AcidJson.optString(args, "code", "");
             return code.toLowerCase(Locale.US).contains("download");
         }
         return false;
@@ -575,7 +575,7 @@ public class AcidSandboxTools {
     }
 
     private ToolExecResult executeBrowserTool(final JSONObject args) throws Exception {
-        String action = args.optString("action", "observe").toLowerCase().trim();
+        String action = AcidJson.optString(args, "action", "observe").toLowerCase().trim();
         final WebAutomationDriver driver = mController != null ? mController.getAutomationDriver() : null;
         final int dlBefore = mController != null ? mController.getTriggeredDownloadsCount() : 0;
 
@@ -585,12 +585,12 @@ public class AcidSandboxTools {
             }
             boolean som = mController.isSomEnabled();
             JSONObject extraOpts = new JSONObject();
-            if (args.has("selector")) extraOpts.put("selector", args.optString("selector").trim());
+            if (AcidJson.hasNonNull(args, "selector")) extraOpts.put("selector", AcidJson.optString(args, "selector").trim());
             int offsetVal = args.optInt("offset", 0);
-            if (args.has("offset")) extraOpts.put("offset", offsetVal);
-            if (args.has("limit")) extraOpts.put("limit", args.optInt("limit", 180));
-            if (args.has("text_offset")) extraOpts.put("textOffset", args.optInt("text_offset", 0));
-            if (args.has("text_limit")) extraOpts.put("textLimit", args.optInt("text_limit", 1200));
+            if (AcidJson.hasNonNull(args, "offset")) extraOpts.put("offset", offsetVal);
+            if (AcidJson.hasNonNull(args, "limit")) extraOpts.put("limit", args.optInt("limit", 180));
+            if (AcidJson.hasNonNull(args, "text_offset")) extraOpts.put("textOffset", args.optInt("text_offset", 0));
+            if (AcidJson.hasNonNull(args, "text_limit")) extraOpts.put("textLimit", args.optInt("text_limit", 1200));
 
             boolean viewportOnly = args.optBoolean("viewport_only", false);
             extraOpts.put("viewportOnly", viewportOnly);
@@ -600,10 +600,11 @@ public class AcidSandboxTools {
         }
 
         if ("screenshot".equals(action)) {
-            boolean hasSavePath = args.has("save_path") && !args.optString("save_path", "").trim().isEmpty();
+            String rawSavePath = AcidJson.optString(args, "save_path", "");
+            boolean hasSavePath = !rawSavePath.trim().isEmpty();
             ScreenshotCaptureHelper.SaveTargetResolution saveTarget = null;
             if (hasSavePath) {
-                saveTarget = ScreenshotCaptureHelper.resolveSaveTarget(mWorkspaceDir, args.optString("save_path"));
+                saveTarget = ScreenshotCaptureHelper.resolveSaveTarget(mWorkspaceDir, rawSavePath);
                 if (!saveTarget.ok) {
                     return new ToolExecResult("Error: " + saveTarget.errorMessage, false);
                 }
@@ -684,7 +685,7 @@ public class AcidSandboxTools {
         }
 
         if ("navigate".equals(action)) {
-            String rawUrl = args.optString("url", "");
+            String rawUrl = AcidJson.optString(args, "url", "");
             String url = resolveAndValidateNavigationUrl(rawUrl);
             if (url == null) {
                 return new ToolExecResult(formatBlockedNavigationError(rawUrl), false);
@@ -706,13 +707,13 @@ public class AcidSandboxTools {
             }
             JSONObject clickRes = dispatchClickTarget(driver, args);
             if (clickRes != null && !clickRes.optBoolean("ok", false)) {
-                String errCode = clickRes.optString("error", "");
+                String errCode = AcidJson.optString(clickRes, "error", "");
                 if ("MISSING_SCREENSHOT".equals(errCode) || "STALE_SCREENSHOT".equals(errCode)
                     || "INVALID_COORDINATE".equals(errCode) || "INVALID_COORD_SPACE".equals(errCode)) {
                     JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
                     return new ToolExecResult(
                         "Error: browser(action='click') coordinate error (" + errCode + "): "
-                            + clickRes.optString("message", "Invalid coordinates")
+                            + AcidJson.optString(clickRes, "message", "Invalid coordinates")
                             + "\n\n" + formatObservationWithActionHeader("CLICK", clickRes, obs),
                         false
                     );
@@ -733,12 +734,12 @@ public class AcidSandboxTools {
             if (driver == null || mController == null) {
                 return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
-            String text = args.optString("text", "");
+            String text = AcidJson.optString(args, "text", "");
             boolean clear = args.optBoolean("clear", true);
             boolean submit = args.optBoolean("submit", false);
             JSONObject targetOpts = new JSONObject();
-            if (args.has("ref")) targetOpts.put("ref", args.optString("ref").trim());
-            if (args.has("selector")) targetOpts.put("selector", args.optString("selector").trim());
+            if (AcidJson.hasNonNull(args, "ref")) targetOpts.put("ref", AcidJson.optString(args, "ref").trim());
+            if (AcidJson.hasNonNull(args, "selector")) targetOpts.put("selector", AcidJson.optString(args, "selector").trim());
             JSONObject fillRes = driver.fillSync(targetOpts, text, clear, submit);
             if (submit) {
                 Thread.sleep(650);
@@ -753,8 +754,8 @@ public class AcidSandboxTools {
             if (driver == null || mController == null) {
                 return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
-            String ref = args.optString("ref", "").trim();
-            String text = args.optString("text", "");
+            String ref = AcidJson.optString(args, "ref", "").trim();
+            String text = AcidJson.optString(args, "text", "");
             JSONObject selRes = driver.selectOptionSync(ref, text);
             Thread.sleep(200);
             JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
@@ -765,9 +766,9 @@ public class AcidSandboxTools {
             if (driver == null || mController == null) {
                 return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
-            String dir = args.optString("direction", "down");
+            String dir = AcidJson.optString(args, "direction", "down");
             double amount = args.optDouble("amount", 0.75);
-            String ref = args.optString("ref", null);
+            String ref = AcidJson.optString(args, "ref", null);
             if (ref != null && ref.isEmpty()) ref = null;
             JSONObject scrRes = driver.scrollSync(dir, amount, ref);
             Thread.sleep(250);
@@ -779,17 +780,19 @@ public class AcidSandboxTools {
             if (driver == null || mController == null) {
                 return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
-            String cond = args.optString("condition", "stable");
-            String target = args.has("selector") ? args.optString("selector") : (args.has("text") ? args.optString("text") : null);
+            String cond = AcidJson.optString(args, "condition", "stable");
+            String target = AcidJson.hasNonNull(args, "selector")
+                ? AcidJson.optString(args, "selector", null)
+                : (AcidJson.hasNonNull(args, "text") ? AcidJson.optString(args, "text", null) : null);
             long quietMs = args.optLong("quiet_ms", 300);
             long timeoutMs = args.optLong("timeout_ms", 5000);
-            if ("ms".equalsIgnoreCase(cond) && args.has("ms")) {
+            if ("ms".equalsIgnoreCase(cond) && AcidJson.hasNonNull(args, "ms")) {
                 quietMs = args.optLong("ms", 1000);
             }
             JSONObject waitRes = driver.waitConditionSync(cond, target, quietMs, timeoutMs);
             boolean sat = waitRes.optBoolean("satisfied", false);
-            String status = sat ? "✓ SATISFIED" : ("✗ " + waitRes.optString("error_code", "NOT_SATISFIED"));
-            String title = "WAIT " + waitRes.optString("condition", cond).toUpperCase()
+            String status = sat ? "✓ SATISFIED" : ("✗ " + AcidJson.optString(waitRes, "error_code", "NOT_SATISFIED"));
+            String title = "WAIT " + AcidJson.optString(waitRes, "condition", cond).toUpperCase()
                 + (target != null ? " (\"" + target + "\")" : "")
                 + " " + status + " [" + waitRes.optLong("elapsed_ms", 0) + "ms]";
             JSONObject snapshot = waitRes.optJSONObject("snapshot");
@@ -802,7 +805,7 @@ public class AcidSandboxTools {
             if (driver == null || mController == null) {
                 return new ToolExecResult("Error: Browser controller or automation driver unavailable", false);
             }
-            String code = args.optString("code", "");
+            String code = AcidJson.optString(args, "code", "");
             long timeout = args.optLong("timeout_ms", 10000);
             String raw = driver.evaluateJsAsync(code, timeout);
             long pollWait = shouldPollForDownloadAfterAction("eval", args, null, isTargetTabLoading()) ? 400L : 0L;
@@ -811,16 +814,16 @@ public class AcidSandboxTools {
         }
 
         if ("download".equals(action)) {
-            String url = args.optString("url", "").trim();
+            String url = AcidJson.optString(args, "url", "").trim();
             if (url.isEmpty() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
                 return new ToolExecResult("Error: browser(action='download') requires a valid http/https 'url'.", false);
             }
-            String customFileName = args.optString("file_name", "").trim();
+            String customFileName = AcidJson.optString(args, "file_name", "").trim();
             if (customFileName.isEmpty()) customFileName = null;
             if (mController == null) {
                 return new ToolExecResult("Error: Browser controller unavailable", false);
             }
-            String customUa = args.optString("user_agent", "").trim();
+            String customUa = AcidJson.optString(args, "user_agent", "").trim();
             if (customUa.isEmpty()) customUa = null;
             long contentLength = args.optLong("size", -1);
 
@@ -841,8 +844,8 @@ public class AcidSandboxTools {
                 @Override
                 public void run() {
                     try {
-                        if (args.has("mode")) {
-                            String m = args.optString("mode", "mobile").toLowerCase();
+                        if (AcidJson.hasNonNull(args, "mode")) {
+                            String m = AcidJson.optString(args, "mode", "mobile").toLowerCase();
                             boolean desktop = "desktop".equals(m) || "pc".equals(m);
                             mController.setDesktopMode(desktop, true, true);
                         }
@@ -858,10 +861,10 @@ public class AcidSandboxTools {
         }
 
         if ("tabs".equals(action)) {
-            final String sub = args.optString("tab_action", "list").toLowerCase(Locale.US);
+            final String sub = AcidJson.optString(args, "tab_action", "list").toLowerCase(Locale.US);
             final String validatedNewTabUrl;
             if ("new".equals(sub)) {
-                String rawNewUrl = args.optString("url", BrowserController.HOME_URL);
+                String rawNewUrl = AcidJson.optString(args, "url", BrowserController.HOME_URL);
                 if (rawNewUrl == null || rawNewUrl.trim().isEmpty() || BrowserController.HOME_URL.equalsIgnoreCase(rawNewUrl.trim())) {
                     validatedNewTabUrl = BrowserController.HOME_URL;
                 } else {
@@ -916,7 +919,7 @@ public class AcidSandboxTools {
                 sb.append("\n[Target tab renderer is currently busy; skipped inline DOM snapshot]");
             } else {
                 JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
-                sb.append("\n").append(obs.optString("compactText", ""));
+                sb.append("\n").append(AcidJson.optString(obs, "compactText", ""));
             }
             return new ToolExecResult(sb.toString(), false);
         }
@@ -954,7 +957,7 @@ public class AcidSandboxTools {
             if (mController == null) {
                 return new ToolExecResult("Error: Browser controller unavailable", false);
             }
-            final String reason = args.optString("reason", "需要人工协助完成当前页面操作（如登录或验证码）");
+            final String reason = AcidJson.optString(args, "reason", "需要人工协助完成当前页面操作（如登录或验证码）");
             AcidAsync.postToMain(new Runnable() {
                 @Override
                 public void run() {
@@ -972,17 +975,17 @@ public class AcidSandboxTools {
 
     private static boolean hasClickTarget(JSONObject args) {
         if (args == null) return false;
-        return (args.has("x") && args.has("y"))
-            || args.has("ref")
-            || args.has("text")
-            || args.has("selector");
+        return (AcidJson.hasNonNull(args, "x") && AcidJson.hasNonNull(args, "y"))
+            || AcidJson.hasNonNull(args, "ref")
+            || AcidJson.hasNonNull(args, "text")
+            || AcidJson.hasNonNull(args, "selector");
     }
 
     private JSONObject dispatchClickTarget(WebAutomationDriver driver, JSONObject args) throws Exception {
-        if (args.has("x") && args.has("y")) {
+        if (AcidJson.hasNonNull(args, "x") && AcidJson.hasNonNull(args, "y")) {
             double rawX = args.optDouble("x", Double.NaN);
             double rawY = args.optDouble("y", Double.NaN);
-            String coordSpace = args.optString("coord_space", "auto");
+            String coordSpace = AcidJson.optString(args, "coord_space", "auto");
             ScreenshotCaptureHelper.ResolvedPoint resolved = driver.resolveClickCoordinates(rawX, rawY, coordSpace);
             if (!resolved.ok) {
                 JSONObject err = new JSONObject();
@@ -1000,10 +1003,10 @@ public class AcidSandboxTools {
             return res;
         }
         JSONObject targetOpts = new JSONObject();
-        if (args.has("ref")) targetOpts.put("ref", args.optString("ref").trim());
-        if (args.has("text")) targetOpts.put("text", args.optString("text").trim());
-        if (args.has("selector")) targetOpts.put("selector", args.optString("selector").trim());
-        if (args.has("exact")) targetOpts.put("exact", args.optBoolean("exact", false));
+        if (AcidJson.hasNonNull(args, "ref")) targetOpts.put("ref", AcidJson.optString(args, "ref").trim());
+        if (AcidJson.hasNonNull(args, "text")) targetOpts.put("text", AcidJson.optString(args, "text").trim());
+        if (AcidJson.hasNonNull(args, "selector")) targetOpts.put("selector", AcidJson.optString(args, "selector").trim());
+        if (AcidJson.hasNonNull(args, "exact")) targetOpts.put("exact", args.optBoolean("exact", false));
         return driver.clickTargetSync(targetOpts, true);
     }
 
@@ -1013,11 +1016,11 @@ public class AcidSandboxTools {
         JSONArray arr = args.optJSONArray("file_paths");
         if (arr != null) {
             for (int i = 0; i < arr.length(); i++) {
-                paths.add(arr.optString(i, ""));
+                paths.add(AcidJson.optString(arr, i, ""));
             }
         }
-        if (args.has("file_path")) {
-            String single = args.optString("file_path", "");
+        if (AcidJson.hasNonNull(args, "file_path")) {
+            String single = AcidJson.optString(args, "file_path", "");
             if (!single.trim().isEmpty() || paths.isEmpty()) {
                 paths.add(single);
             }
@@ -1055,7 +1058,7 @@ public class AcidSandboxTools {
             JSONObject clickRes = dispatchClickTarget(driver, args);
             if (clickRes == null || !clickRes.optBoolean("ok", false)) {
                 uploadManager.disarm(slot);
-                String clickErr = clickRes != null ? clickRes.optString("error", "Click target failed") : "Click target failed";
+                String clickErr = clickRes != null ? AcidJson.optString(clickRes, "error", "Click target failed") : "Click target failed";
                 JSONObject obs = driver.observeSync(mController.isSomEnabled(), true, false);
                 return new ToolExecResult(
                     "Error: browser(action='upload') failed to click upload target: " + clickErr
@@ -1129,21 +1132,21 @@ public class AcidSandboxTools {
             c.remove("target");
             if (dropRedundantUrl) {
                 c.remove("url");
-            } else if (c.has("url")) {
-                c.put("url", AcidAgentLoop.compactLongUrl(c.optString("url", ""), 200));
+            } else if (AcidJson.hasNonNull(c, "url")) {
+                c.put("url", AcidAgentLoop.compactLongUrl(AcidJson.optString(c, "url", ""), 200));
             }
             if (c.optBoolean("satisfied", false)) {
                 c.remove("last_check");
                 c.remove("quiet_ms");
                 c.remove("timeout_ms");
             }
-            if (c.has("value")) {
-                String v = c.optString("value", "");
+            if (AcidJson.hasNonNull(c, "value")) {
+                String v = AcidJson.optString(c, "value", "");
                 if (v.length() > 80) {
                     c.put("value", v.substring(0, 60) + "... (" + v.length() + " chars)");
                 }
             }
-            if (c.has("hit") && c.optJSONObject("hit") != null) {
+            if (AcidJson.hasNonNull(c, "hit") && c.optJSONObject("hit") != null) {
                 JSONObject hit = c.optJSONObject("hit");
                 hit.remove("rect");
             }
@@ -1173,7 +1176,7 @@ public class AcidSandboxTools {
     private String formatObservationWithActionHeader(String actionTitle, JSONObject receipt, JSONObject obs) {
         StringBuilder sb = new StringBuilder();
         sb.append("=== [BROWSER ACTION: ").append(actionTitle).append("] ===\n");
-        String compact = obs != null ? obs.optString("compactText", "") : "";
+        String compact = obs != null ? AcidJson.optString(obs, "compactText", "") : "";
         boolean hasCompactUrl = findHeaderLineStart(compact, "URL: ") >= 0;
         if (receipt != null) {
             JSONObject cleaned = cleanReceipt(receipt, hasCompactUrl);
@@ -1283,7 +1286,7 @@ public class AcidSandboxTools {
     }
 
     private ToolExecResult executeReadTool(JSONObject args) {
-        String pathStr = args.optString("file_path", "");
+        String pathStr = AcidJson.optString(args, "file_path", "");
         int offset = Math.max(1, args.optInt("offset", 1));
         int limit = Math.max(1, Math.min(2000, args.optInt("limit", 200)));
 
@@ -1413,8 +1416,8 @@ public class AcidSandboxTools {
     }
 
     private String executeWriteTool(JSONObject args) {
-        String pathStr = args.optString("file_path", "");
-        String content = args.optString("content", "");
+        String pathStr = AcidJson.optString(args, "file_path", "");
+        String content = AcidJson.optString(args, "content", "");
         if (pathStr.trim().isEmpty()) {
             return "Error: file_path is required.";
         }
@@ -1596,9 +1599,9 @@ public class AcidSandboxTools {
     }
 
     private String executeEditTool(JSONObject args) {
-        String pathStr = args.optString("file_path", "");
-        String oldStr = args.optString("old_string", "");
-        String newStr = args.optString("new_string", "");
+        String pathStr = AcidJson.optString(args, "file_path", "");
+        String oldStr = AcidJson.optString(args, "old_string", "");
+        String newStr = AcidJson.optString(args, "new_string", "");
         boolean replaceAll = args.optBoolean("replace_all", false);
 
         File f = resolveSandboxFile(pathStr);
@@ -1661,7 +1664,7 @@ public class AcidSandboxTools {
     // =========================================================================
 
     private String executeBashTool(JSONObject args) {
-        String cmd = args.optString("command", "");
+        String cmd = AcidJson.optString(args, "command", "");
         long timeoutMs = Math.max(1000, Math.min(120000, args.optLong("timeout_ms", 20000)));
         if (cmd.trim().isEmpty()) {
             return "Error: command is empty.";

@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.Key;
 import java.security.KeyStore;
+import java.security.KeyStoreException;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -49,6 +50,9 @@ public final class AcidSecretCipher {
                 if (existing instanceof SecretKey) {
                     return (SecretKey) existing;
                 }
+                throw new KeyStoreException(
+                    "Existing keystore alias '" + KEY_ALIAS + "' is unreadable or not a SecretKey; refusing to overwrite"
+                );
             }
             KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER);
             KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(

@@ -909,7 +909,7 @@ public class HttpControlServer {
         for (int i = 0; i < registeredTools.length(); i++) {
             JSONObject tool = registeredTools.optJSONObject(i);
             if (tool == null) continue;
-            String name = tool.optString("name", "");
+            String name = AcidJson.optString(tool, "name", "");
             if (!name.isEmpty()) {
                 toolsList.put(name);
             }
@@ -1082,7 +1082,7 @@ public class HttpControlServer {
      */
     private JSONObject processJsonRpc(JSONObject req) {
         Object id = req.opt("id");
-        String method = req.optString("method", "");
+        String method = AcidJson.optString(req, "method", "");
 
         if (!req.has("id") || method.startsWith("notifications/")) {
             return null;
@@ -1130,7 +1130,7 @@ public class HttpControlServer {
 
             if ("tools/call".equals(method)) {
                 JSONObject params = req.optJSONObject("params");
-                String toolName = params != null ? params.optString("name", "") : "";
+                String toolName = params != null ? AcidJson.optString(params, "name", "") : "";
                 JSONObject toolArgs = params != null ? params.optJSONObject("arguments") : new JSONObject();
                 if (toolArgs == null) toolArgs = new JSONObject();
 

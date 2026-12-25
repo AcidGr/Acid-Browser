@@ -88,7 +88,7 @@ public final class TestRunner {
         });
 
         // 3. AI Agent Autonomous Loop & State Machine
-        run("3. Agent Loop: Step ceiling guard, tool deduplication, message alignment and token estimation", new TestCase() {
+        run("3. Agent Loop: Tool deduplication, message alignment and token estimation", new TestCase() {
             @Override public void execute() throws Exception { testAgentLoopAndToolDispatching(); }
         });
 
@@ -327,6 +327,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testTier1P1BugAndPerfFixes(); }
         });
 
+        // 51. Batch-1 Audit Fixes (P0-04, P1-04, P1-07, P1-16, P1-19, P1-21, P1-22)
+        run("51. Batch-1 Audit Fixes: org.json NULL/AcidJson, Model Snapshot, MCP Cipher Guard, Bookmark Fail-Closed, Agent Submit Return, Sheet Handle Cancel & Userscript Write Guard", new TestCase() {
+            @Override public void execute() throws Exception { testBatch1AuditFixesRegressions(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -457,9 +462,6 @@ public final class TestRunner {
     // =========================================================================
 
     private static void testAgentLoopAndToolDispatching() throws Exception {
-        assertEquals(Integer.valueOf(200), Integer.valueOf(AcidAgentLoop.DEFAULT_MAX_LOOP_STEPS),
-            "Default max agent loop step limit is 200");
-
         // 1. Tool Calls Deduplication: Proxy repeating function name must NOT duplicate to browserbrowser
         Map<Integer, AcidAgentLoop.StreamingToolCall> toolCallsMap = new HashMap<Integer, AcidAgentLoop.StreamingToolCall>();
 
@@ -9654,6 +9656,394 @@ public final class TestRunner {
             assertEquals(Integer.valueOf(0), Integer.valueOf(mgr.getScripts().size()), "Warm cache reflects delete");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(usWs);
+        }
+    }
+
+    private static Object allocateWithoutCtor(Class<?> cls) throws Exception {
+        Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+        java.lang.reflect.Field f = unsafeCls.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        Object unsafe = f.get(null);
+        java.lang.reflect.Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+        return alloc.invoke(unsafe, cls);
+    }
+
+    private static void setFieldValue(Object target, Class<?> owner, String fieldName, Object value) throws Exception {
+        java.lang.reflect.Field f = owner.getDeclaredField(fieldName);
+        f.setAccessible(true);
+        f.set(target, value);
+    }
+
+    private static void testBatch1AuditFixesRegressions() throws Exception {
+        // 1. P0-04: org.json stub parity with Android + AcidJson helpers
+        JSONObject nullObj = new JSONObject();
+        nullObj.put("k", JSONObject.NULL);
+        nullObj.put("s", "ok");
+        assertTrue(nullObj.has("k"), "JSONObject.has returns true for JSONObject.NULL");
+        assertTrue(nullObj.isNull("k"), "JSONObject.isNull returns true for JSONObject.NULL");
+        assertEquals("null", nullObj.optString("k", "fallback"),
+            "JSONObject.optString matches Android by returning literal \"null\" for JSONObject.NULL");
+        assertTrue(!AcidJson.hasNonNull(nullObj, "k"), "AcidJson.hasNonNull rejects JSONObject.NULL");
+        assertTrue(AcidJson.hasNonNull(nullObj, "s"), "AcidJson.hasNonNull accepts non-null value");
+        assertTrue(!AcidJson.hasNonNull(null, "k") && !AcidJson.hasNonNull(nullObj, null),
+            "AcidJson.hasNonNull handles null object/key");
+        assertEquals("fallback", AcidJson.optString(nullObj, "k", "fallback"),
+            "AcidJson.optString returns fallback for JSONObject.NULL");
+        assertEquals("", AcidJson.optString(nullObj, "k"), "AcidJson.optString default fallback is empty");
+        assertEquals("ok", AcidJson.optString(nullObj, "s", "fallback"), "AcidJson.optString returns real string");
+
+        JSONArray nullArr = new JSONArray();
+        nullArr.put(JSONObject.NULL);
+        nullArr.put("a.txt");
+        assertTrue(nullArr.isNull(0), "JSONArray.isNull returns true for JSONObject.NULL");
+        assertTrue(!nullArr.isNull(1), "JSONArray.isNull returns false for non-null element");
+        assertTrue(nullArr.isNull(5) && nullArr.isNull(-1), "JSONArray.isNull returns true out of bounds");
+        assertEquals("null", nullArr.optString(0, "fallback"),
+            "JSONArray.optString matches Android by returning literal \"null\" for JSONObject.NULL");
+        assertEquals("fallback", AcidJson.optString(nullArr, 0, "fallback"),
+            "AcidJson.optString returns fallback for JSONObject.NULL");
+        assertEquals("", AcidJson.optString(nullArr, 0), "AcidJson.optString default fallback is empty");
+        assertEquals("a.txt", AcidJson.optString(nullArr, 1, "fallback"), "AcidJson.optString returns element string");
+        assertEquals("fb", AcidJson.optString(nullArr, 9, "fb"), "AcidJson.optString handles OOB index");
+        assertEquals("fb", AcidJson.optString((JSONArray) null, 0, "fb"), "AcidJson.optString handles null array");
+
+        // 1b. P0-04: DownloadTask.loadCheckpoint handles explicit null fields without turning into "null"
+        File tmpRoot = File.createTempFile("acid_b1_fix_", "_dir");
+        tmpRoot.delete();
+        tmpRoot.mkdirs();
+        try {
+            File dlDir = new File(tmpRoot, "dl");
+            dlDir.mkdirs();
+            String cpUrl = "https://example.test/archive.bin";
+            DownloadTask cpTask = new DownloadTask(1001L, cpUrl, "archive.bin", "application/octet-stream", dlDir, null);
+            AcidIo.writeFileUtf8Safe(
+                cpTask.checkpointFile,
+                "{\"url\":\"" + cpUrl + "\",\"finalUrl\":null,\"etag\":null,\"lastModified\":null,"
+                    + "\"contentLength\":10,\"supportsRange\":true,"
+                    + "\"chunks\":[{\"index\":0,\"start\":0,\"end\":9,\"downloaded\":0,\"completed\":false}]}"
+            );
+            assertTrue(cpTask.loadCheckpoint(), "DownloadTask.loadCheckpoint succeeds with null optional fields");
+            assertEquals(cpUrl, cpTask.finalUrl, "finalUrl:null falls back to task url");
+            assertEquals(null, cpTask.eTag, "etag:null stays null instead of \"null\"");
+            assertEquals(null, cpTask.lastModified, "lastModified:null stays null instead of \"null\"");
+
+            // 1c. P0-04: AcidSandboxTools handles null JSON arguments safely
+            File wsDir = new File(tmpRoot, "ws");
+            wsDir.mkdirs();
+            final String[] capturedWaitTarget = new String[1];
+            final JSONObject[] capturedObserveExtra = new JSONObject[1];
+            final JSONObject[] capturedClickOpts = new JSONObject[1];
+            final int[] coordClicks = new int[]{0};
+            final int[] screenshotCalls = new int[]{0};
+            WebAutomationDriver recDriver = new WebAutomationDriver(null, null) {
+                @Override
+                public JSONObject observeSync(boolean includeSom, boolean viewportOnly, boolean includeScreenshot, JSONObject extraOpts) {
+                    capturedObserveExtra[0] = extraOpts;
+                    JSONObject res = new JSONObject();
+                    try { res.put("compactText", "OBS_OK"); } catch (Exception ignored) {}
+                    return res;
+                }
+                @Override
+                public JSONObject waitConditionSync(String condition, String target, long quietMs, long timeoutMs) {
+                    capturedWaitTarget[0] = target;
+                    JSONObject res = new JSONObject();
+                    try { res.put("satisfied", true); res.put("condition", condition); } catch (Exception ignored) {}
+                    return res;
+                }
+                @Override
+                public JSONObject clickTargetSync(JSONObject targetOpts, boolean useNativeMotionEvent) {
+                    capturedClickOpts[0] = targetOpts;
+                    JSONObject res = new JSONObject();
+                    try { res.put("ok", true); } catch (Exception ignored) {}
+                    return res;
+                }
+                @Override
+                public ScreenshotCaptureHelper.ResolvedPoint resolveClickCoordinates(double rawX, double rawY, String coordSpace) {
+                    coordClicks[0]++;
+                    return super.resolveClickCoordinates(rawX, rawY, coordSpace);
+                }
+                @Override
+                public ScreenshotCaptureHelper.CaptureResult captureScreenshotSync(boolean includeSom, int jpegQuality, boolean saveAsPng) {
+                    screenshotCalls[0]++;
+                    return null;
+                }
+            };
+            BrowserController fakeCtrl = (BrowserController) allocateWithoutCtor(BrowserController.class);
+            setFieldValue(fakeCtrl, BrowserController.class, "mAutomationDriver", recDriver);
+            setFieldValue(fakeCtrl, BrowserController.class, "mTriggeredDownloads", new AtomicInteger(0));
+            setFieldValue(fakeCtrl, BrowserController.class, "mSomEnabled", false);
+
+            AcidSandboxTools tools = new AcidSandboxTools(fakeCtrl, wsDir);
+            java.lang.reflect.Method execBrowser = AcidSandboxTools.class.getDeclaredMethod("executeBrowserTool", JSONObject.class);
+            execBrowser.setAccessible(true);
+            java.lang.reflect.Method dispatchClick = AcidSandboxTools.class.getDeclaredMethod("dispatchClickTarget", WebAutomationDriver.class, JSONObject.class);
+            dispatchClick.setAccessible(true);
+            java.lang.reflect.Method collectPaths = AcidSandboxTools.class.getDeclaredMethod("collectUploadPaths", JSONObject.class);
+            collectPaths.setAccessible(true);
+
+            JSONObject shotArgs = new JSONObject("{\"action\":\"screenshot\",\"save_path\":null}");
+            AcidSandboxTools.ToolExecResult shotRes = (AcidSandboxTools.ToolExecResult) execBrowser.invoke(tools, shotArgs);
+            assertEquals(Integer.valueOf(1), Integer.valueOf(screenshotCalls[0]),
+                "screenshot with save_path:null skips resolveSaveTarget and proceeds to capture");
+            assertTrue(shotRes.outputText.contains("SCREENSHOT_FAILED"),
+                "screenshot with save_path:null does not fail on save_path validation");
+            assertTrue(!new File(wsDir, "null").exists(), "screenshot save_path:null never creates file named null");
+
+            JSONObject obsArgs = new JSONObject("{\"action\":\"observe\",\"selector\":null}");
+            execBrowser.invoke(tools, obsArgs);
+            assertTrue(capturedObserveExtra[0] != null && !capturedObserveExtra[0].has("selector"),
+                "observe with selector:null omits selector option");
+
+            JSONObject waitArgs = new JSONObject("{\"action\":\"wait\",\"condition\":\"text\",\"selector\":null,\"text\":\"Loaded\"}");
+            execBrowser.invoke(tools, waitArgs);
+            assertEquals("Loaded", capturedWaitTarget[0],
+                "wait with selector:null falls back to text argument");
+
+            JSONObject clickArgs = new JSONObject("{\"x\":null,\"y\":null,\"ref\":\"e1\"}");
+            dispatchClick.invoke(tools, recDriver, clickArgs);
+            assertEquals(Integer.valueOf(0), Integer.valueOf(coordClicks[0]),
+                "click with x:null,y:null,ref:\"e1\" must not take coordinate branch");
+            assertTrue(capturedClickOpts[0] != null && "e1".equals(AcidJson.optString(capturedClickOpts[0], "ref", "")),
+                "click with x:null,y:null,ref:\"e1\" dispatches ref target");
+
+            @SuppressWarnings("unchecked")
+            List<String> uploadPaths = (List<String>) collectPaths.invoke(
+                null, new JSONObject("{\"file_paths\":[null,\"a.txt\"],\"file_path\":null}")
+            );
+            assertEquals(Integer.valueOf(2), Integer.valueOf(uploadPaths.size()),
+                "collectUploadPaths keeps list items without adding file_path:null");
+            assertEquals("", uploadPaths.get(0), "null element in file_paths becomes empty string, not \"null\"");
+            assertEquals("a.txt", uploadPaths.get(1), "non-null element in file_paths preserved");
+
+            // 2. P1-04: AcidModelStore.captureActiveModelSnapshot consistency & empty state
+            InMemoryPrefs modelPrefs = new InMemoryPrefs();
+            AcidModelStore modelStore = new AcidModelStore(modelPrefs);
+            for (AcidModelStore.ConfiguredProvider seeded : modelStore.getProviders()) {
+                modelStore.deleteProvider(seeded.id);
+            }
+            assertEquals(null, modelStore.captureActiveModelSnapshot(),
+                "captureActiveModelSnapshot returns null when no provider/model is configured");
+
+            AcidModelStore.ConfiguredProvider p1 = new AcidModelStore.ConfiguredProvider(
+                "prov_a", "Provider A", true, "https://api.example.test/v1", "sk-initial"
+            );
+            p1.models.add(new AcidModelStore.ModelEntry("model-1", "Model 1"));
+            modelStore.upsertProvider(p1);
+            modelStore.selectModel("prov_a", "model-1", AcidModelStore.EFFORT_HIGH);
+            AcidModelStore.ActiveModelSnapshot snap1 = modelStore.captureActiveModelSnapshot();
+            assertTrue(snap1 != null, "captureActiveModelSnapshot returns snapshot when configured");
+            assertEquals("prov_a", snap1.providerId, "snapshot providerId");
+            assertEquals("Provider A", snap1.providerDisplayName, "snapshot providerDisplayName");
+            assertEquals("https://api.example.test/v1", snap1.baseUrl, "snapshot baseUrl");
+            assertEquals("sk-initial", snap1.apiKey, "snapshot apiKey");
+            assertEquals("model-1", snap1.modelId, "snapshot modelId");
+            assertEquals("Model 1", snap1.modelName, "snapshot modelName");
+            assertEquals(AcidModelStore.EFFORT_HIGH, snap1.reasoningEffort, "snapshot reasoningEffort");
+
+            AcidModelStore.ConfiguredProvider p2 = new AcidModelStore.ConfiguredProvider(
+                "prov_b", "Provider B", true, "https://other.example.test/v1", "sk-second"
+            );
+            p2.models.add(new AcidModelStore.ModelEntry("model-2", "Model 2"));
+            modelStore.upsertProvider(p2);
+            modelStore.selectModel("prov_b", "model-2", AcidModelStore.EFFORT_LOW);
+            assertEquals("prov_a", snap1.providerId, "prior snapshot stays immutable after provider switch");
+            assertEquals("sk-initial", snap1.apiKey, "prior snapshot apiKey stays immutable");
+            assertEquals("model-1", snap1.modelId, "prior snapshot modelId stays immutable");
+
+            // 3. P1-07: BrowserDataStore.getOrCreateMcpToken refuses to overwrite unreadable enc:v1: ciphertext
+            String unreadableCipher = AcidSecretCipher.PREFIX_V1 + "AAAA";
+            InMemoryPrefs mcpPrefs = new InMemoryPrefs();
+            mcpPrefs.edit().putString(AcidSettings.MCP_AUTH_TOKEN.prefKey, unreadableCipher).apply();
+            AcidSecretCipher.setKeyProviderForTest(new AcidSecretCipher.KeyProvider() {
+                @Override public javax.crypto.SecretKey getOrCreateKey() { return null; }
+            });
+            try {
+                BrowserDataStore mcpStore = new BrowserDataStore(
+                    mcpPrefs,
+                    new InMemoryPrefs(),
+                    new File(tmpRoot, "mcp_settings.json"),
+                    new File(tmpRoot, "mcp_bookmarks.json"),
+                    new File(tmpRoot, "mcp_history.json")
+                );
+                assertEquals("", mcpStore.getOrCreateMcpToken(),
+                    "getOrCreateMcpToken returns empty when existing enc:v1: token cannot be decrypted");
+                assertEquals(unreadableCipher, mcpPrefs.getString(AcidSettings.MCP_AUTH_TOKEN.prefKey, ""),
+                    "getOrCreateMcpToken preserves unreadable enc:v1: ciphertext untouched");
+            } finally {
+                AcidSecretCipher.resetForTest();
+            }
+
+            // 4. P1-19: BookmarkRepository corrupt JSON fail-closed guard & explicit recovery
+            InMemoryPrefs bmPrefs = new InMemoryPrefs();
+            String corruptRaw = "{corrupt-bookmarks-json";
+            bmPrefs.edit().putString(BookmarkRepository.PREF_BOOKMARKS, corruptRaw).apply();
+            File bmFile = new File(tmpRoot, "bookmarks.json");
+            AcidIo.writeFileUtf8Safe(bmFile, "[{\"title\":\"Backup\",\"url\":\"https://backup.test/\"}]");
+            BookmarkRepository bmRepo = new BookmarkRepository(null, bmPrefs, bmFile);
+            assertTrue(bmRepo.loadBookmarks().isEmpty(), "corrupt bookmark store returns empty list");
+            assertTrue(bmRepo.isStoreCorrupted(), "corrupt bookmark JSON sets isStoreCorrupted()==true");
+
+            bmRepo.addBookmark("New", "https://new.test/");
+            BookmarkRepository.ImportSummary imp = bmRepo.importBookmarks(
+                Collections.singletonList(new BrowserDataStore.EntryItem("Imp", "https://imp.test/"))
+            );
+            assertEquals(Integer.valueOf(0), Integer.valueOf(imp.addedCount), "importBookmarks refused while corrupted");
+            bmRepo.removeBookmark(0);
+            assertTrue(!bmRepo.saveBookmarksToJsonFile(), "saveBookmarksToJsonFile refused while corrupted");
+            assertEquals(corruptRaw, bmPrefs.getString(BookmarkRepository.PREF_BOOKMARKS, ""),
+                "corrupt raw bookmarks pref preserved after blocked mutations");
+            assertTrue(AcidIo.readFileUtf8(bmFile).contains("Backup"),
+                "bookmarks.json preserved after blocked mutations");
+
+            // Explicit saveBookmarks clears corruption flag
+            bmRepo.saveBookmarks(Collections.singletonList(new BrowserDataStore.EntryItem("Saved", "https://saved.test/")), true);
+            assertTrue(!bmRepo.isStoreCorrupted(), "explicit saveBookmarks clears isStoreCorrupted()");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(bmRepo.loadBookmarks().size()), "bookmarks readable after save recovery");
+
+            // Corrupt again, then recover via reloadBookmarksFromJsonFile
+            bmPrefs.edit().putString(BookmarkRepository.PREF_BOOKMARKS, "{corrupt-again").apply();
+            bmRepo.addBookmark("Blocked2", "https://blocked2.test/");
+            assertTrue(bmRepo.isStoreCorrupted(), "isStoreCorrupted() set again on reload of corrupt pref");
+            assertTrue(bmRepo.reloadBookmarksFromJsonFile(true), "reloadBookmarksFromJsonFile succeeds on valid file");
+            assertTrue(!bmRepo.isStoreCorrupted(), "reloadBookmarksFromJsonFile clears isStoreCorrupted()");
+            assertEquals("Saved", bmRepo.loadBookmarks().get(0).title, "reloaded bookmark intact");
+
+            // 5. P1-21: AcidAgentLoop submit/steer/resume return false on invalid input, no model, or missing API key
+            AcidSessionStore fakeSessStore = (AcidSessionStore) allocateWithoutCtor(AcidSessionStore.class);
+            AcidSessionStore.AgentSession dummySession = new AcidSessionStore.AgentSession();
+            dummySession.id = "s_test_b1";
+            setFieldValue(fakeSessStore, AcidSessionStore.class, "mActiveSession", dummySession);
+            setFieldValue(fakeSessStore, AcidSessionStore.class, "mSessionsDir", new File(tmpRoot, "sessions"));
+            setFieldValue(fakeSessStore, AcidSessionStore.class, "mDiskLock", new Object());
+            setFieldValue(fakeSessStore, AcidSessionStore.class, "mDeletedSessionIds",
+                new HashSet<String>(Collections.singletonList("s_test_b1")));
+            setFieldValue(fakeSessStore, AcidSessionStore.class, "mLatestSaveRevision",
+                new java.util.concurrent.ConcurrentHashMap<String, Long>());
+            BrowserController loopCtrl = (BrowserController) allocateWithoutCtor(BrowserController.class);
+            setFieldValue(loopCtrl, BrowserController.class, "mAgentBoundTabId", 1);
+
+            AcidAgentLoop loop = (AcidAgentLoop) allocateWithoutCtor(AcidAgentLoop.class);
+            setFieldValue(loop, AcidAgentLoop.class, "mController", loopCtrl);
+            setFieldValue(loop, AcidAgentLoop.class, "mSandboxTools", tools);
+            setFieldValue(loop, AcidAgentLoop.class, "mSessionStore", fakeSessStore);
+            AcidModelStore emptyLoopModel = new AcidModelStore(new InMemoryPrefs());
+            for (AcidModelStore.ConfiguredProvider seeded : emptyLoopModel.getProviders()) {
+                emptyLoopModel.deleteProvider(seeded.id);
+            }
+            setFieldValue(loop, AcidAgentLoop.class, "mModelStore", emptyLoopModel);
+            setFieldValue(loop, AcidAgentLoop.class, "mRunning", false);
+            setFieldValue(loop, AcidAgentLoop.class, "mPausedForTakeover", false);
+            setFieldValue(loop, AcidAgentLoop.class, "mWorkerLock", new Object());
+            setFieldValue(loop, AcidAgentLoop.class, "mActiveWorkers", new HashSet<Thread>());
+            setFieldValue(loop, AcidAgentLoop.class, "mRunGeneration", new AtomicInteger(0));
+
+            assertTrue(!loop.submitUserTask("   ", null), "submitUserTask returns false on blank input");
+            assertTrue(!loop.steerOrSubmitUserTask("", null), "steerOrSubmitUserTask returns false on empty input");
+            assertTrue(!loop.resumeFromTakeover(), "resumeFromTakeover returns false when not paused for takeover");
+            assertTrue(!loop.submitUserTask("hello", null), "submitUserTask returns false with no active model");
+            assertTrue(!loop.steerOrSubmitUserTask("hello", null), "steerOrSubmitUserTask returns false with no active model");
+
+            setFieldValue(loop, AcidAgentLoop.class, "mPausedForTakeover", true);
+            assertTrue(!loop.resumeFromTakeover(), "resumeFromTakeover returns false with no active model");
+
+            AcidModelStore.ConfiguredProvider noKeyProv = new AcidModelStore.ConfiguredProvider(
+                "nokey", "NoKey", true, "https://remote.example.test/v1", ""
+            );
+            noKeyProv.models.add(new AcidModelStore.ModelEntry("m", "M"));
+            emptyLoopModel.upsertProvider(noKeyProv);
+            emptyLoopModel.selectModel("nokey", "m", AcidModelStore.EFFORT_DEFAULT);
+            setFieldValue(loop, AcidAgentLoop.class, "mPausedForTakeover", false);
+            assertTrue(!loop.submitUserTask("hello", null), "submitUserTask returns false when non-loopback provider has no API key");
+            assertTrue(!loop.steerOrSubmitUserTask("hello", null), "steerOrSubmitUserTask returns false when non-loopback provider has no API key");
+            setFieldValue(loop, AcidAgentLoop.class, "mPausedForTakeover", true);
+            assertTrue(!loop.resumeFromTakeover("continue", null), "resumeFromTakeover returns false when non-loopback provider has no API key");
+
+            // 6. P1-22: discoverModelsAsync returns cancellable Handle + static lifecycle guard verification
+            final AtomicInteger discoverCallbacks = new AtomicInteger(0);
+            AcidAsync.Handle discoverHandle = AcidModelStore.discoverModelsAsync(
+                "http://127.0.0.1:1/v1",
+                "sk-test",
+                new AcidModelStore.ModelDiscoveryCallback() {
+                    @Override public void onModelsDiscovered(List<AcidModelStore.ModelEntry> models) {
+                        discoverCallbacks.incrementAndGet();
+                    }
+                    @Override public void onDiscoveryFailed(String errorMsg) {
+                        discoverCallbacks.incrementAndGet();
+                    }
+                }
+            );
+            assertTrue(discoverHandle != null, "discoverModelsAsync returns non-null AcidAsync.Handle");
+            discoverHandle.cancel();
+            assertTrue(discoverHandle.isCancelled(), "discoverHandle.isCancelled() is true after cancel()");
+            Thread.sleep(60L);
+            assertEquals(Integer.valueOf(0), Integer.valueOf(discoverCallbacks.get()),
+                "cancelled discoverModelsAsync handle suppresses callback");
+
+            String usSheetSrc = AcidIo.readFileUtf8(new File("src/com/acid/browser/UserscriptSheet.java"));
+            assertTrue(usSheetSrc.contains("mUpdateCheckHandle") && usSheetSrc.contains("mRemoteInstallHandle"),
+                "UserscriptSheet tracks update check and remote install handles");
+            assertTrue(usSheetSrc.contains("public void dismiss()") && usSheetSrc.contains("cancelUpdateCheck()"),
+                "UserscriptSheet dismiss cancels update check");
+            assertTrue(usSheetSrc.contains("cancelRemoteInstall()"),
+                "UserscriptSheet cancels remote install on detach/restart");
+            assertTrue(usSheetSrc.contains("isHostActivityAlive()"),
+                "UserscriptSheet checks isHostActivityAlive() in async callbacks");
+
+            String mpSheetSrc = AcidIo.readFileUtf8(new File("src/com/acid/browser/ModelProviderConfigSheet.java"));
+            assertTrue(mpSheetSrc.contains("mTestConnHandle") && mpSheetSrc.contains("mDiscoverModelsHandle")
+                    && mpSheetSrc.contains("mRenderGen"),
+                "ModelProviderConfigSheet tracks request handles and render generation");
+            assertTrue(mpSheetSrc.contains("isHostActivityAlive()") && mpSheetSrc.contains("modelsListBox.isAttachedToWindow()"),
+                "ModelProviderConfigSheet checks host liveness and modelsListBox attachment");
+            assertTrue(mpSheetSrc.contains("cancelPendingRequests()"),
+                "ModelProviderConfigSheet cancels pending requests on lifecycle transitions");
+
+            // 7. P1-16: UserscriptStorage read-only guard and sync write failure rollback
+            File roDir = new File(tmpRoot, "us_ro");
+            roDir.mkdirs();
+            AcidIo.writeFileUtf8Safe(new File(roDir, "userscript_storage.json"), "{corrupt-storage");
+            UserscriptStorage roStorage = new UserscriptStorage(roDir);
+            assertTrue(roStorage.isLoadFailedReadOnly(), "corrupt storage enters read-only guard");
+            assertTrue(!roStorage.setValue("s1", "k", "v", false), "setValue returns false in read-only guard");
+            assertTrue(!roStorage.deleteValue("s1", "k", false), "deleteValue returns false in read-only guard");
+            roStorage.clear("s1");
+            assertEquals("{corrupt-storage", AcidIo.readFileUtf8(new File(roDir, "userscript_storage.json")),
+                "read-only guard preserves corrupt userscript_storage.json untouched");
+
+            File wfDir = new File(tmpRoot, "us_wf");
+            wfDir.mkdirs();
+            UserscriptStorage wfStorage = new UserscriptStorage(wfDir);
+            assertTrue(wfStorage.setValue("s1", "k", "initial", false), "initial sync setValue succeeds");
+            java.lang.reflect.Field lastVerifiedField = UserscriptStorage.class.getDeclaredField("mLastVerifiedBytes");
+            lastVerifiedField.setAccessible(true);
+            long verifiedBeforeFail = lastVerifiedField.getLong(wfStorage);
+            // Replace parent directory with a regular file to force writeFileUtf8Safe failure (even as root)
+            File storageFile = new File(wfDir, "userscript_storage.json");
+            assertTrue(storageFile.delete(), "removed storage file");
+            assertTrue(wfDir.delete(), "removed storage parent dir");
+            assertTrue(wfDir.createNewFile(), "replaced storage parent dir with regular file to force write failure");
+            assertTrue(!wfStorage.setValue("s1", "k", "should-fail-and-rollback-longer-value", false),
+                "sync setValue returns false when disk write fails");
+            assertEquals("initial", wfStorage.getValue("s1", "k", null),
+                "failed sync setValue rolls back in-memory value");
+            assertEquals(Long.valueOf(verifiedBeforeFail), Long.valueOf(lastVerifiedField.getLong(wfStorage)),
+                "failed sync setValue does not advance mLastVerifiedBytes");
+
+            final AtomicInteger sinkCalls = new AtomicInteger(0);
+            UserscriptNativeBridge.ValueChangeSink sink = new UserscriptNativeBridge.ValueChangeSink() {
+                @Override public void onValueChanged(UserscriptNativeBridge b, String scriptId, String name, Object oldVal, Object newVal) {
+                    sinkCalls.incrementAndGet();
+                }
+            };
+            String roToken = "tok-ro-check-1234";
+            UserscriptNativeBridge roBridge = new UserscriptNativeBridge(null, roStorage, null, roToken)
+                .configure(null, null, null, sink);
+            String bridgeRes = roBridge.call("setValue", "s1", roToken, "{\"name\":\"k\",\"value\":\"v\"}");
+            assertEquals("false", bridgeRes, "UserscriptNativeBridge returns \"false\" when setValue fails");
+            assertEquals(Integer.valueOf(0), Integer.valueOf(sinkCalls.get()),
+                "UserscriptNativeBridge does not emit value change when setValue fails");
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(tmpRoot);
         }
     }
 }

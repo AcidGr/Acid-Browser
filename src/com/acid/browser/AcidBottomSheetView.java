@@ -1,8 +1,11 @@
 package com.acid.browser;
 
+import android.app.Activity;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
@@ -727,6 +730,28 @@ public class AcidBottomSheetView extends FrameLayout implements AcidOverlay {
     // =====================================================================
     // AcidOverlay Lifecycle
     // =====================================================================
+
+    protected boolean isHostActivityAlive() {
+        Context ctx = getContext();
+        while (ctx instanceof ContextWrapper) {
+            if (ctx instanceof Activity) {
+                Activity activity = (Activity) ctx;
+                if (activity.isFinishing()) {
+                    return false;
+                }
+                if (Build.VERSION.SDK_INT >= 17 && activity.isDestroyed()) {
+                    return false;
+                }
+                return true;
+            }
+            Context base = ((ContextWrapper) ctx).getBaseContext();
+            if (base == ctx) {
+                break;
+            }
+            ctx = base;
+        }
+        return true;
+    }
 
     @Override
     public boolean isShowing() {

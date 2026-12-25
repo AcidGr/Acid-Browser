@@ -45,6 +45,8 @@ public class UserscriptSheet extends AcidBottomSheetView {
     private final UserscriptManager mManager;
     private final OnScriptActionListener mActionListener;
     private AcidAsync.Handle mSyncHandle = null;
+    private AcidAsync.Handle mUpdateCheckHandle = null;
+    private AcidAsync.Handle mRemoteInstallHandle = null;
 
     public UserscriptSheet(
         Context context,
@@ -58,8 +60,16 @@ public class UserscriptSheet extends AcidBottomSheetView {
     }
 
     @Override
+    public void dismiss() {
+        cancelUpdateCheck();
+        super.dismiss();
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
         cancelDiskSync();
+        cancelUpdateCheck();
+        cancelRemoteInstall();
         super.onDetachedFromWindow();
     }
 
@@ -70,8 +80,23 @@ public class UserscriptSheet extends AcidBottomSheetView {
         }
     }
 
+    private void cancelUpdateCheck() {
+        if (mUpdateCheckHandle != null) {
+            mUpdateCheckHandle.cancel();
+            mUpdateCheckHandle = null;
+        }
+    }
+
+    private void cancelRemoteInstall() {
+        if (mRemoteInstallHandle != null) {
+            mRemoteInstallHandle.cancel();
+            mRemoteInstallHandle = null;
+        }
+    }
+
     @Override
     protected void onResetToRootPage() {
+        cancelUpdateCheck();
         setRootPage(buildScriptsListPage());
     }
 
@@ -628,8 +653,10 @@ public class UserscriptSheet extends AcidBottomSheetView {
             AcidFeedback.warn(ctx, "该脚本未声明 @updateURL / @downloadURL");
             return;
         }
+        cancelUpdateCheck();
         AcidFeedback.info(ctx, "正在检查更新...");
-        AcidAsync.run(new AcidAsync.Task<UserscriptManager.UpdateInfo>() {
+        final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
+        handleRef[0] = AcidAsync.run(new AcidAsync.Task<UserscriptManager.UpdateInfo>() {
             @Override
             public UserscriptManager.UpdateInfo execute() {
                 return mManager.checkForUpdate(meta);
@@ -637,6 +664,10 @@ public class UserscriptSheet extends AcidBottomSheetView {
         }, new AcidAsync.Callback<UserscriptManager.UpdateInfo>() {
             @Override
             public void onSuccess(final UserscriptManager.UpdateInfo info) {
+                if (mUpdateCheckHandle == handleRef[0]) {
+                    mUpdateCheckHandle = null;
+                }
+                if (!isHostActivityAlive() || !isAttachedToWindow() || !isShowing()) return;
                 if (info == null) {
                     AcidFeedback.warn(ctx, "检查更新失败，请检查网络或更新源");
                     return;
@@ -668,9 +699,14 @@ public class UserscriptSheet extends AcidBottomSheetView {
 
             @Override
             public void onError(Exception error) {
+                if (mUpdateCheckHandle == handleRef[0]) {
+                    mUpdateCheckHandle = null;
+                }
+                if (!isHostActivityAlive() || !isAttachedToWindow() || !isShowing()) return;
                 AcidFeedback.error(ctx, "检查更新失败");
             }
         });
+        mUpdateCheckHandle = handleRef[0];
     }
 
     private void confirmDelete(final UserscriptMeta meta) {
@@ -741,8 +777,10 @@ public class UserscriptSheet extends AcidBottomSheetView {
     public void requestInstallFromUrl(final String url, final String fileName) {
         final Context ctx = getContext();
         String label = (fileName != null && !fileName.trim().isEmpty()) ? fileName : url;
+        cancelRemoteInstall();
         AcidFeedback.info(ctx, "正在拉取脚本: " + label + "...");
-        AcidAsync.run(new AcidAsync.Task<String>() {
+        final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
+        handleRef[0] = AcidAsync.run(new AcidAsync.Task<String>() {
             @Override
             public String execute() throws Exception {
                 return AcidHttp.fetchText(url, 8000, 12000, UserscriptManager.MAX_SCRIPT_BYTES);
@@ -750,6 +788,10 @@ public class UserscriptSheet extends AcidBottomSheetView {
         }, new AcidAsync.Callback<String>() {
             @Override
             public void onSuccess(String scriptContent) {
+                if (mRemoteInstallHandle == handleRef[0]) {
+                    mRemoteInstallHandle = null;
+                }
+                if (!isHostActivityAlive()) return;
                 if (scriptContent == null || scriptContent.trim().isEmpty()) {
                     AcidFeedback.warn(ctx, "获取脚本失败，内容为空");
                     return;
@@ -762,9 +804,14 @@ public class UserscriptSheet extends AcidBottomSheetView {
 
             @Override
             public void onError(Exception error) {
+                if (mRemoteInstallHandle == handleRef[0]) {
+                    mRemoteInstallHandle = null;
+                }
+                if (!isHostActivityAlive()) return;
                 AcidFeedback.error(ctx, "获取脚本失败，请检查网络连接");
             }
         });
+        mRemoteInstallHandle = handleRef[0];
     }
 
     public void showInstallConfirmDialog(

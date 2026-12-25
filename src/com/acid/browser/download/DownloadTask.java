@@ -1,6 +1,7 @@
 package com.acid.browser.download;
 
 import com.acid.browser.AcidIo;
+import com.acid.browser.AcidJson;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -496,16 +497,16 @@ public class DownloadTask {
                 JSONObject root = new JSONObject(json);
 
                 // Strict URL validation: Verify this checkpoint belongs to the exact same URL
-                String savedUrl = root.optString("url", "");
+                String savedUrl = AcidJson.optString(root, "url", "");
                 if (savedUrl.isEmpty() || !savedUrl.equals(this.url)) {
                     return false;
                 }
 
-                this.finalUrl = root.optString("finalUrl", this.url);
+                this.finalUrl = AcidJson.optString(root, "finalUrl", this.url);
                 this.contentLength = root.optLong("contentLength", -1);
                 this.supportsRange = root.optBoolean("supportsRange", false);
-                this.eTag = root.has("etag") ? root.optString("etag", null) : null;
-                this.lastModified = root.has("lastModified") ? root.optString("lastModified", null) : null;
+                this.eTag = AcidJson.optString(root, "etag", null);
+                this.lastModified = AcidJson.optString(root, "lastModified", null);
 
                 JSONArray chunkArr = root.optJSONArray("chunks");
                 if (chunkArr != null && chunkArr.length() > 0) {

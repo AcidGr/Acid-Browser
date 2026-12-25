@@ -305,13 +305,6 @@ public final class AcidLocale {
                 return "Provider [" + pName + "] has no API Key configured! Please set it in [Menu -> Model Configuration] or switch to another configured model.";
             }
         }
-        if (s.startsWith("已达到单次任务最大自主执行步数上限 (")) {
-            int close = s.indexOf(" 步)", 19);
-            if (close >= 19) {
-                String steps = s.substring(19, close);
-                return "Reached maximum autonomous step limit (" + steps + " steps). Agent paused to prevent infinite loops. Send a new message to continue.";
-            }
-        }
         if (s.startsWith("请求异常: ")) {
             return "Request error: " + s.substring(6);
         }
