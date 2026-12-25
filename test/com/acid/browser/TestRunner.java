@@ -337,6 +337,11 @@ public final class TestRunner {
             @Override public void execute() throws Exception { testTier1AndTier2PerfFixes(); }
         });
 
+        // 53. Model Discovery Client, Preset Metadata & Selection Picker Refactor
+        run("53. Model Discovery Refactor: Alphabetical Metadata Presets, Multi-Format Parsing, /v1/models Fallback, Chat Filter & Delta Selection", new TestCase() {
+            @Override public void execute() throws Exception { testModelDiscoveryAndSelectionRefactor(); }
+        });
+
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
         System.exit(sFailed > 0 ? 1 : 0);
     }
@@ -2310,18 +2315,30 @@ public final class TestRunner {
         }
         assertTrue(blocked10Net, "REMOTE_FETCH_VALIDATOR blocks 10.0.0.1/admin");
 
-        // 10. AcidModelStore preset upgrade merges missing built-ins without wiping user models
-        AcidModelStore.CatalogProviderPreset dsPreset = AcidModelStore.findBuiltinPreset("deepseek");
-        assertTrue(dsPreset != null, "deepseek builtin preset exists");
-        AcidModelStore.ConfiguredProvider dsProvider = new AcidModelStore.ConfiguredProvider(
-            "deepseek", "DeepSeek", false, "https://api.deepseek.com/v1", "sk-test");
-        dsProvider.models.add(new AcidModelStore.ModelEntry("custom-ds-user", "Custom User Model"));
-        int beforePresetSize = dsPreset.defaultModels.size();
-        AcidModelStore.mergeBuiltinCatalogPreset(dsProvider, dsPreset);
-        assertTrue(dsProvider.findModel("custom-ds-user") != null, "user custom model preserved across preset upgrade");
-        assertTrue(dsProvider.findModel("deepseek-flash") != null, "missing builtin model merged into provider");
-        AcidModelStore.mergeBuiltinCatalogPreset(dsProvider, dsPreset);
-        assertTrue(dsProvider.models.size() == beforePresetSize + 1, "idempotent preset merge avoids duplicates");
+        // 10. AcidModelStore built-in provider catalog contains sorted metadata only (no hardcoded models) & fresh store starts empty
+        List<AcidModelStore.CatalogProviderPreset> presets = AcidModelStore.getBuiltinCatalogPresets();
+        List<String> presetIds = new ArrayList<String>();
+        for (int i = 0; i < presets.size(); i++) {
+            presetIds.add(presets.get(i).id);
+            if (i > 0) {
+                assertTrue(
+                    presets.get(i - 1).sortKey.compareToIgnoreCase(presets.get(i).sortKey) <= 0,
+                    "builtin presets sorted alphabetically by sortKey: "
+                        + presets.get(i - 1).sortKey + " <= " + presets.get(i).sortKey
+                );
+            }
+        }
+        String[] expectedPresetIds = new String[]{
+            "deepseek", "zhipu-glm", "zhipu-glm-coding", "qwen-cn", "moonshotai-cn",
+            "minimax-cn", "xiaomi", "siliconflow", "volcengine-ark", "openai",
+            "gemini", "openrouter", "xai", "ollama"
+        };
+        for (String expectedId : expectedPresetIds) {
+            assertTrue(presetIds.contains(expectedId), "builtin preset exists: " + expectedId);
+        }
+        AcidModelStore freshStore = new AcidModelStore(new InMemoryPrefs());
+        assertTrue(freshStore.getProviders().isEmpty(), "fresh AcidModelStore starts empty without seeding preset models");
+        assertEquals(null, freshStore.captureActiveModelSnapshot(), "fresh AcidModelStore has null active model snapshot");
         AcidModelStore.ConfiguredProvider localV6 = new AcidModelStore.ConfiguredProvider(
             "custom-local", "Local IPv6", true, "http://[::1]:11434/v1", "");
         assertTrue(localV6.hasApiKey(), "loopback IPv6 endpoint does not require API key");
@@ -2432,16 +2449,17 @@ public final class TestRunner {
     // =========================================================================
 
     private static void testPostAudit2Regressions() throws Exception {
-        // 1. AcidModelStore preserves non-DeepSeek provider & custom selection across catalog upgrade
-        InMemoryPrefs seedPrefs = new InMemoryPrefs();
-        new AcidModelStore(seedPrefs);
-        String seededJson = seedPrefs.getString("configured_providers_json", "[]");
-
+        // 1. AcidModelStore preserves legacy persisted providers/models/selection without injecting presets
+        AcidModelStore.CatalogProviderPreset dsPreset = AcidModelStore.findBuiltinPreset("deepseek");
+        AcidModelStore.ConfiguredProvider dsLegacy = new AcidModelStore.ConfiguredProvider(
+            dsPreset.id, dsPreset.displayName, false, dsPreset.defaultBaseUrl, "sk-ds-legacy");
+        dsLegacy.models.add(new AcidModelStore.ModelEntry("user-only-ds", "User Only DS"));
         AcidModelStore.CatalogProviderPreset kimiPreset = AcidModelStore.findBuiltinPreset("moonshotai-cn");
         AcidModelStore.ConfiguredProvider kimiProv = new AcidModelStore.ConfiguredProvider(
             kimiPreset.id, kimiPreset.displayName, false, kimiPreset.defaultBaseUrl, "sk-kimi-test");
         kimiProv.models.add(new AcidModelStore.ModelEntry("kimi-k3", "Kimi K3"));
-        JSONArray upgradeArr = new JSONArray(seededJson);
+        JSONArray upgradeArr = new JSONArray();
+        upgradeArr.put(dsLegacy.toJson());
         upgradeArr.put(kimiProv.toJson());
 
         InMemoryPrefs upgradePrefs = new InMemoryPrefs();
@@ -2453,14 +2471,19 @@ public final class TestRunner {
             .putInt("catalog_version", 1)
             .apply();
         AcidModelStore upgradedKimi = new AcidModelStore(upgradePrefs);
+        assertEquals(Integer.valueOf(1), Integer.valueOf(upgradedKimi.getProvider("deepseek").models.size()),
+            "Legacy provider does not receive injected preset models");
+        assertEquals("user-only-ds", upgradedKimi.getProvider("deepseek").models.get(0).id,
+            "Legacy user model preserved intact");
         assertEquals("moonshotai-cn", upgradedKimi.getActiveProvider().id,
-            "Catalog upgrade preserves selected non-DeepSeek built-in provider");
+            "Legacy load preserves selected non-DeepSeek built-in provider");
         assertEquals("kimi-k3", upgradedKimi.getActiveModel().id,
-            "Catalog upgrade preserves selected non-DeepSeek model instead of resetting to deepseek-flash");
+            "Legacy load preserves selected non-DeepSeek model instead of resetting to deepseek-flash");
         assertEquals("high", upgradedKimi.getSelectedReasoningEffort(),
-            "Catalog upgrade preserves selected reasoning effort");
+            "Legacy load preserves selected reasoning effort");
 
-        JSONArray withCustomArr = new JSONArray(seededJson);
+        JSONArray withCustomArr = new JSONArray();
+        withCustomArr.put(dsLegacy.toJson());
         AcidModelStore.ConfiguredProvider customProv = new AcidModelStore.ConfiguredProvider(
             "custom_qwen_test", "Local Qwen", true, "http://127.0.0.1:11434/v1", "");
         customProv.models.add(new AcidModelStore.ModelEntry("qwen3-coder", "Qwen3 Coder"));
@@ -2475,9 +2498,9 @@ public final class TestRunner {
             .apply();
         AcidModelStore upgradedCustom = new AcidModelStore(customUpgradePrefs);
         assertEquals("custom_qwen_test", upgradedCustom.getActiveProvider().id,
-            "Catalog upgrade preserves selected custom provider");
+            "Legacy load preserves selected custom provider");
         assertEquals("qwen3-coder", upgradedCustom.getActiveModel().id,
-            "Catalog upgrade preserves selected custom model");
+            "Legacy load preserves selected custom model");
 
         // 2. BookmarkRepository & HistoryRepository PENDING_SYNC guard vs forceOverwritePending
         File repoDir = File.createTempFile("acid_r2_repo_", "_dir");
@@ -2965,7 +2988,7 @@ public final class TestRunner {
             try { favServer.close(); } catch (Exception ignored) {}
         }
 
-        // 3. AcidModelStore.discoverModelsAsync uses AcidHttp redirects safely & invokes callback cleanly
+        // 3. ModelDiscoveryClient.discoverAsync uses AcidHttp redirects safely & invokes callback cleanly
         final ServerSocket modelServer = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
         final int modelPort = modelServer.getLocalPort();
         final String[] capturedModelAuth = new String[1];
@@ -3012,8 +3035,8 @@ public final class TestRunner {
             final CountDownLatch okLatch = new CountDownLatch(1);
             final List<AcidModelStore.ModelEntry> discovered = new ArrayList<AcidModelStore.ModelEntry>();
             final String[] okErr = new String[1];
-            AcidModelStore.discoverModelsAsync("http://127.0.0.1:" + modelPort + "/v1", "test-key",
-                new AcidModelStore.ModelDiscoveryCallback() {
+            ModelDiscoveryClient.discoverAsync("http://127.0.0.1:" + modelPort + "/v1", "test-key",
+                new ModelDiscoveryClient.Callback() {
                     @Override public void onModelsDiscovered(List<AcidModelStore.ModelEntry> models) {
                         if (models != null) discovered.addAll(models);
                         okLatch.countDown();
@@ -3023,16 +3046,16 @@ public final class TestRunner {
                         okLatch.countDown();
                     }
                 });
-            assertTrue(okLatch.await(5, TimeUnit.SECONDS), "discoverModelsAsync completes within timeout");
-            assertTrue(okErr[0] == null, "discoverModelsAsync succeeds after same-origin redirect: " + okErr[0]);
+            assertTrue(okLatch.await(5, TimeUnit.SECONDS), "discoverAsync completes within timeout");
+            assertTrue(okErr[0] == null, "discoverAsync succeeds after same-origin redirect: " + okErr[0]);
             assertEquals(Integer.valueOf(1), Integer.valueOf(discovered.size()), "Discovers 1 model");
             assertEquals("m1", discovered.get(0).id, "Discovered model id matches m1");
             assertEquals("Bearer test-key", capturedModelAuth[0], "Same-origin redirect preserves Authorization header");
 
             final CountDownLatch failLatch = new CountDownLatch(1);
             final String[] evilErr = new String[1];
-            AcidModelStore.discoverModelsAsync("http://127.0.0.1:" + modelPort + "/evil", "test-key",
-                new AcidModelStore.ModelDiscoveryCallback() {
+            ModelDiscoveryClient.discoverAsync("http://127.0.0.1:" + modelPort + "/evil", "test-key",
+                new ModelDiscoveryClient.Callback() {
                     @Override public void onModelsDiscovered(List<AcidModelStore.ModelEntry> models) {
                         failLatch.countDown();
                     }
@@ -9963,12 +9986,12 @@ public final class TestRunner {
             setFieldValue(loop, AcidAgentLoop.class, "mPausedForTakeover", true);
             assertTrue(!loop.resumeFromTakeover("continue", null), "resumeFromTakeover returns false when non-loopback provider has no API key");
 
-            // 6. P1-22: discoverModelsAsync returns cancellable Handle + static lifecycle guard verification
+            // 6. P1-22: ModelDiscoveryClient.discoverAsync returns cancellable Handle + static lifecycle guard verification
             final AtomicInteger discoverCallbacks = new AtomicInteger(0);
-            AcidAsync.Handle discoverHandle = AcidModelStore.discoverModelsAsync(
+            AcidAsync.Handle discoverHandle = ModelDiscoveryClient.discoverAsync(
                 "http://127.0.0.1:1/v1",
                 "sk-test",
-                new AcidModelStore.ModelDiscoveryCallback() {
+                new ModelDiscoveryClient.Callback() {
                     @Override public void onModelsDiscovered(List<AcidModelStore.ModelEntry> models) {
                         discoverCallbacks.incrementAndGet();
                     }
@@ -9977,12 +10000,12 @@ public final class TestRunner {
                     }
                 }
             );
-            assertTrue(discoverHandle != null, "discoverModelsAsync returns non-null AcidAsync.Handle");
+            assertTrue(discoverHandle != null, "discoverAsync returns non-null AcidAsync.Handle");
             discoverHandle.cancel();
             assertTrue(discoverHandle.isCancelled(), "discoverHandle.isCancelled() is true after cancel()");
             Thread.sleep(60L);
             assertEquals(Integer.valueOf(0), Integer.valueOf(discoverCallbacks.get()),
-                "cancelled discoverModelsAsync handle suppresses callback");
+                "cancelled discoverAsync handle suppresses callback");
 
             String usSheetSrc = AcidIo.readFileUtf8(new File("src/com/acid/browser/UserscriptSheet.java"));
             assertTrue(usSheetSrc.contains("mUpdateCheckHandle") && usSheetSrc.contains("mRemoteInstallHandle"),
@@ -10330,6 +10353,215 @@ public final class TestRunner {
                 "AcidTheme provides conditional bringToFrontIfNeeded");
         } finally {
             SkillStorageVault.deleteRecursiveSafe(tmpRoot);
+        }
+    }
+
+    private static void testModelDiscoveryAndSelectionRefactor() throws Exception {
+        // 1. ModelDiscoveryClient.parseModelsResponse across formats + deduplication
+        List<AcidModelStore.ModelEntry> openAi = ModelDiscoveryClient.parseModelsResponse(
+            "{\"object\":\"list\",\"data\":["
+            + "{\"id\":\"gpt-5\",\"name\":\"GPT 5\"},"
+            + "{\"id\":\"gpt-5\",\"name\":\"Duplicate GPT 5\"},"
+            + "{\"id\":\"claude-sonnet\",\"display_name\":\"Claude Sonnet\"}"
+            + "]}"
+        );
+        assertEquals(Integer.valueOf(2), Integer.valueOf(openAi.size()), "OpenAI data array deduplicates duplicate IDs");
+        assertEquals("gpt-5", openAi.get(0).id, "OpenAI first id");
+        assertEquals("GPT 5", openAi.get(0).name, "OpenAI first name");
+        assertEquals("claude-sonnet", openAi.get(1).id, "OpenAI display_name id");
+        assertEquals("Claude Sonnet", openAi.get(1).name, "OpenAI display_name");
+
+        List<AcidModelStore.ModelEntry> gemini = ModelDiscoveryClient.parseModelsResponse(
+            "{\"models\":[{\"name\":\"models/gemini-2.5-flash\",\"displayName\":\"Gemini 2.5 Flash\"}]}"
+        );
+        assertEquals(Integer.valueOf(1), Integer.valueOf(gemini.size()), "Gemini models array parsed");
+        assertEquals("gemini-2.5-flash", gemini.get(0).id, "Gemini models/ prefix stripped from id");
+        assertEquals("Gemini 2.5 Flash", gemini.get(0).name, "Gemini displayName preserved");
+
+        List<AcidModelStore.ModelEntry> ollama = ModelDiscoveryClient.parseModelsResponse(
+            "{\"models\":[{\"name\":\"qwen3:latest\",\"model\":\"qwen3:latest\"}]}"
+        );
+        assertEquals(Integer.valueOf(1), Integer.valueOf(ollama.size()), "Ollama models array parsed");
+        assertEquals("qwen3:latest", ollama.get(0).id, "Ollama model id extracted");
+
+        List<AcidModelStore.ModelEntry> objMap = ModelDiscoveryClient.parseModelsResponse(
+            "{\"models\":{\"m-obj\":{\"name\":\"Obj Model\"}}}"
+        );
+        assertEquals(Integer.valueOf(1), Integer.valueOf(objMap.size()), "models object map parsed");
+        assertEquals("m-obj", objMap.get(0).id, "models object map id");
+        assertEquals("Obj Model", objMap.get(0).name, "models object map name");
+
+        List<AcidModelStore.ModelEntry> topArray = ModelDiscoveryClient.parseModelsResponse(
+            "[{\"id\":\"arr-1\",\"name\":\"Arr One\"},\"arr-2\"]"
+        );
+        assertEquals(Integer.valueOf(2), Integer.valueOf(topArray.size()), "top-level JSON array parsed");
+        assertEquals("arr-1", topArray.get(0).id, "top-level array object id");
+        assertEquals("arr-2", topArray.get(1).id, "top-level array string id");
+
+        List<AcidModelStore.ModelEntry> emptyParsed = ModelDiscoveryClient.parseModelsResponse("{\"data\":[]}");
+        assertTrue(emptyParsed.isEmpty(), "empty data array parses to empty list");
+
+        // 2. ModelDiscoveryClient.buildCandidateUrls
+        List<String> sfUrls = ModelDiscoveryClient.buildCandidateUrls("https://api.siliconflow.cn/v1");
+        assertEquals(Integer.valueOf(2), Integer.valueOf(sfUrls.size()), "SiliconFlow returns chat filter + unfiltered fallback");
+        assertEquals("https://api.siliconflow.cn/v1/models?sub_type=chat", sfUrls.get(0), "SiliconFlow primary URL");
+        assertEquals("https://api.siliconflow.cn/v1/models", sfUrls.get(1), "SiliconFlow fallback URL");
+
+        List<String> missingV1 = ModelDiscoveryClient.buildCandidateUrls("https://api.openai.com/");
+        assertEquals(Integer.valueOf(2), Integer.valueOf(missingV1.size()), "missing /v1 generates fallback candidate");
+        assertEquals("https://api.openai.com/models", missingV1.get(0), "missing /v1 primary");
+        assertEquals("https://api.openai.com/v1/models", missingV1.get(1), "missing /v1 fallback");
+
+        List<String> chatComp = ModelDiscoveryClient.buildCandidateUrls("https://example.test/v1/chat/completions/");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(chatComp.size()), "/chat/completions stripped cleanly");
+        assertEquals("https://example.test/v1/models", chatComp.get(0), "/chat/completions converted to /models");
+
+        List<String> alreadyModels = ModelDiscoveryClient.buildCandidateUrls("https://example.test/models");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(alreadyModels.size()), "already /models kept as single candidate");
+        assertEquals("https://example.test/models", alreadyModels.get(0), "already /models passthrough");
+
+        List<String> sfQuery = ModelDiscoveryClient.buildCandidateUrls("https://api.siliconflow.cn/v1/models?sub_type=chat");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(sfQuery.size()), "SiliconFlow query URL kept intact");
+        assertEquals("https://api.siliconflow.cn/v1/models?sub_type=chat", sfQuery.get(0), "does not append /models after query");
+
+        List<String> v1Query = ModelDiscoveryClient.buildCandidateUrls("https://example.test/v1?api-version=2025");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(v1Query.size()), "v1 URL with query keeps single candidate");
+        assertEquals("https://example.test/v1/models?api-version=2025", v1Query.get(0), "/models inserted before query");
+
+        List<String> rootQuery = ModelDiscoveryClient.buildCandidateUrls("https://example.test?api-version=2025");
+        assertEquals(Integer.valueOf(2), Integer.valueOf(rootQuery.size()), "root URL with query adds /v1/models fallback");
+        assertEquals("https://example.test/models?api-version=2025", rootQuery.get(0), "root query primary");
+        assertEquals("https://example.test/v1/models?api-version=2025", rootQuery.get(1), "root query /v1 fallback");
+
+        // 3. fetchSync 404 on /models falls back automatically to /v1/models & throws on empty list
+        final ServerSocket fallbackServer = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+        final int fbPort = fallbackServer.getLocalPort();
+        Thread fbThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!fallbackServer.isClosed()) {
+                    try {
+                        Socket s = fallbackServer.accept();
+                        try {
+                            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
+                            String req = r.readLine();
+                            String l;
+                            while ((l = r.readLine()) != null && !l.isEmpty()) {}
+                            OutputStream out = s.getOutputStream();
+                            if (req != null && req.startsWith("GET /models ")) {
+                                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                            } else if (req != null && req.startsWith("GET /v1/models ")) {
+                                byte[] body = "{\"data\":[{\"id\":\"fb-model\",\"name\":\"Fallback Model\"}]}".getBytes(StandardCharsets.UTF_8);
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                                out.write(body);
+                            } else {
+                                byte[] body = "{\"data\":[]}".getBytes(StandardCharsets.UTF_8);
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                                out.write(body);
+                            }
+                            out.flush();
+                        } finally {
+                            s.close();
+                        }
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            }
+        });
+        fbThread.setDaemon(true);
+        fbThread.start();
+        try {
+            List<AcidModelStore.ModelEntry> fbModels = ModelDiscoveryClient.fetchSync("http://127.0.0.1:" + fbPort, "k");
+            assertEquals(Integer.valueOf(1), Integer.valueOf(fbModels.size()), "404 on /models falls back to /v1/models");
+            assertEquals("fb-model", fbModels.get(0).id, "fallback model id matches");
+
+            boolean threwEmpty = false;
+            try {
+                ModelDiscoveryClient.fetchSync("http://127.0.0.1:" + fbPort + "/empty/models", "k");
+            } catch (Exception expected) {
+                threwEmpty = expected.getMessage() != null && expected.getMessage().contains("未返回");
+            }
+            assertTrue(threwEmpty, "fetchSync throws clear error on empty models list");
+        } finally {
+            try { fallbackServer.close(); } catch (Exception ignored) {}
+        }
+
+        // 4. ModelDiscoveryClient.isLikelyChatModel conservative filter
+        assertTrue(ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("deepseek-flash", "DeepSeek")), "chat model allowed");
+        assertTrue(ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("glm-5", "GLM-5")), "GLM chat model allowed");
+        assertTrue(ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("influx-chat", "Influx Chat")), "substring flux does not false-positive");
+        assertTrue(ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("asora-7b", "Asora 7B")), "substring sora does not false-positive");
+        assertTrue(ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("laveo-chat", "Laveo Chat")), "substring veo does not false-positive");
+        assertTrue(!ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("veo-3", "Veo 3")), "veo token excluded");
+        assertTrue(!ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("sora-2", "Sora 2")), "sora token excluded");
+        assertTrue(!ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("text-embedding-3-large", "Embed")), "embedding excluded");
+        assertTrue(!ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("BAAI/bge-reranker-v2-m3", "Rerank")), "rerank excluded");
+        assertTrue(!ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("mimo-v2.5-asr", "ASR")), "asr excluded");
+        assertTrue(!ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("mimo-v2.5-tts", "TTS")), "tts excluded");
+        assertTrue(!ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("black-forest-labs/FLUX.1-dev", "Flux")), "image gen excluded");
+        assertTrue(!ModelDiscoveryClient.isLikelyChatModel(new AcidModelStore.ModelEntry("omni-moderation-latest", "Moderation")), "moderation excluded");
+
+        boolean unmodifiablePresets = false;
+        try {
+            AcidModelStore.getBuiltinCatalogPresets().add(
+                new AcidModelStore.CatalogProviderPreset("x", "X", "x", "https://x.test/v1", "X")
+            );
+        } catch (UnsupportedOperationException expected) {
+            unmodifiablePresets = true;
+        }
+        assertTrue(unmodifiablePresets, "getBuiltinCatalogPresets returns unmodifiable list");
+
+        // 5. DiscoveredModelsPageBuilder.applyDiscoveredSelection delta merge
+        AcidModelStore.ConfiguredProvider draft = new AcidModelStore.ConfiguredProvider(
+            "test-p", "Test", true, "https://example.test/v1", "sk-1"
+        );
+        draft.models.add(new AcidModelStore.ModelEntry("manual-only", "Manual"));
+        draft.models.add(new AcidModelStore.ModelEntry("d-keep", "Keep"));
+        draft.models.add(new AcidModelStore.ModelEntry("d-drop", "Drop"));
+        List<AcidModelStore.ModelEntry> discovered = Arrays.asList(
+            new AcidModelStore.ModelEntry("d-keep", "Keep"),
+            new AcidModelStore.ModelEntry("d-drop", "Drop"),
+            new AcidModelStore.ModelEntry("d-add", "Add")
+        );
+        Set<String> chosen = new HashSet<String>(Arrays.asList("d-keep", "d-add"));
+        DiscoveredModelsPageBuilder.SelectionDelta delta =
+            DiscoveredModelsPageBuilder.applyDiscoveredSelection(draft, discovered, chosen);
+        assertEquals(Integer.valueOf(1), Integer.valueOf(delta.added), "delta added count");
+        assertEquals(Integer.valueOf(1), Integer.valueOf(delta.removed), "delta removed count");
+        assertEquals(Integer.valueOf(3), Integer.valueOf(delta.total), "delta total count");
+        assertTrue(draft.findModel("manual-only") != null, "manual non-discovered model preserved");
+        assertTrue(draft.findModel("d-keep") != null, "checked discovered model kept");
+        assertTrue(draft.findModel("d-drop") == null, "unchecked discovered model removed");
+        assertTrue(draft.findModel("d-add") != null, "newly checked discovered model added");
+
+        // 6. AcidModelStore empty-list persistence stays empty on reload (never re-seeds)
+        InMemoryPrefs emptyPrefs = new InMemoryPrefs();
+        AcidModelStore store = new AcidModelStore(emptyPrefs);
+        AcidModelStore.ConfiguredProvider temp = new AcidModelStore.ConfiguredProvider(
+            "temp", "Temp", true, "https://example.test/v1", "sk-t"
+        );
+        temp.models.add(new AcidModelStore.ModelEntry("m1", "M1"));
+        store.upsertProvider(temp);
+        store.deleteProvider("temp");
+        assertEquals("[]", emptyPrefs.getString("configured_providers_json", ""), "deleting last provider persists []");
+        AcidModelStore reloadedEmpty = new AcidModelStore(emptyPrefs);
+        assertTrue(reloadedEmpty.getProviders().isEmpty(), "reloading [] stays empty without re-seeding");
+        assertEquals(null, reloadedEmpty.captureActiveModelSnapshot(), "reloaded empty store snapshot is null");
+
+        // 7. New AcidLocale strings sanity check
+        AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_EN);
+        try {
+            assertEquals("Built-in", AcidLocale.tr("内置"), "Built-in badge EN");
+            assertEquals("Fetch Models", AcidLocale.tr("获取模型"), "Fetch Models EN");
+            assertEquals("Chat Models (12)", AcidLocale.tr("对话模型 (12)"), "Chat Models count EN");
+            assertEquals("All (30)", AcidLocale.tr("全部 (30)"), "All count EN");
+            assertEquals("Confirm (3)", AcidLocale.tr("确认选择 (3)"), "Confirm count EN");
+            assertEquals("Updated model list (5 loaded)", AcidLocale.tr("已更新模型列表 (当前 5 个)"), "Updated model list EN");
+            assertEquals("Delete provider \"GLM\" and its configured models?",
+                AcidLocale.tr("确定删除供应商「GLM」及其已配置的模型列表吗？"), "Delete provider EN");
+        } finally {
+            AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
         }
     }
 }

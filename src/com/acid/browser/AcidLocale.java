@@ -222,6 +222,9 @@ public final class AcidLocale {
                 if ("全部会话".equals(prefix)) return "All Chats" + tail;
                 if ("已装载供应商".equals(prefix)) return "Configured Providers" + tail;
                 if ("预设供应商".equals(prefix)) return "Preset Providers" + tail;
+                if ("对话模型".equals(prefix)) return "Chat Models" + tail;
+                if ("全部".equals(prefix)) return "All" + tail;
+                if ("确认选择".equals(prefix)) return "Confirm" + tail;
                 if ("全部书签".equals(prefix)) return "All Bookmarks" + tail;
                 if ("未分类".equals(prefix)) return "Uncategorized" + tail;
                 if ("搜索结果".equals(prefix)) return "Search Results" + tail;
@@ -303,6 +306,11 @@ public final class AcidLocale {
             if (close >= 7) {
                 String pName = s.substring(7, close);
                 return "Provider [" + pName + "] has no API Key configured! Please set it in [Menu -> Model Configuration] or switch to another configured model.";
+            }
+            int urlClose = s.indexOf("] 尚未配置 Base URL！", 7);
+            if (urlClose >= 7) {
+                String pName = s.substring(7, urlClose);
+                return "Provider [" + pName + "] has no Base URL configured! Please set it in [Menu -> Model Configuration].";
             }
         }
         if (s.startsWith("请求异常: ")) {
@@ -418,6 +426,10 @@ public final class AcidLocale {
             return s.replace("确定删除自定义供应商「", "Delete custom provider \"")
                     .replace("」及其已配置的模型列表吗？", "\" and its configured models?");
         }
+        if (s.startsWith("确定删除供应商「")) {
+            return s.replace("确定删除供应商「", "Delete provider \"")
+                    .replace("」及其已配置的模型列表吗？", "\" and its configured models?");
+        }
         if (s.startsWith("已删除供应商: ")) {
             return "Deleted provider: " + s.substring(8);
         }
@@ -440,6 +452,10 @@ public final class AcidLocale {
         String addedModelCount = extractBetween(s, "已添加 ", " 个模型");
         if (addedModelCount != null) {
             return "Added " + addedModelCount.trim() + " models";
+        }
+        String updatedModelCount = extractBetween(s, "已更新模型列表 (当前 ", " 个)");
+        if (updatedModelCount != null) {
+            return "Updated model list (" + updatedModelCount.trim() + " loaded)";
         }
         String notFoundQuery = extractBetween(s, "未找到与 \"", "\" 相关的记录");
         if (notFoundQuery != null) {
@@ -1079,6 +1095,7 @@ public final class AcidLocale {
         EN_MAP.put("选择模型", "Select Model");
         EN_MAP.put("● 待填 API Key", "● API Key Required");
         EN_MAP.put("添加供应商", "Add Provider");
+        EN_MAP.put("内置", "Built-in");
         EN_MAP.put("内置目录", "Preset");
         EN_MAP.put("测试中...", "Testing...");
         EN_MAP.put("删除供应商", "Delete Provider");
@@ -1088,6 +1105,13 @@ public final class AcidLocale {
         EN_MAP.put("供应商名称不能为空", "Provider name cannot be empty");
         EN_MAP.put("+ 手动添加", "+ Add Manually");
         EN_MAP.put("获取中...", "Fetching...");
+        EN_MAP.put("获取模型", "Fetch Models");
+        EN_MAP.put("暂未配置模型供应商\n点击右上角「添加供应商」开始配置",
+            "No model providers configured\nTap \"Add Provider\" above to get started");
+        EN_MAP.put("暂无模型，请点击「获取模型」或手动添加",
+            "No models yet. Tap \"Fetch Models\" or add manually");
+        EN_MAP.put("本地部署无需 API Key", "No API Key needed for local server");
+        EN_MAP.put("如 deepseek-chat / glm-5", "e.g. deepseek-chat / glm-5");
         EN_MAP.put("接口未返回任何可用模型", "Endpoint returned no available models");
         EN_MAP.put("手动添加模型", "Add Model Manually");
         EN_MAP.put("模型 ID 不能为空", "Model ID cannot be empty");

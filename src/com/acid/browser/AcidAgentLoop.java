@@ -34,9 +34,6 @@ public class AcidAgentLoop {
 
     private static final String TAG = "AcidAgentLoop";
 
-    public static final String DEFAULT_BASE_URL = "https://api.deepseek.com/v1";
-    public static final String DEFAULT_MODEL = "deepseek-flash";
-
     public interface AgentLoopListener {
         void onLoopStateChanged(boolean running, boolean pausedForTakeover, int step);
         void onSessionLoaded(AcidSessionStore.AgentSession session);
@@ -103,7 +100,7 @@ public class AcidAgentLoop {
 
     public String getBaseUrl() {
         AcidModelStore.ConfiguredProvider p = mModelStore.getActiveProvider();
-        return (p != null && !p.baseUrl.isEmpty()) ? p.baseUrl : DEFAULT_BASE_URL;
+        return (p != null && p.baseUrl != null) ? p.baseUrl : "";
     }
 
     public String getApiKey() {
@@ -113,7 +110,7 @@ public class AcidAgentLoop {
 
     public String getModelName() {
         AcidModelStore.ModelEntry m = mModelStore.getActiveModel();
-        return (m != null && !m.id.isEmpty()) ? m.id : DEFAULT_MODEL;
+        return (m != null && m.id != null) ? m.id : "";
     }
 
     public String getModelStatusDisplay() {
@@ -591,7 +588,11 @@ public class AcidAgentLoop {
             return false;
         }
         String apiKey = snap.apiKey;
-        String baseUrl = !snap.baseUrl.isEmpty() ? snap.baseUrl : DEFAULT_BASE_URL;
+        String baseUrl = snap.baseUrl.trim();
+        if (baseUrl.isEmpty()) {
+            addErrorItem("当前供应商 [" + snap.providerDisplayName + "] 尚未配置 Base URL！请点击浏览器右下角 [功能 -> 模型配置] 补充 API 地址。");
+            return false;
+        }
         if (apiKey.isEmpty() && !isLoopbackBaseUrl(baseUrl)) {
             addErrorItem("当前供应商 [" + snap.providerDisplayName + "] 尚未配置 API Key！请点击浏览器右下角 [功能 -> 模型配置] 填入 API Key，或点击面板右上角切换其他已配置模型。");
             return false;
@@ -1872,17 +1873,17 @@ public class AcidAgentLoop {
             return null;
         }
         AcidModelStore.ActiveModelSnapshot snap = mModelStore.captureActiveModelSnapshot();
-        if (snap == null) {
+        if (snap == null || snap.baseUrl.trim().isEmpty() || snap.modelId.trim().isEmpty()) {
             throw new IllegalStateException("尚未装载任何可用模型，无法发起模型请求");
         }
-        String base = (!snap.baseUrl.isEmpty() ? snap.baseUrl : DEFAULT_BASE_URL).trim();
+        String base = snap.baseUrl.trim();
         while (base.endsWith("/")) {
             base = base.substring(0, base.length() - 1);
         }
         String endpoint = base.endsWith("/chat/completions") ? base : (base + "/chat/completions");
 
         JSONObject reqBody = new JSONObject();
-        reqBody.put("model", !snap.modelId.isEmpty() ? snap.modelId : DEFAULT_MODEL);
+        reqBody.put("model", snap.modelId.trim());
         reqBody.put("messages", messages);
         reqBody.put("tools", AcidSandboxTools.buildToolsSchema(mSandboxTools.isBashToolEnabled()));
         reqBody.put("temperature", 0.2);

@@ -25,7 +25,7 @@ import java.util.List;
  * <p>Fixes:
  * <ul>
  *   <li>Live {@code TextWatcher} synchronization onto {@code workingDraft} so switching Day/Night
- *       mode or syncing {@code /models} never discards unsaved API Key / Base URL / Display Name inputs.</li>
+ *       mode or fetching models never discards unsaved API Key / Base URL / Display Name inputs.</li>
  *   <li>Dynamic accent color ({@code 0}) for the top-right {@code [+ 添加供应商]} action pill.</li>
  *   <li>Primary save action anchored in the pinned bottom footer slot.</li>
  * </ul>
@@ -137,6 +137,29 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
         int accent = AcidTheme.accent(mIsDarkMode);
         int blue = AcidTheme.COLOR_BLUE;
 
+        if (providers.isEmpty()) {
+            container.addView(AcidWidgets.emptyState(
+                ctx, mIsDarkMode, AcidIcons.ICON_MODEL,
+                "暂未配置模型供应商\n点击右上角「添加供应商」开始配置"
+            ));
+            TextView btnEmptyAdd = AcidWidgets.primaryButton(
+                ctx, mIsDarkMode, "添加供应商", accent,
+                new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        mAddTabCustomMode = false;
+                        pushPage(buildAddProviderPage());
+                    }
+                }
+            );
+            LinearLayout.LayoutParams emptyBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            emptyBtnLp.topMargin = AcidTheme.dp(ctx, 8);
+            container.addView(btnEmptyAdd, emptyBtnLp);
+            return;
+        }
+
         container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "已装载供应商 (" + providers.size() + ")"));
 
         for (int i = 0; i < providers.size(); i++) {
@@ -157,7 +180,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
             headRow.addView(tvName);
 
             int tagColor = p.isCustom ? AcidTheme.COLOR_PURPLE : blue;
-            TextView tvTag = AcidWidgets.statusTag(ctx, mIsDarkMode, p.isCustom ? "自定义" : "内置目录", tagColor);
+            TextView tvTag = AcidWidgets.statusTag(ctx, mIsDarkMode, p.isCustom ? "自定义" : "内置", tagColor);
             LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             );
@@ -215,7 +238,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
                         mActiveTestBtn = button;
                         button.setLoading();
                         final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
-                        handleRef[0] = AcidModelStore.discoverModelsAsync(p.baseUrl, p.apiKey, new AcidModelStore.ModelDiscoveryCallback() {
+                        handleRef[0] = ModelDiscoveryClient.discoverAsync(p.baseUrl, p.apiKey, new ModelDiscoveryClient.Callback() {
                             @Override
                             public void onModelsDiscovered(final List<AcidModelStore.ModelEntry> models) {
                                 if (mTestConnHandle == handleRef[0]) {
@@ -247,7 +270,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
             TextView btnEdit = AcidWidgets.miniButton(ctx, mIsDarkMode, "配置", accent, true, new OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    pushPage(buildEditProviderPage(p, null));
+                    pushPage(buildEditProviderPage(p, AcidModelStore.findBuiltinPreset(p.id)));
                 }
             });
             LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
@@ -256,16 +279,14 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
             editLp.leftMargin = AcidTheme.dp(ctx, 8);
             actionsBar.addView(btnEdit, editLp);
 
-            if (p.isCustom) {
-                actionsBar.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
-                TextView btnDel = AcidWidgets.miniButton(ctx, mIsDarkMode, "删除", AcidTheme.COLOR_RED, false, new OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        confirmDeleteProvider(p);
-                    }
-                });
-                actionsBar.addView(btnDel);
-            }
+            actionsBar.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
+            TextView btnDel = AcidWidgets.miniButton(ctx, mIsDarkMode, "删除", AcidTheme.COLOR_RED, false, new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    confirmDeleteProvider(p);
+                }
+            });
+            actionsBar.addView(btnDel);
 
             card.addView(actionsBar);
             container.addView(card);
@@ -277,7 +298,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
         AcidDialogs.confirmDanger(
             ctx, mIsDarkMode,
             "删除供应商",
-            "确定删除自定义供应商「" + p.displayName + "」及其已配置的模型列表吗？",
+            "确定删除供应商「" + p.displayName + "」及其已配置的模型列表吗？",
             "删除",
             new Runnable() {
                 @Override
@@ -348,7 +369,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
 
             LinearLayout row = new AcidWidgets.ListRow()
                 .title(preset.displayName)
-                .subtitle(preset.description)
+                .subtitle(preset.defaultBaseUrl)
                 .selected(isLoaded, accent)
                 .trailingBadge(ctx, mIsDarkMode, isLoaded ? "已配置" : "添加", isLoaded ? accent : blue)
                 .onClick(new OnClickListener() {
@@ -387,9 +408,6 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
             workingDraft = new AcidModelStore.ConfiguredProvider(
                 preset.id, preset.displayName, false, preset.defaultBaseUrl, ""
             );
-            for (AcidModelStore.ModelEntry m : preset.defaultModels) {
-                workingDraft.models.add(m.copy());
-            }
         } else {
             workingDraft = new AcidModelStore.ConfiguredProvider("", "", true, "", "");
         }
@@ -491,25 +509,11 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
         });
         form.addView(etBaseUrl);
 
-        // 4. Models Section Header + Reset Action
+        // 4. Models Section Header
         final LinearLayout modelsListBox = new LinearLayout(ctx);
         modelsListBox.setOrientation(LinearLayout.VERTICAL);
 
-        TextView btnReset = null;
-        if (preset != null) {
-            btnReset = AcidWidgets.textAction(ctx, mIsDarkMode, "恢复默认", blue, new OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    draft.models.clear();
-                    for (AcidModelStore.ModelEntry m : preset.defaultModels) {
-                        draft.models.add(m.copy());
-                    }
-                    renderDraftModelsList(modelsListBox, draft);
-                    AcidFeedback.info(ctx, "已恢复预设模型目录");
-                }
-            });
-        }
-        form.addView(AcidWidgets.fieldLabelWithAction(ctx, mIsDarkMode, "模型列表", btnReset));
+        form.addView(AcidWidgets.fieldLabel(ctx, mIsDarkMode, "模型列表"));
 
         form.addView(buildModelDiscoveryActionBar(draft, modelsListBox));
         form.addView(modelsListBox);
@@ -526,21 +530,23 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
                 @Override
                 public void onClick(View v) {
                     AcidTheme.hideKeyboard(ModelProviderConfigSheet.this);
-                    if (draft.isCustom) {
-                        if (draft.displayName.isEmpty()) {
-                            AcidFeedback.warn(ctx, "供应商名称不能为空");
-                            return;
-                        }
-                        if (draft.id.isEmpty()) {
-                            draft.id = "custom_" + System.currentTimeMillis();
-                        }
+                    if (draft.isCustom && draft.displayName.isEmpty()) {
+                        AcidFeedback.warn(ctx, "供应商名称不能为空");
+                        return;
                     }
                     if (draft.baseUrl.isEmpty() && preset != null) {
                         draft.baseUrl = preset.defaultBaseUrl;
                     }
+                    if (!AcidHttp.isAllowedHttpUrl(draft.baseUrl)) {
+                        AcidFeedback.warn(ctx, "请输入有效的 http:// 或 https:// URL");
+                        return;
+                    }
                     if (draft.models.isEmpty()) {
                         AcidFeedback.warn(ctx, "请至少保留一个模型");
                         return;
+                    }
+                    if (draft.isCustom && draft.id.isEmpty()) {
+                        draft.id = "custom_" + System.currentTimeMillis();
                     }
 
                     mModelStore.upsertProvider(draft);
@@ -566,19 +572,8 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setPadding(0, AcidTheme.dp(ctx, 4), 0, AcidTheme.dp(ctx, 8));
 
-        TextView btnAdd = AcidWidgets.miniButton(
-            ctx, mIsDarkMode, "+ 手动添加", AcidTheme.text(mIsDarkMode), false,
-            new OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    showManualAddModelDialog(draft, modelsListBox);
-                }
-            }
-        );
-        bar.addView(btnAdd);
-
         AcidWidgets.LoadingButton btnSync = AcidWidgets.LoadingButton.mini(
-            ctx, mIsDarkMode, "拉取 /models", "获取中...", AcidTheme.COLOR_BLUE, false,
+            ctx, mIsDarkMode, "获取模型", "获取中...", AcidTheme.accent(mIsDarkMode), true,
             new AcidWidgets.LoadingButton.OnAsyncActionListener() {
                 @Override
                 public void onTrigger(final AcidWidgets.LoadingButton button) {
@@ -591,7 +586,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
                     mActiveDiscoverBtn = button;
                     button.setLoading();
                     final AcidAsync.Handle[] handleRef = new AcidAsync.Handle[1];
-                    handleRef[0] = AcidModelStore.discoverModelsAsync(draft.baseUrl, draft.apiKey, new AcidModelStore.ModelDiscoveryCallback() {
+                    handleRef[0] = ModelDiscoveryClient.discoverAsync(draft.baseUrl, draft.apiKey, new ModelDiscoveryClient.Callback() {
                         @Override
                         public void onModelsDiscovered(final List<AcidModelStore.ModelEntry> models) {
                             if (mDiscoverModelsHandle == handleRef[0]) {
@@ -605,7 +600,9 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
                                 return;
                             }
                             if (!modelsListBox.isAttachedToWindow()) return;
-                            showDiscoveredModelsPickerDialog(draft, models, modelsListBox);
+                            pushPage(DiscoveredModelsPageBuilder.build(
+                                ctx, ModelProviderConfigSheet.this, draft, models
+                            ));
                         }
 
                         @Override
@@ -623,11 +620,22 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
                 }
             }
         );
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+        bar.addView(btnSync.view);
+
+        TextView btnAdd = AcidWidgets.miniButton(
+            ctx, mIsDarkMode, "+ 手动添加", AcidTheme.muted(mIsDarkMode), false,
+            new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showManualAddModelDialog(draft, modelsListBox);
+                }
+            }
+        );
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        sLp.leftMargin = AcidTheme.dp(ctx, 8);
-        bar.addView(btnSync.view, sLp);
+        aLp.leftMargin = AcidTheme.dp(ctx, 8);
+        bar.addView(btnAdd, aLp);
 
         return bar;
     }
@@ -643,7 +651,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
 
         if (draft.models.isEmpty()) {
             TextView empty = new TextView(ctx);
-            empty.setText(AcidLocale.tr("暂无模型"));
+            empty.setText(AcidLocale.tr("暂无模型，请点击「获取模型」或手动添加"));
             empty.setTextColor(mutedCol);
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, AcidTheme.SP_CAPTION);
             empty.setPadding(0, AcidTheme.dp(ctx, 6), 0, AcidTheme.dp(ctx, 6));
@@ -715,7 +723,7 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
 
         box.addView(AcidWidgets.fieldLabel(ctx, mIsDarkMode, "模型 ID"));
         final EditText etId = AcidWidgets.inputField(
-            ctx, mIsDarkMode, "", "如 gpt-4o", true
+            ctx, mIsDarkMode, "", "如 deepseek-chat / glm-5", true
         );
         box.addView(etId);
 
@@ -749,45 +757,5 @@ public class ModelProviderConfigSheet extends AcidBottomSheetView {
             })
             .setNegativeButton("取消", null)
             .show();
-    }
-
-    private void showDiscoveredModelsPickerDialog(
-        final AcidModelStore.ConfiguredProvider draft,
-        final List<AcidModelStore.ModelEntry> discovered,
-        final LinearLayout modelsListBox
-    ) {
-        final Context ctx = getContext();
-        final String[] labels = new String[discovered.size()];
-        final boolean[] checked = new boolean[discovered.size()];
-        for (int i = 0; i < discovered.size(); i++) {
-            AcidModelStore.ModelEntry m = discovered.get(i);
-            labels[i] = (m.name != null && !m.name.equals(m.id)) ? (m.name + " (" + m.id + ")") : m.id;
-            checked[i] = (draft.findModel(m.id) != null);
-        }
-
-        AcidDialogs.chooseMulti(
-            ctx, mIsDarkMode,
-            "选择要装载的模型 (共 " + discovered.size() + " 个)",
-            labels, checked,
-            "添加所选", false,
-            new AcidDialogs.MultiChoiceCallback() {
-                @Override
-                public boolean onConfirmed(boolean[] sel) {
-                    int added = 0;
-                    for (int i = 0; i < discovered.size(); i++) {
-                        if (sel[i]) {
-                            AcidModelStore.ModelEntry m = discovered.get(i);
-                            if (draft.findModel(m.id) == null) {
-                                draft.models.add(m.copy());
-                                added++;
-                            }
-                        }
-                    }
-                    renderDraftModelsList(modelsListBox, draft);
-                    AcidFeedback.ok(ctx, "已添加 " + added + " 个模型");
-                    return true;
-                }
-            }
-        );
     }
 }

@@ -8,27 +8,21 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.Iterator;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 
 /**
- * DSH-Inspired Model & Provider Catalog Store for Acid Browser.
+ * Model & Provider Catalog Store for Acid Browser.
  *
- * Separates two core responsibilities:
- * 1. Global Provider & Model Configuration (Bottom-right Menu -> "模型配置"):
- *    - Built-in default provider catalog (DeepSeek, OpenAI, Anthropic, Kimi, Zhipu GLM, Qwen, Gemini, OpenRouter, SiliconFlow, xAI)
- *    - Custom OpenAI-compatible provider creation & editing
- *    - Live endpoint model discovery (`GET {baseURL}/models`)
- * 2. Session/Agent Model Selector (Agent Card top-right button next to 'X'):
- *    - Selects only from already loaded/configured providers & models
- *    - Displays `Provider + Model Name`
- *    - Configures optional Reasoning Effort (思考深度: Default / Off / Low / Medium / High / Max)
+ * <p>Sole owner of:
+ * <ul>
+ *   <li>Built-in OpenAI-compatible provider templates (metadata & default Base URLs only; no hardcoded preset models)</li>
+ *   <li>Persisted user-configured providers, active model selection, and reasoning effort</li>
+ * </ul>
+ *
+ * <p>Remote {@code /models} discovery lives in {@link ModelDiscoveryClient}.
  */
 public class AcidModelStore {
 
@@ -39,8 +33,6 @@ public class AcidModelStore {
     private static final String KEY_SELECTED_PROVIDER = "selected_provider_id";
     private static final String KEY_SELECTED_MODEL = "selected_model_id";
     private static final String KEY_SELECTED_EFFORT = "selected_reasoning_effort";
-    private static final String KEY_CATALOG_VERSION = "catalog_version";
-    private static final int CURRENT_CATALOG_VERSION = 4;
 
     // Legacy preference keys from AcidAgentLoop v1 for seamless migration
     private static final String LEGACY_PREF_AGENT = "acid_agent_config";
@@ -113,27 +105,27 @@ public class AcidModelStore {
     }
 
     /**
-     * Built-in catalog provider template (Reference: DSH dsh-llm-pi-ai PROVIDER_DATA).
+     * Built-in provider template (name, alphabetical sort key, default endpoint URL, key hint).
      */
     public static class CatalogProviderPreset {
         public final String id;
         public final String displayName;
+        public final String sortKey;
         public final String defaultBaseUrl;
         public final String envKeyHint;
-        public final String description;
-        public final List<ModelEntry> defaultModels = new ArrayList<ModelEntry>();
 
-        public CatalogProviderPreset(String id, String displayName, String defaultBaseUrl, String envKeyHint, String description) {
+        public CatalogProviderPreset(
+            String id,
+            String displayName,
+            String sortKey,
+            String defaultBaseUrl,
+            String envKeyHint
+        ) {
             this.id = id;
             this.displayName = displayName;
+            this.sortKey = sortKey;
             this.defaultBaseUrl = defaultBaseUrl;
             this.envKeyHint = envKeyHint;
-            this.description = description;
-        }
-
-        public CatalogProviderPreset addModel(String id, String name) {
-            defaultModels.add(new ModelEntry(id, name));
-            return this;
         }
     }
 
@@ -229,12 +221,12 @@ public class AcidModelStore {
     private final Context mContext;
     private final SharedPreferences mTestPrefs;
     private final List<ConfiguredProvider> mProviders = new ArrayList<ConfiguredProvider>();
-    private String mSelectedProviderId = "deepseek";
-    private String mSelectedModelId = "deepseek-flash";
+    private String mSelectedProviderId = "";
+    private String mSelectedModelId = "";
     private String mSelectedEffort = EFFORT_DEFAULT;
     /**
      * Set when the persisted provider blob could not be decoded. Writes are refused while
-     * this is true so a parse failure cannot overwrite recoverable API keys with defaults.
+     * this is true so a parse failure cannot overwrite recoverable API keys with empty data.
      */
     private boolean mStorageCorrupted = false;
 
@@ -256,67 +248,83 @@ public class AcidModelStore {
             : mContext.getSharedPreferences(PREF_MODELS, Context.MODE_PRIVATE);
     }
 
-    /**
-     * Built-in provider catalog modeled after DSH's `dsh-llm-pi-ai` and `dsh-llm-deepseek`.
-     */
-    public static List<CatalogProviderPreset> getBuiltinCatalogPresets() {
+    private static final List<CatalogProviderPreset> BUILTIN_PRESETS;
+
+    static {
         List<CatalogProviderPreset> list = new ArrayList<CatalogProviderPreset>();
 
-        // 1. DeepSeek
         list.add(new CatalogProviderPreset(
-            "deepseek", "DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", ""
-        )
-            .addModel("deepseek-flash", "DeepSeek V4.1 Flash")
-            .addModel("deepseek-v4-pro", "DeepSeek V4 Pro"));
-
-        // 2. Kimi
+            "qwen-cn", "阿里云百炼", "aliyun",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"
+        ));
         list.add(new CatalogProviderPreset(
-            "moonshotai-cn", "Kimi", "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", ""
-        )
-            .addModel("kimi-k3", "Kimi K3")
-            .addModel("kimi-k2.7-code", "Kimi K2.7 Code")
-            .addModel("kimi-k2.7-code-highspeed", "Kimi K2.7 Code HighSpeed")
-            .addModel("kimi-k2.6", "Kimi K2.6"));
-
-        // 3. 阿里云百炼
+            "deepseek", "DeepSeek", "deepseek",
+            "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"
+        ));
         list.add(new CatalogProviderPreset(
-            "qwen-cn", "阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", ""
-        )
-            .addModel("qwen3.8-max", "Qwen 3.8 Max")
-            .addModel("qwen3.8-flash", "Qwen 3.8 Flash")
-            .addModel("qwen3.7-max", "Qwen 3.7 Max")
-            .addModel("qwen3.7-plus", "Qwen 3.7 Plus")
-            .addModel("qwen3.6-plus", "Qwen 3.6 Plus"));
-
-        // 4. 小米
+            "gemini", "Gemini", "gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"
+        ));
         list.add(new CatalogProviderPreset(
-            "xiaomi", "小米", "https://api.xiaomimimo.com/v1", "XIAOMI_API_KEY", ""
-        )
-            .addModel("mimo-v2.6-pro-ultraspeed", "MiMo-V2.6-Pro-UltraSpeed")
-            .addModel("mimo-v2.6-pro", "MiMo-V2.6-Pro")
-            .addModel("mimo-v2.6-flash", "MiMo-V2.6-Flash"));
-
-        // 5. MiniMax
+            "siliconflow", "硅基流动", "guijiliudong",
+            "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY"
+        ));
         list.add(new CatalogProviderPreset(
-            "minimax-cn", "MiniMax", "https://api.minimaxi.com/v1", "MINIMAX_API_KEY", ""
-        )
-            .addModel("MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash")
-            .addModel("MiniMax-M3", "MiniMax-M3")
-            .addModel("MiniMax-M2.7-highspeed", "MiniMax-M2.7-highspeed")
-            .addModel("MiniMax-M2.7", "MiniMax-M2.7"));
-
-        // 6. 硅基流动
+            "volcengine-ark", "火山方舟", "huoshanfangzhou",
+            "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"
+        ));
         list.add(new CatalogProviderPreset(
-            "siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY", ""
-        )
-            .addModel("deepseek-ai/DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash")
-            .addModel("deepseek-ai/DeepSeek-V4-Pro", "DeepSeek-V4-Pro")
-            .addModel("Qwen/Qwen3.8-Max", "Qwen3.8-Max")
-            .addModel("Qwen/Qwen3.8-Flash", "Qwen3.8-Flash")
-            .addModel("THUDM/glm-5.3", "GLM-5.3")
-            .addModel("MiniMax/MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash"));
+            "moonshotai-cn", "Kimi", "kimi",
+            "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY"
+        ));
+        list.add(new CatalogProviderPreset(
+            "minimax-cn", "MiniMax", "minimax",
+            "https://api.minimaxi.com/v1", "MINIMAX_API_KEY"
+        ));
+        list.add(new CatalogProviderPreset(
+            "ollama", "Ollama", "ollama",
+            "http://127.0.0.1:11434/v1", "本地部署无需 API Key"
+        ));
+        list.add(new CatalogProviderPreset(
+            "openai", "OpenAI", "openai",
+            "https://api.openai.com/v1", "OPENAI_API_KEY"
+        ));
+        list.add(new CatalogProviderPreset(
+            "openrouter", "OpenRouter", "openrouter",
+            "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"
+        ));
+        list.add(new CatalogProviderPreset(
+            "xai", "xAI", "xai",
+            "https://api.x.ai/v1", "XAI_API_KEY"
+        ));
+        list.add(new CatalogProviderPreset(
+            "xiaomi", "小米 MiMo", "xiaomi",
+            "https://api.xiaomimimo.com/v1", "XIAOMI_API_KEY"
+        ));
+        list.add(new CatalogProviderPreset(
+            "zhipu-glm", "智谱 GLM", "zhipuglm",
+            "https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY"
+        ));
+        list.add(new CatalogProviderPreset(
+            "zhipu-glm-coding", "智谱 GLM Coding Plan", "zhipuglmcoding",
+            "https://open.bigmodel.cn/api/coding/paas/v4", "ZHIPU_API_KEY"
+        ));
 
-        return list;
+        Collections.sort(list, new Comparator<CatalogProviderPreset>() {
+            @Override
+            public int compare(CatalogProviderPreset a, CatalogProviderPreset b) {
+                return a.sortKey.compareToIgnoreCase(b.sortKey);
+            }
+        });
+        BUILTIN_PRESETS = Collections.unmodifiableList(list);
+    }
+
+    /**
+     * Built-in OpenAI-compatible provider templates sorted alphabetically by {@code sortKey}.
+     * Models are intentionally NOT hardcoded; users fetch them live or add manually.
+     */
+    public static List<CatalogProviderPreset> getBuiltinCatalogPresets() {
+        return BUILTIN_PRESETS;
     }
 
     public static CatalogProviderPreset findBuiltinPreset(String id) {
@@ -328,7 +336,7 @@ public class AcidModelStore {
     }
 
     // =========================================================================
-    // Persistence & Migration
+    // Persistence & Legacy v1 Migration
     // =========================================================================
 
     private synchronized void loadFromPrefs() {
@@ -336,9 +344,14 @@ public class AcidModelStore {
         String raw = sp.getString(KEY_PROVIDERS_JSON, null);
         mProviders.clear();
 
+        if (raw == null) {
+            migrateLegacyV1IfPresent();
+            ensureValidSelection();
+            return;
+        }
+
         boolean needsKeyEncryptionMigration = false;
-        boolean hasEncryptedKey = false;
-        if (raw != null && !raw.isEmpty()) {
+        if (!raw.isEmpty()) {
             try {
                 JSONArray arr = new JSONArray(raw);
                 for (int i = 0; i < arr.length(); i++) {
@@ -348,9 +361,6 @@ public class AcidModelStore {
                         continue;
                     }
                     String rawKey = o.optString("apiKey", "");
-                    if (!hasEncryptedKey && AcidSecretCipher.isEncrypted(rawKey)) {
-                        hasEncryptedKey = true;
-                    }
                     if (!needsKeyEncryptionMigration && AcidSecretCipher.needsMigration(rawKey)) {
                         needsKeyEncryptionMigration = true;
                     }
@@ -362,160 +372,92 @@ public class AcidModelStore {
                     mProviders.add(cp);
                 }
             } catch (Exception e) {
-                // A corrupt provider blob must not be mistaken for "no providers configured":
-                // the seeding branch below would overwrite the user's API keys.
+                // A corrupt provider blob must not be overwritten on subsequent saves.
                 Log.e(TAG, "Provider config is unreadable; keeping stored data untouched", e);
                 mStorageCorrupted = true;
                 return;
             }
         }
 
-        int savedVer = sp.getInt(KEY_CATALOG_VERSION, 0);
-
-        if (mProviders.isEmpty()) {
-            migrateOrSeedDefaults(true);
-        } else {
-            mSelectedProviderId = sp.getString(KEY_SELECTED_PROVIDER, mProviders.get(0).id);
-            mSelectedModelId = sp.getString(KEY_SELECTED_MODEL, "");
-            mSelectedEffort = sp.getString(KEY_SELECTED_EFFORT, EFFORT_DEFAULT);
-            if ("deepseek".equals(mSelectedProviderId) && "deepseek-chat".equals(mSelectedModelId)) {
-                ConfiguredProvider ds = getProvider("deepseek");
-                if (ds != null && ds.findModel("deepseek-chat") == null) {
-                    mSelectedModelId = "deepseek-flash";
-                }
-            }
-            boolean upgraded = false;
-            boolean keystoreReady = !hasEncryptedKey || AcidSecretCipher.isAvailable();
-            if (savedVer < CURRENT_CATALOG_VERSION && keystoreReady) {
-                upgradeBuiltinCatalog();
-                upgraded = true;
-            }
-            ensureValidSelection();
-            if (!upgraded && needsKeyEncryptionMigration && AcidSecretCipher.isAvailable()) {
-                saveToPrefsInternal(false);
-            }
+        mSelectedProviderId = sp.getString(KEY_SELECTED_PROVIDER, "");
+        mSelectedModelId = sp.getString(KEY_SELECTED_MODEL, "");
+        mSelectedEffort = sp.getString(KEY_SELECTED_EFFORT, EFFORT_DEFAULT);
+        ensureValidSelection();
+        if (needsKeyEncryptionMigration && AcidSecretCipher.isAvailable()) {
+            saveToPrefs();
         }
     }
 
-    /**
-     * Merges updated built-in catalog defaults into {@code provider} without discarding user-added
-     * or dynamically fetched models.
-     */
-    public static void mergeBuiltinCatalogPreset(ConfiguredProvider provider, CatalogProviderPreset preset) {
-        if (provider == null || preset == null) return;
-        java.util.Set<String> seenIds = new java.util.HashSet<String>();
-        for (int i = 0; i < provider.models.size(); i++) {
-            ModelEntry existing = provider.models.get(i);
-            if (existing != null && !existing.id.isEmpty()) {
-                seenIds.add(existing.id);
-            }
-        }
-        for (int i = 0; i < preset.defaultModels.size(); i++) {
-            ModelEntry def = preset.defaultModels.get(i);
-            if (def != null && !def.id.isEmpty() && !seenIds.contains(def.id)) {
-                provider.models.add(def.copy());
-                seenIds.add(def.id);
-            }
-        }
-    }
+    private void migrateLegacyV1IfPresent() {
+        if (mContext == null) return;
+        SharedPreferences legacy = mContext.getSharedPreferences(LEGACY_PREF_AGENT, Context.MODE_PRIVATE);
+        String legacyUrl = legacy.getString(LEGACY_KEY_BASE_URL, "");
+        String legacyKey = legacy.getString(LEGACY_KEY_API_KEY, "");
+        String legacyModel = legacy.getString(LEGACY_KEY_MODEL, "");
 
-    private void upgradeBuiltinCatalog() {
-        for (ConfiguredProvider p : mProviders) {
-            if (!p.isCustom) {
-                CatalogProviderPreset preset = findBuiltinPreset(p.id);
-                if (preset != null) {
-                    mergeBuiltinCatalogPreset(p, preset);
-                }
-            }
+        boolean hasAny = !TextUtils.isEmpty(legacyUrl)
+            || !TextUtils.isEmpty(legacyKey)
+            || !TextUtils.isEmpty(legacyModel);
+        if (!hasAny) {
+            return;
         }
-        ConfiguredProvider selected = getProvider(mSelectedProviderId);
-        boolean selectionMissing = (selected == null || selected.findModel(mSelectedModelId) == null);
-        if (TextUtils.isEmpty(mSelectedModelId)
-            || ("deepseek".equals(mSelectedProviderId) && selectionMissing)) {
-            mSelectedModelId = "deepseek-flash";
-        }
-        saveToPrefsInternal(true);
-    }
 
-    private void migrateOrSeedDefaults(boolean writeCatalogVersion) {
-        SharedPreferences legacy = mContext != null
-            ? mContext.getSharedPreferences(LEGACY_PREF_AGENT, Context.MODE_PRIVATE)
-            : null;
-        String legacyUrl = legacy != null ? legacy.getString(LEGACY_KEY_BASE_URL, AcidAgentLoop.DEFAULT_BASE_URL) : AcidAgentLoop.DEFAULT_BASE_URL;
-        String legacyKey = legacy != null ? legacy.getString(LEGACY_KEY_API_KEY, "") : "";
-        String legacyModel = legacy != null ? legacy.getString(LEGACY_KEY_MODEL, AcidAgentLoop.DEFAULT_MODEL) : AcidAgentLoop.DEFAULT_MODEL;
+        String trimmedUrl = legacyUrl != null ? legacyUrl.trim() : "";
+        String trimmedKey = legacyKey != null ? legacyKey.trim() : "";
+        String trimmedModel = legacyModel != null ? legacyModel.trim() : "";
+        boolean isLegacyDeepSeek = trimmedUrl.contains("deepseek.com");
 
-        CatalogProviderPreset dsPreset = findBuiltinPreset("deepseek");
-        boolean isLegacyDeepSeek = legacyUrl == null || legacyUrl.contains("deepseek.com");
-
-        ConfiguredProvider dsProvider = new ConfiguredProvider(
-            "deepseek",
-            "DeepSeek",
-            false,
-            isLegacyDeepSeek && !TextUtils.isEmpty(legacyUrl) ? legacyUrl : dsPreset.defaultBaseUrl,
-            isLegacyDeepSeek ? legacyKey : ""
+        ConfiguredProvider migrated = new ConfiguredProvider(
+            isLegacyDeepSeek ? "deepseek" : "custom-migrated",
+            isLegacyDeepSeek ? "DeepSeek" : "已迁移自定义接口",
+            !isLegacyDeepSeek,
+            trimmedUrl,
+            trimmedKey
         );
-        for (ModelEntry m : dsPreset.defaultModels) {
-            dsProvider.models.add(m.copy());
+        if (!trimmedModel.isEmpty()) {
+            migrated.models.add(new ModelEntry(trimmedModel, trimmedModel));
         }
-        if (isLegacyDeepSeek && !TextUtils.isEmpty(legacyModel) && dsProvider.findModel(legacyModel) == null) {
-            dsProvider.models.add(0, new ModelEntry(legacyModel, legacyModel));
-        }
-        mProviders.add(dsProvider);
-
-        if (!isLegacyDeepSeek && !TextUtils.isEmpty(legacyUrl)) {
-            ConfiguredProvider customLegacy = new ConfiguredProvider(
-                "custom-migrated",
-                "已迁移自定义接口",
-                true,
-                legacyUrl,
-                legacyKey
-            );
-            String mId = !TextUtils.isEmpty(legacyModel) ? legacyModel : "gpt-5.4";
-            customLegacy.models.add(new ModelEntry(mId, mId));
-            mProviders.add(0, customLegacy);
-            mSelectedProviderId = customLegacy.id;
-            mSelectedModelId = mId;
-        } else {
-            mSelectedProviderId = "deepseek";
-            mSelectedModelId = !TextUtils.isEmpty(legacyModel) && !"deepseek-chat".equals(legacyModel) ? legacyModel : "deepseek-flash";
-        }
-
+        mProviders.add(migrated);
+        mSelectedProviderId = migrated.id;
+        mSelectedModelId = trimmedModel;
         mSelectedEffort = EFFORT_DEFAULT;
         ensureValidSelection();
-        saveToPrefsInternal(writeCatalogVersion);
-        if (legacy != null) {
-            legacy.edit().clear().apply();
-        }
+        saveToPrefs();
+        legacy.edit().clear().apply();
     }
 
     private void ensureValidSelection() {
-        if (mProviders.isEmpty()) return;
+        if (TextUtils.isEmpty(mSelectedEffort)) {
+            mSelectedEffort = EFFORT_DEFAULT;
+        }
+        if (mProviders.isEmpty()) {
+            mSelectedProviderId = "";
+            mSelectedModelId = "";
+            return;
+        }
         ConfiguredProvider p = getProvider(mSelectedProviderId);
         if (p == null || p.models.isEmpty()) {
+            ConfiguredProvider fallback = null;
             for (ConfiguredProvider candidate : mProviders) {
                 if (!candidate.models.isEmpty()) {
-                    p = candidate;
-                    mSelectedProviderId = candidate.id;
+                    fallback = candidate;
                     break;
                 }
             }
-        }
-        if (p != null && !p.models.isEmpty()) {
-            if (p.findModel(mSelectedModelId) == null) {
-                mSelectedModelId = p.models.get(0).id;
+            if (fallback == null) {
+                mSelectedProviderId = "";
+                mSelectedModelId = "";
+                return;
             }
+            p = fallback;
+            mSelectedProviderId = fallback.id;
         }
-        if (TextUtils.isEmpty(mSelectedEffort)) {
-            mSelectedEffort = EFFORT_DEFAULT;
+        if (p.findModel(mSelectedModelId) == null) {
+            mSelectedModelId = p.models.get(0).id;
         }
     }
 
     public synchronized void saveToPrefs() {
-        saveToPrefsInternal(false);
-    }
-
-    private synchronized void saveToPrefsInternal(boolean updateCatalogVersion) {
         if (mStorageCorrupted) {
             // Refuse to write: the in-memory list is empty because parsing failed, not because
             // the user has no providers. Persisting it would destroy the recoverable original.
@@ -526,16 +468,13 @@ public class AcidModelStore {
         for (ConfiguredProvider p : mProviders) {
             arr.put(p.toJson());
         }
-        SharedPreferences.Editor ed = openModelPrefs()
+        openModelPrefs()
             .edit()
             .putString(KEY_PROVIDERS_JSON, arr.toString())
             .putString(KEY_SELECTED_PROVIDER, mSelectedProviderId)
             .putString(KEY_SELECTED_MODEL, mSelectedModelId)
-            .putString(KEY_SELECTED_EFFORT, mSelectedEffort);
-        if (updateCatalogVersion) {
-            ed.putInt(KEY_CATALOG_VERSION, CURRENT_CATALOG_VERSION);
-        }
-        ed.apply();
+            .putString(KEY_SELECTED_EFFORT, mSelectedEffort)
+            .apply();
     }
 
     // =========================================================================
@@ -564,11 +503,7 @@ public class AcidModelStore {
 
     public synchronized ConfiguredProvider getActiveProvider() {
         ensureValidSelection();
-        ConfiguredProvider p = getProvider(mSelectedProviderId);
-        if (p == null && !mProviders.isEmpty()) {
-            p = mProviders.get(0);
-        }
-        return p;
+        return getProvider(mSelectedProviderId);
     }
 
     public synchronized ModelEntry getActiveModel() {
@@ -696,12 +631,7 @@ public class AcidModelStore {
             }
             mProviders.set(idx, provider);
         } else {
-            // Put DeepSeek first, otherwise append
-            if ("deepseek".equals(provider.id)) {
-                mProviders.add(0, provider);
-            } else {
-                mProviders.add(provider);
-            }
+            mProviders.add(provider);
         }
         ensureValidSelection();
         saveToPrefs();
@@ -733,129 +663,5 @@ public class AcidModelStore {
             return base + " · " + getEffortShortLabel(mSelectedEffort);
         }
         return base;
-    }
-
-    // =========================================================================
-    // Live Endpoint Model Discovery (`GET {baseURL}/models` per DSH discovery.ts)
-    // =========================================================================
-
-    public interface ModelDiscoveryCallback {
-        void onModelsDiscovered(List<ModelEntry> models);
-        void onDiscoveryFailed(String errorMsg);
-    }
-
-    public static AcidAsync.Handle discoverModelsAsync(
-        final String baseUrl,
-        final String apiKey,
-        final ModelDiscoveryCallback callback
-    ) {
-        return AcidAsync.run(new AcidAsync.Task<List<ModelEntry>>() {
-            @Override
-            public List<ModelEntry> execute() throws Exception {
-                return fetchModelsSync(baseUrl, apiKey);
-            }
-        }, new AcidAsync.Callback<List<ModelEntry>>() {
-            @Override
-            public void onSuccess(List<ModelEntry> result) {
-                if (callback != null) {
-                    callback.onModelsDiscovered(result);
-                }
-            }
-
-            @Override
-            public void onError(Exception error) {
-                if (callback != null) {
-                    String errMsg = (error != null && error.getMessage() != null)
-                        ? error.getMessage()
-                        : String.valueOf(error);
-                    callback.onDiscoveryFailed(errMsg);
-                }
-            }
-        });
-    }
-
-    private static List<ModelEntry> fetchModelsSync(String rawBaseUrl, String apiKey) throws Exception {
-        if (rawBaseUrl == null || rawBaseUrl.trim().isEmpty()) {
-            throw new Exception("请先填写 API 地址 (Base URL)");
-        }
-        String base = rawBaseUrl.trim();
-        while (base.endsWith("/")) {
-            base = base.substring(0, base.length() - 1);
-        }
-        if (base.endsWith("/chat/completions")) {
-            base = base.substring(0, base.length() - "/chat/completions".length());
-        }
-        String url = base.endsWith("/models") ? base : (base + "/models");
-
-        Map<String, String> headers = new HashMap<String, String>();
-        headers.put("Accept", "application/json");
-        if (apiKey != null && !apiKey.trim().isEmpty()) {
-            headers.put("Authorization", "Bearer " + apiKey.trim());
-        }
-
-        HttpURLConnection conn = null;
-        InputStream is = null;
-        int code;
-        String respStr;
-        try {
-            conn = AcidHttp.openConnectionWithRedirects(
-                url,
-                "GET",
-                headers,
-                10000,
-                15000,
-                AcidHttp.MAX_REDIRECTS,
-                AcidHttp.createDownloadValidator(url),
-                AcidHttp.SAME_ORIGIN_CREDENTIALS,
-                null
-            );
-            code = conn.getResponseCode();
-            is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-            respStr = AcidIo.readStreamUtf8(is);
-        } finally {
-            AcidIo.closeQuietly(is);
-            if (conn != null) {
-                try { conn.disconnect(); } catch (Exception ignored) {}
-            }
-        }
-
-        if (code < 200 || code >= 300) {
-            throw new Exception("HTTP " + code + (code == 401 || code == 403 ? " (请检查 API Key)" : "") + ": " +
-                (respStr.length() > 160 ? respStr.substring(0, 160) : respStr));
-        }
-
-        JSONObject root = new JSONObject(respStr);
-        List<ModelEntry> result = new ArrayList<ModelEntry>();
-
-        JSONArray dataArr = root.optJSONArray("data");
-        if (dataArr != null) {
-            for (int i = 0; i < dataArr.length(); i++) {
-                JSONObject item = dataArr.optJSONObject(i);
-                if (item == null) continue;
-                String id = item.optString("id", "").trim();
-                if (id.isEmpty()) continue;
-                String name = item.optString("name", item.optString("display_name", id)).trim();
-                if (name.isEmpty()) name = id;
-                result.add(new ModelEntry(id, name));
-            }
-        } else {
-            JSONObject modelsObj = root.optJSONObject("models");
-            if (modelsObj != null) {
-                Iterator<String> keys = modelsObj.keys();
-                while (keys.hasNext()) {
-                    String key = keys.next();
-                    JSONObject item = modelsObj.optJSONObject(key);
-                    String id = (key != null && !key.isEmpty()) ? key : (item != null ? item.optString("id", "") : "");
-                    if (id.isEmpty()) continue;
-                    String name = item != null ? item.optString("name", item.optString("displayName", id)) : id;
-                    result.add(new ModelEntry(id, name));
-                }
-            }
-        }
-
-        if (result.isEmpty()) {
-            throw new Exception("该端点未返回任何可用模型列表，请手动添加模型 ID");
-        }
-        return result;
     }
 }
