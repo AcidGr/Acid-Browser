@@ -398,6 +398,17 @@ public class BrowserSettingsSheet extends AcidBottomSheetView {
                     )
                 ));
 
+                container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "输入与兼容"));
+                container.addView(AcidWidgets.groupCard(
+                    ctx, mIsDarkMode,
+                    AcidWidgets.switchRow(
+                        ctx, mIsDarkMode, AcidIcons.ICON_EDIT, accent,
+                        AcidSettings.IME_MULTILINE_COMPOSING_FIX, mDataStore,
+                        "已开启 AI 语音排版防截断",
+                        "已关闭 AI 语音排版防截断"
+                    )
+                ));
+
                 container.addView(AcidWidgets.sectionHeader(ctx, mIsDarkMode, "开发者与配置同步"));
                 container.addView(AcidWidgets.groupCard(
                     ctx, mIsDarkMode,

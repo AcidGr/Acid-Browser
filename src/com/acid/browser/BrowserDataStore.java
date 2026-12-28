@@ -850,6 +850,9 @@ public class BrowserDataStore {
     public boolean isBlockImagesEnabled() { return get(AcidSettings.BLOCK_IMAGES).booleanValue(); }
     public void setBlockImagesEnabled(boolean enabled) { set(AcidSettings.BLOCK_IMAGES, Boolean.valueOf(enabled)); }
 
+    public boolean isImeMultilineComposingFixEnabled() { return get(AcidSettings.IME_MULTILINE_COMPOSING_FIX).booleanValue(); }
+    public void setImeMultilineComposingFixEnabled(boolean enabled) { set(AcidSettings.IME_MULTILINE_COMPOSING_FIX, Boolean.valueOf(enabled)); }
+
     public boolean isMcpServerEnabled() { return get(AcidSettings.MCP_ENABLED).booleanValue(); }
     public void setMcpServerEnabled(boolean enabled) { set(AcidSettings.MCP_ENABLED, Boolean.valueOf(enabled)); }
 

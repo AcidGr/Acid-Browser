@@ -159,10 +159,18 @@ public class AcidWebView extends WebView {
     private boolean mAllowIme = true;
     private boolean mBlockProgrammaticFocus = false;
     private long mLastUserTouchUptimeMs = 0L;
+    private volatile StateSource.BoolState mImeMultilineComposingFixState = null;
 
     public AcidWebView(Context context) {
         super(context);
         mDefaultDescendantFocusability = getDescendantFocusability();
+    }
+
+    /**
+     * Binds the single-source-of-truth toggle controlling multi-line IME composing sanitization.
+     */
+    public void setImeMultilineComposingFixState(StateSource.BoolState state) {
+        mImeMultilineComposingFixState = state;
     }
 
     public void applyIsolationPolicy(IsolationPolicy policy) {
@@ -249,7 +257,7 @@ public class AcidWebView extends WebView {
         if (!mAllowFocus || !mAllowIme) {
             return null;
         }
-        return super.onCreateInputConnection(outAttrs);
+        return AcidImeSanitizer.wrap(super.onCreateInputConnection(outAttrs), mImeMultilineComposingFixState);
     }
 
     @Override

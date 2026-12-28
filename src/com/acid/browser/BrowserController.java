@@ -518,7 +518,12 @@ public class BrowserController implements WebAutomationDriver.AutomationHost {
         boolean pendingLazyLoad
     ) {
         int tabId = mNextTabId++;
-        WebView wv = new AcidWebView(mContext);
+        AcidWebView wv = new AcidWebView(mContext);
+        if (mDataStore != null) {
+            wv.setImeMultilineComposingFixState(
+                mDataStore.boolState(AcidSettings.IME_MULTILINE_COMPOSING_FIX)
+            );
+        }
         TabSession tab = new TabSession(tabId, wv);
         tab.isDesktopMode = desktopMode;
         if (initialUrl != null) {

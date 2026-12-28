@@ -1016,6 +1016,10 @@ public final class AcidLocale {
         EN_MAP.put("隐私与省流", "Privacy & Data Saving");
         EN_MAP.put("不跟踪 (DNT)", "Do Not Track (DNT)");
         EN_MAP.put("无图省流模式", "Block Images (Data Saver)");
+        EN_MAP.put("输入与兼容", "Input & Compatibility");
+        EN_MAP.put("AI 语音排版防截断", "Prevent AI Voice Format Truncation");
+        EN_MAP.put("已开启 AI 语音排版防截断", "Enabled AI voice format truncation protection");
+        EN_MAP.put("已关闭 AI 语音排版防截断", "Disabled AI voice format truncation protection");
         EN_MAP.put("开发者与配置同步", "Developer & Config Sync");
         EN_MAP.put("网页远程调试", "WebView Remote Debugging");
         EN_MAP.put("配置文件", "Config File");

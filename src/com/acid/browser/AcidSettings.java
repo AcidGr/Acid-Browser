@@ -424,6 +424,10 @@ public final class AcidSettings {
         "do_not_track", "do_not_track", false, "不跟踪 (DNT)", true, false
     ));
 
+    public static final BoolKey IME_MULTILINE_COMPOSING_FIX = register(new BoolKey(
+        "ime_multiline_composing_fix", "ime_multiline_composing_fix", true, "AI 语音排版防截断", true, false
+    ));
+
     // Security-sensitive flag: persisted locally in SharedPreferences only (not exported to settings.json)
     public static final BoolKey WEB_DEBUGGING = register(new BoolKey(
         "web_debugging", null, false, "网页远程调试", false, false

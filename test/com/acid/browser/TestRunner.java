@@ -1,6 +1,7 @@
 package com.acid.browser;
 
 import android.net.Uri;
+import android.view.inputmethod.InputConnection;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -340,6 +341,11 @@ public final class TestRunner {
         // 53. Model Discovery Client, Preset Metadata & Selection Picker Refactor
         run("53. Model Discovery Refactor: Alphabetical Metadata Presets, Multi-Format Parsing, /v1/models Fallback, Chat Filter & Delta Selection", new TestCase() {
             @Override public void execute() throws Exception { testModelDiscoveryAndSelectionRefactor(); }
+        });
+
+        // 54. AI Voice Multi-Line IME Composing Sanitizer & SSOT Setting
+        run("54. IME Multi-Line Composing Fix: WeChat Voice Replay, Batch/Gap Deferral, No-Dup Commit, Emergency Flush & SSOT Toggle", new TestCase() {
+            @Override public void execute() throws Exception { testImeMultilineComposingSanitizerAndSettingSsot(); }
         });
 
         System.out.println("[AcidTests] Suite Complete -> Passed: " + sPassed + ", Failed: " + sFailed);
@@ -10562,6 +10568,244 @@ public final class TestRunner {
                 AcidLocale.tr("确定删除供应商「GLM」及其已配置的模型列表吗？"), "Delete provider EN");
         } finally {
             AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
+        }
+    }
+
+    private static InputConnection createRecordingInputConnection(final List<String> calls) {
+        return (InputConnection) java.lang.reflect.Proxy.newProxyInstance(
+            InputConnection.class.getClassLoader(),
+            new Class<?>[]{InputConnection.class},
+            new java.lang.reflect.InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) {
+                    String name = method.getName();
+                    if ("setComposingText".equals(name) || "commitText".equals(name)) {
+                        calls.add(name + "(" + args[0] + "," + args[1] + ")");
+                    } else if ("deleteSurroundingText".equals(name) || "setComposingRegion".equals(name)) {
+                        calls.add(name + "(" + args[0] + "," + args[1] + ")");
+                    } else if ("performEditorAction".equals(name)) {
+                        calls.add(name + "(" + args[0] + ")");
+                    } else {
+                        calls.add(name + "()");
+                    }
+                    Class<?> rt = method.getReturnType();
+                    if (rt == boolean.class) return Boolean.TRUE;
+                    if (rt == int.class) return Integer.valueOf(0);
+                    return null;
+                }
+            }
+        );
+    }
+
+    private static void testImeMultilineComposingSanitizerAndSettingSsot() throws Exception {
+        // 1. Settings SSOT: default true, JSON export/import & live hot-reload without dual-write
+        assertTrue(AcidSettings.IME_MULTILINE_COMPOSING_FIX.defaultValue.booleanValue(),
+            "IME_MULTILINE_COMPOSING_FIX defaults to true");
+        assertTrue(AcidSettings.IME_MULTILINE_COMPOSING_FIX.exportToJson,
+            "IME_MULTILINE_COMPOSING_FIX exports to settings.json");
+
+        File tmpDir = File.createTempFile("acid_ime_fix_ssot_", "_dir");
+        tmpDir.delete();
+        tmpDir.mkdirs();
+        try {
+            File settingsJson = new File(tmpDir, "settings.json");
+            File bookmarksJson = new File(tmpDir, "bookmarks.json");
+            File historyJson = new File(tmpDir, "history.json");
+            InMemoryPrefs prefs = new InMemoryPrefs();
+            BrowserDataStore ds = new BrowserDataStore(prefs, new InMemoryPrefs(), settingsJson, bookmarksJson, historyJson);
+
+            assertTrue(ds.isImeMultilineComposingFixEnabled(), "Fresh DataStore reads default true");
+            StateSource.BoolState ssot = ds.boolState(AcidSettings.IME_MULTILINE_COMPOSING_FIX);
+            assertTrue(ssot.get(), "BoolState reads SSOT true");
+
+            JSONObject exportedDefault = ds.exportToJson();
+            assertTrue(exportedDefault.getBoolean("ime_multiline_composing_fix"),
+                "exportToJson includes ime_multiline_composing_fix=true");
+
+            ssot.set(false);
+            assertTrue(!ds.isImeMultilineComposingFixEnabled(), "BoolState.set(false) updates DataStore SSOT");
+            assertTrue(!ds.exportToJson().getBoolean("ime_multiline_composing_fix"),
+                "exportToJson reflects false immediately");
+
+            // Hot-reload from settings.json restores true cleanly
+            AcidIo.writeFileUtf8Safe(settingsJson, "{\"ime_multiline_composing_fix\": true}");
+            assertTrue(ds.reloadFromJsonFile(true), "reloadFromJsonFile succeeds");
+            assertTrue(ds.isImeMultilineComposingFixEnabled() && ssot.get(),
+                "settings.json hot-reload updates SSOT back to true");
+
+            // Virtual clock & deterministic scheduler for IME state-machine replay
+            final long[] now = new long[]{1000L};
+            final List<Runnable> scheduledActions = new ArrayList<Runnable>();
+            final List<Long> scheduledFireAt = new ArrayList<Long>();
+            AcidImeSanitizer.Clock clock = new AcidImeSanitizer.Clock() {
+                @Override public long uptimeMillis() { return now[0]; }
+            };
+            AcidImeSanitizer.Scheduler scheduler = new AcidImeSanitizer.Scheduler() {
+                @Override
+                public void postDelayed(Runnable action, long delayMs) {
+                    scheduledActions.add(action);
+                    scheduledFireAt.add(Long.valueOf(now[0] + delayMs));
+                }
+                @Override
+                public void removeCallbacks(Runnable action) {
+                    int idx = scheduledActions.indexOf(action);
+                    if (idx >= 0) {
+                        scheduledActions.remove(idx);
+                        scheduledFireAt.remove(idx);
+                    }
+                }
+            };
+            Runnable drainDue = new Runnable() {
+                @Override
+                public void run() {
+                    for (int i = 0; i < scheduledActions.size(); ) {
+                        if (scheduledFireAt.get(i).longValue() <= now[0]) {
+                            Runnable r = scheduledActions.remove(i);
+                            scheduledFireAt.remove(i);
+                            r.run();
+                        } else {
+                            i++;
+                        }
+                    }
+                }
+            };
+
+            // 2. Exact WeChat IME real-trace replay: single-line draft -> multi-line AI format -> +37ms finishComposingText
+            List<String> calls = new ArrayList<String>();
+            InputConnection raw = createRecordingInputConnection(calls);
+            InputConnection ic = AcidImeSanitizer.wrapForTest(raw, ssot, clock, scheduler);
+
+            ic.setComposingText("目", 1);
+            ic.setComposingText("目前很多AI输入法测试口语原稿", 1);
+            assertEquals(Integer.valueOf(2), Integer.valueOf(calls.size()), "Single-line composing passes straight through");
+            assertEquals("setComposingText(目前很多AI输入法测试口语原稿,1)", calls.get(1), "Single-line text preserved");
+
+            calls.clear();
+            String formatted = "第一段整理。\n\n第二段整理。\n\n第三段最后一句话。";
+            ic.setComposingText(formatted, 1);
+            assertEquals(Integer.valueOf(1), Integer.valueOf(calls.size()), "Multi-line setComposingText clears prior draft first");
+            assertEquals("commitText(,1)", calls.get(0), "Prior composing cleared cleanly via commitText('', 1)");
+
+            // 37ms later (matching real WeChat trace #1316 -> #1326): finishComposingText commits full formatted text once
+            now[0] += 37L;
+            ic.finishComposingText();
+            assertEquals(Integer.valueOf(2), Integer.valueOf(calls.size()), "finishComposingText commits sanitized multi-line text");
+            assertEquals("commitText(" + formatted + ",1)", calls.get(1), "Full 3-paragraph formatted text committed non-composing");
+            assertTrue(scheduledActions.isEmpty(), "Fallback timer canceled after finishComposingText");
+
+            // 3. Batch-edit + tight gap deferral (finishComposingText inside beginBatchEdit/endBatchEdit)
+            calls.clear();
+            ic.setComposingText("草稿", 1);
+            ic.beginBatchEdit();
+            ic.setComposingText("段落A\r\n\r\n段落B", 1);
+            now[0] += 2L;
+            ic.finishComposingText();
+            ic.endBatchEdit();
+            assertEquals("setComposingText(草稿,1)", calls.get(0), "Draft recorded");
+            assertEquals("beginBatchEdit()", calls.get(1), "Batch opened");
+            assertEquals("commitText(,1)", calls.get(2), "Clear sent inside batch");
+            assertEquals("endBatchEdit()", calls.get(3), "Batch closed BEFORE deferred commitText");
+            assertEquals(Integer.valueOf(4), Integer.valueOf(calls.size()), "Commit deferred out of batch until post-clear gap");
+            now[0] += 25L;
+            drainDue.run();
+            assertEquals(Integer.valueOf(5), Integer.valueOf(calls.size()), "Deferred commit fired after MIN_COMMIT_GAP_MS");
+            assertEquals("commitText(段落A\n\n段落B,1)", calls.get(4), "CRLF normalized to LF and committed cleanly once");
+
+            // 4. Streaming multi-line composing updates + 350ms fallback timer (no duplicate commit)
+            calls.clear();
+            ic.setComposingText("长草稿", 1);
+            ic.setComposingText("段1\n段2", 1);
+            now[0] += 100L;
+            ic.setComposingText("段1\n段2\n段3完整", 1);
+            now[0] += 350L;
+            drainDue.run();
+            assertEquals(Integer.valueOf(3), Integer.valueOf(calls.size()), "Only one clear + one final commit");
+            assertEquals("commitText(,1)", calls.get(1), "Single clear for streaming sequence");
+            assertEquals("commitText(段1\n段2\n段3完整,1)", calls.get(2), "Latest streaming payload committed once");
+
+            // 5. Direct commitText(multiLine) replacing active composing draft (other AI IME pattern)
+            calls.clear();
+            ic.setComposingText("口语原稿", 1);
+            ic.commitText("整理一\n\n整理二", 1);
+            assertEquals(Integer.valueOf(2), Integer.valueOf(calls.size()), "Active composing cleared before deferred multi-line commit");
+            assertEquals("commitText(,1)", calls.get(1), "Cleared active composing first");
+            now[0] += 25L;
+            drainDue.run();
+            assertEquals(Integer.valueOf(3), Integer.valueOf(calls.size()), "Multi-line commitText delivered after gap");
+            assertEquals("commitText(整理一\n\n整理二,1)", calls.get(2), "Full multi-line commit delivered cleanly");
+
+            // 6. Non-composing multi-line commitText (paste / JSON #1328) & standalone "\n" pass straight through
+            calls.clear();
+            ic.commitText("{\n  \"a\": 1\n}", 1);
+            ic.setComposingText("\n", 1);
+            assertEquals("commitText({\n  \"a\": 1\n},1)", calls.get(0), "Non-composing multi-line commit passes straight through");
+            assertEquals("setComposingText(\n,1)", calls.get(1), "Standalone single newline passes through untouched");
+
+            // 7. Unfinalized multi-line setComposingText superseded by commitText -> no double write
+            calls.clear();
+            ic.setComposingText("第一句\n第二句完整长度测试", 1);
+            now[0] += 30L;
+            ic.commitText("最终定稿\n第二行", 1);
+            now[0] += 400L;
+            drainDue.run();
+            assertEquals(Integer.valueOf(2), Integer.valueOf(calls.size()), "Superseded draft never double-commits");
+            assertEquals("commitText(,1)", calls.get(0), "Clear from initial multi-line composing");
+            assertEquals("commitText(最终定稿\n第二行,1)", calls.get(1), "Explicit commitText committed once");
+
+            // 8. Emergency flush before performEditorAction / deleteSurroundingText / closeConnection (zero lost text)
+            calls.clear();
+            ic.setComposingText("第一行很长的文本\n第二行很长的文本", 1);
+            ic.performEditorAction(4);
+            assertEquals(Integer.valueOf(3), Integer.valueOf(calls.size()), "Pending text flushed before editor action");
+            assertEquals("commitText(第一行很长的文本\n第二行很长的文本,1)", calls.get(1), "Flushed synchronously before send");
+            assertEquals("performEditorAction(4)", calls.get(2), "Editor action runs after flush");
+
+            // 9. Failed beginBatchEdit() (returning false) never leaks batch depth
+            final List<String> failBatchCalls = new ArrayList<String>();
+            InputConnection failBatchRaw = (InputConnection) java.lang.reflect.Proxy.newProxyInstance(
+                InputConnection.class.getClassLoader(),
+                new Class<?>[]{InputConnection.class},
+                new java.lang.reflect.InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("beginBatchEdit".equals(n)) {
+                            failBatchCalls.add("beginBatchEdit(false)");
+                            return Boolean.FALSE;
+                        }
+                        if ("commitText".equals(n)) {
+                            failBatchCalls.add("commitText(" + args[0] + "," + args[1] + ")");
+                        }
+                        return method.getReturnType() == boolean.class ? Boolean.TRUE : null;
+                    }
+                }
+            );
+            InputConnection failBatchIc = AcidImeSanitizer.wrapForTest(failBatchRaw, ssot, clock, scheduler);
+            failBatchIc.beginBatchEdit();
+            failBatchIc.setComposingText("段落甲长度足够\n段落乙长度足够", 1);
+            now[0] += 30L;
+            failBatchIc.finishComposingText();
+            assertEquals("commitText(段落甲长度足够\n段落乙长度足够,1)", failBatchCalls.get(failBatchCalls.size() - 1),
+                "Failed beginBatchEdit does not block finishComposingText flush");
+
+            // 10. Live SSOT toggle OFF immediately disables sanitization on the SAME InputConnection
+            calls.clear();
+            ssot.set(false);
+            ic.setComposingText("单行原稿", 1);
+            ic.setComposingText("多行1\n\n多行2\n\n多行3", 1);
+            assertEquals(Integer.valueOf(2), Integer.valueOf(calls.size()), "Toggle OFF passes multi-line setComposingText directly");
+            assertEquals("setComposingText(多行1\n\n多行2\n\n多行3,1)", calls.get(1), "Raw multi-line call untouched when disabled");
+
+            // 11. Locale EN strings present
+            AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_EN);
+            try {
+                assertEquals("Input & Compatibility", AcidLocale.tr("输入与兼容"), "Section EN");
+                assertEquals("Prevent AI Voice Format Truncation", AcidLocale.tr("AI 语音排版防截断"), "Title EN");
+            } finally {
+                AcidLocale.applyLanguageIndex(null, AcidSettings.LANG_ZH);
+            }
+        } finally {
+            SkillStorageVault.deleteRecursiveSafe(tmpDir);
         }
     }
 }
