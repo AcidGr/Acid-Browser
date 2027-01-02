@@ -309,6 +309,10 @@ public class AcidModelStore {
             "zhipu-glm-coding", "智谱 GLM Coding Plan", "zhipuglmcoding",
             "https://open.bigmodel.cn/api/coding/paas/v4", "ZHIPU_API_KEY"
         ));
+        list.add(new CatalogProviderPreset(
+            "aiapi-network", "AI API (aiapi.network)", "aiapi",
+            "https://api.aiapi.network/v1", "AIAPI_API_KEY"
+        ));
 
         Collections.sort(list, new Comparator<CatalogProviderPreset>() {
             @Override

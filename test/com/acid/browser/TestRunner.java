@@ -2337,11 +2337,13 @@ public final class TestRunner {
         String[] expectedPresetIds = new String[]{
             "deepseek", "zhipu-glm", "zhipu-glm-coding", "qwen-cn", "moonshotai-cn",
             "minimax-cn", "xiaomi", "siliconflow", "volcengine-ark", "openai",
-            "gemini", "openrouter", "xai", "ollama"
+            "gemini", "openrouter", "xai", "ollama", "aiapi-network"
         };
         for (String expectedId : expectedPresetIds) {
             assertTrue(presetIds.contains(expectedId), "builtin preset exists: " + expectedId);
         }
+        assertEquals("https://api.aiapi.network/v1", AcidModelStore.findBuiltinPreset("aiapi-network").defaultBaseUrl,
+            "AI API preset keeps its own base URL");
         AcidModelStore freshStore = new AcidModelStore(new InMemoryPrefs());
         assertTrue(freshStore.getProviders().isEmpty(), "fresh AcidModelStore starts empty without seeding preset models");
         assertEquals(null, freshStore.captureActiveModelSnapshot(), "fresh AcidModelStore has null active model snapshot");
